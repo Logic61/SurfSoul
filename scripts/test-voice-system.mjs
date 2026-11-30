@@ -192,8 +192,11 @@ console.log('## 文档');
     console.log('  ⏭  跳过：docs/guides/VOICE.md 不在本仓库（本机文档，.gitignore 排除）');
   }
   const readme = read('README.md');
-  ok(readme.includes('qq_send_voice') && readme.includes('qq_list_voices'), 'README 含两个语音工具（qq_send_voice / qq_list_voices）的说明');
-  ok(/AI 发语音默认关闭/.test(readme), 'README 已知限制说明默认关闭');
+  const voiceGuide = 'docs/guides/SUBSYSTEM-VOICE.md';
+  ok(readme.includes(`](${voiceGuide})`), 'README 提供语音设置入口');
+  const guide = read(voiceGuide);
+  ok(guide.includes('qq_send_voice') && guide.includes('qq_list_voices'), '语音指南说明两个语音工具');
+  ok(readme.includes('语音回复默认关闭'), 'README 说明 QQ 语音回复默认关闭');
   ok(read('docs/README.md').includes('FOLDER_MAP.md'), 'docs/README.md 索引链接到 FOLDER_MAP.md');
   ok(exists(path.join('docs', 'FOLDER_MAP.md')), 'docs/FOLDER_MAP.md 存在');
 }
