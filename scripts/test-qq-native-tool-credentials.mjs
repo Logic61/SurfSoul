@@ -287,7 +287,7 @@ test('bridge-issued QQ dialogue admission is required before native tool and mes
 }, async t => {
   const [{ Context }, { createScope }, { SessionId, SessionStore }, { SystemPrompt }, { ToolsService },
     { NativeToolExecutor }, { syncTools }] = await loadHost(t);
-  const { apply } = await import('../plugins/surfcore/lib/qq-model-route.js');
+  const route = await import('../plugins/surfcore/lib/qq-model-route.js');
   const h = await bridgeHarness({ character:{id:'native-tool-fixture',epoch:2,persona:'# 隔离用角色'},
     config:{dsh:{qqEngine:'deepseek'}} });
   t.after(() => h.close());
@@ -306,14 +306,20 @@ test('bridge-issued QQ dialogue admission is required before native tool and mes
 
   const ctx = new Context();
   const prompt = new SystemPrompt(ctx,{});
-  new ToolsService(ctx);
-  ctx.tools.setExecutor(new NativeToolExecutor(ctx));
   const session = new SessionStore(ctx).create(SessionId(wake.sessionId));
   let model = selection;
   const agent = {session,model:{current:()=>model,select:value=>{model=value;}}};
   const scope = createScope(ctx,agent);
   agent.ctx = scope.ctx;
   t.after(() => scope.dispose());
+  const routeFiber = scope.ctx.plugin(route,{configFile:path.join(h.temp,'config.json'),stateDir,readRole:()=>h.character});
+  t.after(() => routeFiber.dispose());
+  const routeReady = routeFiber.await();
+  routeReady.catch(() => {});
+  await new Promise(setImmediate);
+  new ToolsService(ctx);
+  ctx.tools.setExecutor(new NativeToolExecutor(ctx));
+  await routeReady;
   const requests = [];
   const signal = new AbortController().signal;
   await syncTools({
@@ -321,7 +327,6 @@ test('bridge-issued QQ dialogue admission is required before native tool and mes
     listTools:async()=>({tools:[tool('qq_get_recent_messages','查最近信息',{key:string}),tool('qq_send_message','发送消息',{key:string})]}),
     async callTool(request) { requests.push(request); return {content:[{type:'text',text:'隔离工具回执'}]}; },
   },ctx,{serverName:'snowluma',toolCallTimeoutMs:1000,signal},new Map());
-  apply(ctx,{configFile:path.join(h.temp,'config.json'),stateDir,readRole:()=>h.character});
   const stored = {role:'user',id:'qq-fixture-wake',source:{kind:'user',rpcId:wake.requestId},content:wake.content};
   const needsCredential = () => ctx.tools.get(historyName,agent).parameters.required.includes('token');
   const activeTurn = 1;

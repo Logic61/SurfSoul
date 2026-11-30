@@ -9,6 +9,8 @@ import { registerQqRecallReceipts } from './qq-recall-receipts.js';
 import { registerQqNativeToolAdmission } from './qq-native-tool-admission.js';
 
 export const name = 'surfcore-qq-model-route';
+// DSH can load the preset before its tool registry is available.
+export const inject = ['tools'];
 
 // The DSH driver fixes model.current() immediately after claiming inbox
 // messages. Select on the scoped agent before that point so tool schemas,
