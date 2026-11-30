@@ -58,6 +58,14 @@ DSH 会话日志
 2. **幂等折叠。** 重连时 DSH 会重新下发开场快照。账本按 `(session, turn, step, retry)` 建键，且只有 **seq 严格更新**才覆盖，所以重放不会让用量翻倍。
 3. **先落盘再进内存。** `pumpMux` 的 `finally` 会在断线时清空所有 per-turn 状态（否则重连后回复会重复累加），所以每条采样一到就 append 到 `state/token-usage.jsonl`，内存只是它的投影。
 
+### 跨平台当日额度和原生摘要
+
+QQ 页的逐轮对话账本和三端共同日额度服务使用各自的读取口径。共同日额度从 DSH 的助手事件、QQ 辅助请求及桌宠的外部回执取数。DSH 原生摘要的实报用量位于 `compaction/summary`，普通助手投影不含这一笔。宿主按已经确认的 QQ、B 站或其他 SurfCore 会话归属读取摘要，用会话和压缩编号去重，旧 QQ 回执继续沿用。启动时只检查当天活跃会话，已有当天事件回填会复用同一遍读取。包括旧日快照的补充回执都按原事件日期合并；迟到的昨天凭据留在昨天。无实报用量的摘要和失败事件不产生确定费用。
+
+`node scripts/report-daily-usage.mjs YYYY-MM-DD` 在日账中以 `dsh-compaction` 单列摘要。这里的金额为按项目价表折算的预算估计。`coversCanonicalDay` 说明该日是否以共同事件账本为主，旧日日账报告仅显示可核对的补充凭据。
+
+B 站原生摘要在 `<DSH_HOME>/surfcore/bili-compaction-input-metrics.jsonl` 另记一份诊断。`before` 和 `projected` 为进入宿主 Basic 之前的两种输入形状，`toolTextBytes` 属于 `textBytes`，推理历史、工具实参字节与图片数各列。Basic 后续追加的摘要指令、适配器序列化与缓存仍以提供方 `usage` 为据。`returned` 表示摘要请求已返回，是否真正完成宿主事务沿 `compaction/end` 及原日账核对。失败只留状态，无回执时 `usage` 为 `null`。
+
 ## 四、计价口径
 
 官方价目表（元 / 百万 token），**高峰时段单价 = 空闲时段的 2 倍**：

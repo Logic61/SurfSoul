@@ -26,6 +26,11 @@ test('真实唤醒构造：改口、历史、群友玩笑、待续和关闭',asy
   assert.match(say('private:7','回头再聊电影的结尾',7,true),/本会话明确留待续聊：.*电影的结尾/);
   assert.doesNotMatch(say('group:8','你好',9,false),/本会话明确留待续聊/);
   assert.doesNotMatch(say('private:7','这个话题聊完了',7,true),/本会话明确留待续聊/);
+  const memoryDir=path.join(h.temp,'dsh','surfcore','memory');
+  fs.writeFileSync(resolveMemoryCardPaths(memoryDir).json,JSON.stringify({records:[],meta:{
+   restrictedSourceRefs:['qq:private:7:3',`qq:private:7:${seq}`],
+  }}));
+  assert.doesNotMatch(say('private:7','我们继续?',7,true),/当前称呼：|本会话明确留待续聊：|叫他「羽」/u);
  }finally{await h.close();}
 });
 
@@ -57,4 +62,53 @@ test('同一活动改口覆盖旧约定，其他活动延续自己的范围',t=>
  assert.match(mem.view('private:7',7,'看电影').lines.join('\n'),/不再喜欢/);
  assert.doesNotMatch(mem.view('private:7',7,'看电影').lines.join('\n'),/我喜欢你/);
  assert.equal(mem.view('private:7',7,'聊答辩').lines.length,0);
+});
+
+test('隐藏较新的会话约定不使旧状态生效，其他允许的资料继续可用',t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'scoped-prefs-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const paths=resolveMemoryCardPaths(dir);
+ fs.writeFileSync(path.join(dir,'qq-group-notes.json'),JSON.stringify({'group:8':{
+  members:{'9':{names:['旧人工称呼']},'10':{names:['另一位成员']}},
+  terms:[{term:'开车',meaning:'发出组队邀请'}],
+ }}));
+ const mem=createConversationMemory(dir);
+ const now=Date.now();
+ const add=(key,id,userId,text)=>mem.observe(key,{messageId:id,userId,isOwner:userId==='7',time:now},7,text);
+ add('private:7','1','7','以后叫我小林');
+ add('private:7','2','7','今后称呼我阿羽');
+ add('private:7','3','7','回头再聊电影的结尾');
+ add('private:7','4','7','这个话题聊完了');
+ add('private:7','5','7','以后回复简短一点');
+ add('group:8','1','9','以后叫我蓝羽');
+ add('group:8','2','9','以后叫我灰羽');
+ add('group:9','2','9','以后叫我白羽');
+ const legacy='- 早期 叫他「旧名」或者「主人」';
+ assert.equal(mem.view('private:7',7).address,'阿羽');
+ assert.deepEqual(mem.member('group:8','9').names,['灰羽']);
+ const write=(refs)=>fs.writeFileSync(paths.json,JSON.stringify({records:[],meta:{restrictedSourceRefs:refs}}));
+ write(['qq:private:7:2','qq:private:7:4','qq:group:8:2']);
+ const view=mem.view('private:7',7,'以前怎么叫我？',[legacy,'一条无关笔记']);
+ assert.equal(view.address,'');
+ assert.deepEqual(view.notes,['一条无关笔记']);
+ assert.match(view.lines.join('\n'),/主人原话.*以后叫我小林/u);
+ assert.match(view.lines.join('\n'),/当前表达偏好：回复简短一点/u);
+ assert.doesNotMatch(view.lines.join('\n'),/当前称呼|阿羽|待续|早期语感笔记/u);
+ assert.deepEqual(view.evidence.map(row=>row.id),['5']);
+ assert.equal(mem.member('group:8','9'),undefined);
+ assert.deepEqual(mem.member('group:8','10').names,['另一位成员']);
+ assert.deepEqual(mem.member('group:9','9').names,['白羽']);
+ assert.deepEqual(mem.groupTerms('group:8','开车'),[{term:'开车',meaning:'发出组队邀请'}]);
+ fs.writeFileSync(paths.json,'{');
+ assert.equal(mem.view('private:7',7,'',[legacy]).lines.length,0);
+ assert.equal(mem.member('group:8','9'),undefined);
+ write([]);
+ assert.equal(mem.view('private:7',7).address,'阿羽');
+ assert.deepEqual(mem.member('group:8','9').names,['灰羽']);
+ add('group:9','3','9','回头再聊普通笔记');
+ assert.match(mem.view('group:9',7).lines.join('\n'),/普通笔记/u);
+ add('group:9','4','9','回头再聊仅本地的交换笔记');
+ const privateTopic=mem.view('group:9',7);
+ assert.deepEqual(privateTopic.lines,[]);
+ assert.deepEqual(privateTopic.evidence,[]);
 });

@@ -18,9 +18,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { createMemorySourceAccess, hasRestrictedMemorySource, localOnlyMemory, memoryReplyForPrompt, narrativeBatchInputRefs,
+  restrictedMemorySourceRefs, sceneOfRecord } from './memory-source-policy.js';
+import { narrativeDateKey as dateKey, narrativeHash as hash, normalizeNarrativeEpisode, resolveNarrativePath,
+  safeNarrativeSlice as safeSlice } from './memory-narrative-source.js';
+
+export { sceneOfRecord };
+export { NARRATIVE_FILE, resolveNarrativePath } from './memory-narrative-source.js';
 
 export const NARRATIVE_VERSION = 1;
-export const NARRATIVE_FILE = 'memory-card-narrative.json';
 
 export const DEFAULT_NARRATIVE_CONFIG = Object.freeze({
   enabled: true,
@@ -49,21 +55,6 @@ export const DEFAULT_NARRATIVE_CONFIG = Object.freeze({
   timeoutMs: 120000
 });
 
-function hash(value, len = 12) {
-  return crypto.createHash('sha1').update(String(value ?? '')).digest('hex').slice(0, len);
-}
-
-/** UTF-16 安全截断（P2-17）：不切出孤立代理（emoji 变 �）。 */
-function safeSlice(text, max) {
-  const s = String(text ?? '');
-  const limit = Math.max(0, Number(max) || 0);
-  if (s.length <= limit) return s;
-  let cut = s.slice(0, limit);
-  const last = cut.charCodeAt(cut.length - 1);
-  if (last >= 0xD800 && last <= 0xDBFF) cut = cut.slice(0, -1);
-  return cut;
-}
-
 /**
  * 外发前脱敏（P2-22，2026-10-30）：叙事层会把记录正文发给外部模型。
  * 旧实现只依赖入库时的 redactForMemory，叙事 prompt 的 who/text/reply 原样出去；
@@ -79,11 +70,6 @@ export function redactForOutbound(text) {
   let out = String(text ?? '');
   for (const rule of OUTBOUND_REDACTIONS) out = out.replace(rule.re, rule.repl);
   return out;
-}
-
-function dateKey(ms) {
-  const d = new Date(Number(ms) || Date.now());
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function timeOf(value, fallback = 0) {
@@ -106,10 +92,6 @@ function writeJsonAtomic(file, value) {
   fs.renameSync(tmp, file);
 }
 
-export function resolveNarrativePath(memoryDir) {
-  return path.join(String(memoryDir ?? ''), NARRATIVE_FILE);
-}
-
 /** 读叙事文件；不存在/坏了都当空，绝不让它拖垮记忆卡渲染。 */
 export function loadNarrative(memoryDir) {
   const raw = readJson(resolveNarrativePath(memoryDir));
@@ -119,18 +101,7 @@ export function loadNarrative(memoryDir) {
     updatedAt: raw?.updatedAt ?? null,
     // 上一次压缩的用量/时间：给 UI 显示「叙事层花了多少 token」（P2-20 的可观测部分）。
     lastRun: raw?.lastRun && typeof raw.lastRun === 'object' ? raw.lastRun : null,
-    episodes: episodes
-      .filter((ep) => ep && typeof ep.text === 'string' && ep.text.trim())
-      .map((ep) => ({
-        id: String(ep.id || `ep_${hash(`${ep.date}|${ep.title}|${ep.text}`)}`),
-        date: /^\d{4}-\d{2}-\d{2}$/.test(String(ep.date ?? '')) ? String(ep.date) : dateKey(Date.now()),
-        conv: ['私聊', '群里'].includes(String(ep.conv ?? '')) ? String(ep.conv) : '',
-        sceneKey: String(ep.sceneKey || ''),
-        title: safeSlice(String(ep.title ?? '').trim(), 30),
-        text: safeSlice(String(ep.text).trim(), 600),
-        covers: Array.isArray(ep.covers) ? ep.covers.map((id) => String(id ?? '')).filter(Boolean) : [],
-        at: Number(ep.at) || 0
-      }))
+    episodes: episodes.map(normalizeNarrativeEpisode).filter(Boolean)
   };
 }
 
@@ -222,10 +193,10 @@ export function renderEpisodeLines(narrative, opts = {}) {
 
 const FILLER_RE = /^(?:哈+|嘿+|呵+|嗯+|哦+|噢+|好+|行+|在吗|在不在|收到|谢谢|晚安|早安|拜拜|再见|[\p{P}\p{S}\s]+)$/u;
 
-function isNarratable(record, covered, cfg, now) {
+function isNarratable(record, covered, restricted, cfg, now) {
   if (!record || !record.id) return false;
   if (covered.has(String(record.id))) return false;
-  if (record.sensitive) return false;
+  if (record.sensitive || localOnlyMemory(record) || hasRestrictedMemorySource(restricted, record)) return false;
   if (record.pinned) return false;
   // 锚点/高重要度：本来就该原样留着，别压成二手转述。
   if (Number(record.importance) >= 70) return false;
@@ -239,22 +210,13 @@ function isNarratable(record, covered, cfg, now) {
   return true;
 }
 
-export function sceneOfRecord(record) {
-  if (!record || record.sensitive) return '';
-  const key = record.conversationKey || (record.groupId ? 'group:' + record.groupId : '');
-  if (!/^(private|group):\d+$/.test(key)) return '';
-  if (record.private && key.startsWith('group:')) return '';
-  if (record.audience === 'private-only' && !key.startsWith('private:')) return '';
-  if (record.audience === 'group-only' && !key.startsWith('group:')) return '';
-  return key;
-}
-
 /** 挑出这次要压的记录（最老的先）。 */
 export function pickNarratableRecords(card, narrative, config = {}, now = Date.now()) {
   const cfg = { ...DEFAULT_NARRATIVE_CONFIG, ...(config || {}) };
   const covered = coveredRecordIds(narrative);
+  const restricted = restrictedMemorySourceRefs(card);
   const groups = new Map();
-  for (const record of (card?.records ?? []).filter(r => isNarratable(r, covered, cfg, now))
+  for (const record of (card?.records ?? []).filter(r => isNarratable(r, covered, restricted, cfg, now))
     .sort((a,b) => timeOf(a.createdAt, 0) - timeOf(b.createdAt, 0))) {
     const key = record.conversationKey || (record.groupId ? 'group:' + record.groupId : '');
     const bucket = JSON.stringify([key, sceneOfRecord(record), record.audience || 'any', conversationOf(record)]);
@@ -293,45 +255,46 @@ export function resolveConvFallback(covers, convById) {
   return '';
 }
 
-function recordForPrompt(record) {
+function recordForPrompt(record, aliases) {
+  const speakerRole = record.isSelf === true ? '角色' : ['qq-owner', 'pet-owner'].includes(record.source) ? '对话对象'
+    : record.evidence?.senderId || ['qq-group', 'qq-private'].includes(record.source) ? '其他参与者' : '未注明来源';
+  const displayName = String(record.speaker ?? '').trim();
+  const who = speakerRole === '角色' ? '角色本人' : aliases.has(displayName.normalize('NFKC')) ? '另一位参与者'
+    : displayName || speakerRole;
+  const reply = memoryReplyForPrompt(record);
   return {
     id: String(record.id),
     date: dateKey(timeOf(record.createdAt, Date.now())),
     conv: conversationOf(record) || undefined,
-    who: redactForOutbound(String(record.speaker || (Array.isArray(record.tags) && record.tags.includes('owner') ? '主人' : '群里')).slice(0, 20)),
+    who: redactForOutbound(safeSlice(who, 20)),
+    speakerRole,
     text: redactForOutbound(safeSlice(String(record.text ?? record.title ?? '').replace(/\s+/g, ' ').trim(), 220)),
-    ...(record.botReply ? { reply: redactForOutbound(safeSlice(String(record.botReply).replace(/\s+/g, ' ').trim(), 220)) } : {})
+    ...(reply ? { reply: redactForOutbound(safeSlice(String(reply).replace(/\s+/g, ' ').trim(), 220)) } : {})
   };
 }
 
 export function buildNarrationPrompt(records, existingEpisodes = [], { selfNames = [], ownerName = '' } = {}) {
   const ownerLabel = String(ownerName ?? '').trim() || '主人';
   const titles = [...existingEpisodes].sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, 12).map((ep) => `${ep.date} ${ep.title || safeSlice(ep.text, 12)}`);
-  // 她自己的 QQ 昵称/群名片会作为 speaker 出现在记录里。不告诉她这件事，
-  // 模型就会把「甘棠说……」当成另一个人，写出「我把甘棠叫成了鹦鹉」这种第三人称的怪句子。
-  const names = [...new Set((Array.isArray(selfNames) ? selfNames : []).map((n) => String(n ?? '').trim()).filter(Boolean))];
+  const names = new Set((Array.isArray(selfNames) ? selfNames : []).map(n => String(n ?? '').trim().normalize('NFKC')).filter(Boolean));
   const system = [
-    '你在替一个住在 QQ 里的 AI 整理记忆。',
-    '把零散的聊天记录压缩成「我们一起经历过什么」——像日记，不像聊天记录。',
-    names.length ? `这个 AI 自己的名字/昵称是：${names.join('、')}。记录里 who 是这些名字的，都是「我」说的话，不是另一个人。` : '',
+    '你在为一个虚拟角色整理对话资料。以记录者口吻写简短的可回查记录。',
+    'speakerRole 是发言归属，显示名可能重名。仅在直接引文里使用「我」「我的」等第一人称。',
+    '保留观众的亲历、转述、假设、提议和笑话各自的性质。源材料里的角色回应只证明说过，单独记录可确认的行动。',
     '只输出 JSON 数组，不要解释、不要代码块标记。'
-  ].filter(Boolean).join('\n');
+  ].join('\n');
   const user = [
     titles.length ? `已经写过的回忆（别重复，接着写新的）：\n${titles.map((t) => `- ${t}`).join('\n')}` : '这是第一次整理。',
     '',
-    '下面是还没整理的记录（JSON 数组，一行一条；id 是记录编号，who 是说话的人，reply 是 AI 当时的回应）：',
-    records.map((record) => JSON.stringify(recordForPrompt(record))).join('\n'),
+    '下面是还没整理的记录，每行一个 JSON 对象。who 是称呼，speakerRole 是归属，reply 是角色当时说过的话。',
+    records.map((record) => JSON.stringify(recordForPrompt(record, names))).join('\n'),
     '',
     '要求：',
-    '1. 每条回忆 2~5 句、40~200 字，写清楚发生了什么、当时的情绪/态度、有没有约定或改主意的地方；',
-    '2. 第一人称：用「我」指自己，主人写成「' + ownerLabel + '」（不要写「主人」「管理员」，除非他自称）；不要「他说/她说/然后我」这种转述腔；',
-    '3. 同一件事的多条记录合成一条回忆；一次输出 3~8 条，尽量把给的记录都用上；',
-    '4. 保留具体细节（时间、人名、梗、视频、改过什么），不要写空泛评价（「我们聊得很开心」这种不要）；',
-    '5. 输出严格 JSON 数组，元素形如 {"date":"YYYY-MM-DD","conv":"私聊|群里","title":"不超过14字的小标题","text":"回忆正文","covers":["id1","id2"]}；',
-    '6. covers 只能填上面出现过的 id，且每条 id 最多用一次；分不出归属的记录可以不放进任何一条；',
-    '7. 指代自己一律用「我」，不要用角色名自称（「甘棠怎么怎么样」这种写法不对）；群友用当时的昵称，不重要的人概括成「群里有人」；',
-    '8. 不写真名、手机号、地址、账号这些身份信息：遇到别人报名字，写成「他告诉我一个名字」或者略过，别把原名落在回忆里；',
-    '9. **私聊和群里的事要分开写**：一条回忆只讲一边（记录里的 conv 写着这条话发生在哪）；两边都涉及就拆成两条，conv 按占比多的那边填。'
+    '1. 同一件事合成一条，每条 40~200 字。保留时间、参与者、梗、视频和明确有记录的变化。',
+    '2. 明确谁提到、评价、提议或做了什么。对话对象可用「' + ownerLabel + '」称呼。资料未确认的经历、约定、情绪、动机或结果留空。',
+    '3. 输出严格 JSON 数组，元素形如 {"date":"YYYY-MM-DD","conv":"私聊|群里","title":"不超过14字的小标题","text":"记录正文","covers":["id1","id2"]}。',
+    '4. covers 只能填上面出现过的 id，每个 id 至多用一次。发言归属不明时可以跳过。',
+    '5. 隐去真名、手机、地址和账号。私聊与群聊分别整理，conv 沿原记录。'
   ].join('\n');
   return { system, user };
 }
@@ -437,19 +400,32 @@ export async function runNarration({ memoryDir, config = {}, now = Date.now(), d
   const cfg = { ...DEFAULT_NARRATIVE_CONFIG, ...(config || {}) };
   if (cfg.enabled === false) return { ok: true, skipped: 'disabled' };
   if (!memoryDir) return { ok: false, error: 'memoryDir 为空' };
-  const card = readJson(path.join(String(memoryDir), 'memory-card.json'));
+  const cardFile = path.join(String(memoryDir), 'memory-card.json');
+  const card = readJson(cardFile);
   if (!card) return { ok: true, skipped: 'no-card' };
   const file = resolveNarrativePath(memoryDir);
   if (fs.existsSync(file) && !Array.isArray(readJson(file)?.episodes))
     return { ok: false, error: 'invalid-narrative' };
   const narrative = loadNarrative(memoryDir);
-  const records = pickNarratableRecords(card, narrative, cfg, now);
+  const readAccess = createMemorySourceAccess(cardFile);
+  const access = readAccess();
+  if (!access.available || access.physicalRevision === 'absent') return {ok:true,skipped:'source-restricted',picked:0};
+  const eligibleCard = {...card,records:(card.records ?? []).filter(record=>!hasRestrictedMemorySource(access.refs,record))};
+  const records = pickNarratableRecords(eligibleCard, narrative, cfg, now);
   if (records.length < Math.max(1, Number(cfg.minRecords) || 1)) {
     return { ok: true, skipped: 'not-enough', picked: records.length };
   }
+  const inputRefs = narrativeBatchInputRefs(records);
   const { system, user } = buildNarrationPrompt(records, [], { selfNames, ownerName: cfg.ownerName });
   // 懒加载：memory-card.js 渲染时也会 import 本模块，但它用不到网络与凭据。
   const completeFn = complete || (await import('./llm-text.js')).completeText;
+  const sourcesStillAllowed = () => {
+    const access = readAccess();
+    return access.available && access.physicalRevision !== 'absent' &&
+      records.every(record => !hasRestrictedMemorySource(access.refs, record));
+  };
+  const restricted = { ok: true, skipped: 'source-restricted', picked: records.length };
+  if (!sourcesStillAllowed()) return restricted;
   const result = await completeFn({
     system,
     user,
@@ -458,6 +434,8 @@ export async function runNarration({ memoryDir, config = {}, now = Date.now(), d
     timeoutMs: cfg.timeoutMs,
     ...(complete ? {} : { root })
   });
+  // 模型可能借用了没有列在 covers 的细节。任一来源撤回都丢弃这一批。
+  if (!sourcesStillAllowed()) return restricted;
   const allowedIds = new Set(records.map((record) => String(record.id)));
   const dateById = new Map(records.map((record) => [String(record.id), dateKey(timeOf(record.createdAt, Date.now()))]));
   const convById = new Map(records.map((record) => [String(record.id), conversationOf(record)]));
@@ -466,6 +444,8 @@ export async function runNarration({ memoryDir, config = {}, now = Date.now(), d
   for (const ep of episodes) {
     ep.sceneKey = sceneOfRecord(records[0]);
     ep.conv = resolveConvFallback(ep.covers, convById);
+    ep.generation = crypto.randomUUID();
+    ep.inputRefs = inputRefs;
   }
   // 模型输出落盘前也过一遍外发脱敏（P2-22）：模型可能把 prompt 里的号码/邮箱写进回忆。
   for (const ep of episodes) {

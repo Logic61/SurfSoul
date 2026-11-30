@@ -14,13 +14,17 @@
 // 约定：check 只挡"发言类"动作（comment / dynamic / danmaku）；读操作永远不受限。
 import { biliState } from '../lib/state-paths.mjs'
 import fs from 'node:fs'
+import path from 'node:path'
+import { biliWrite, biliReceiptDir } from '../lib/write-role.mjs'
 import { config } from '../lib/config.mjs'
 import { freeLimits } from '../lib/limits.mjs'
 // 2026-10-30（P1-9/P1-14）：账本原子写 + 跨进程锁；网络读带超时。
 import { writeJsonAtomic, updateJson } from '../lib/atomic-json.mjs'
 import { fetchWithTimeout } from '../lib/http-timeout.mjs'
 
-const FILE = biliState('quota.json')
+const cmd = process.argv[2]
+if (cmd === 'check') biliWrite.assertCurrent()
+const FILE = cmd === 'record' ? path.join(biliReceiptDir(), 'quota.json') : biliState('quota.json')
 // 2026-10-22：四本账额度改成 bili.config.json 的 limits 段（设置页可改）。
 //   quota.json 仍然是**运行账本**；额度/分享上限永远实时读配置，不落账本。
 const L = freeLimits(config())
@@ -93,7 +97,6 @@ const dayOf = (at) => new Date(at).toLocaleDateString('sv-SE')
 const usedToday = (q) => q.log.filter((x) => dayOf(x.at) === today()).length
 
 const argv = process.argv.slice(2)
-const cmd = argv[0]
 const opt = {}
 for (let i = 1; i < argv.length; i += 1) {
   // ⚠️ 2026-10-18 修：裸旗标放在**最后**时 argv[i+1] 是 undefined →

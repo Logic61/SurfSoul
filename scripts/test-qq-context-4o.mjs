@@ -9,21 +9,32 @@ assert.equal(effectiveContextRotationThreshold(cfg,128000),99123);
 assert.equal(effectiveContextRotationThreshold(cfg,500000),220000);
 assert.equal(effectiveContextRotationThreshold({rotateAfterContextTokens:0},128000),0);
 const key='private:123';
-async function bridgeCase({sample,projected,busy=false,blank=false,expected,enabled=220000,model='gpt-4o'}) {
-  const h=await bridgeHarness({config:{dsh:{qqEngine:'openai-api',qqOpenAiModel:model},
+async function bridgeCase({sample,projected,breakdown,running=false,busy=false,blank=false,expected,enabled=220000,model='gpt-4o',failedModel,background=false}) {
+  const dsh=model==='gemini-4-carbon'?{qqEngine:'modelsnexus',qqModelsNexusModel:model}:{qqEngine:'openai-api',qqOpenAiModel:model};
+  const h=await bridgeHarness({config:{dsh,
     allow:{private:[123]},socialV2:{closure:{rotateAfterContextTokens:enabled}}}});
   try {
     h.setMode('reserved2');
     let reads=0;
     const orig=h.api.callUnary;
     h.api.callUnary=async (m,p)=>{
+      if(m==='session/list')return {result:{ok:true,value:{items:[{sessionId:old,running}]}}};
       if (m!=='session/projections')return orig(m,p);
       reads++;
       return {result:{ok:true,value:{values:{inbox:{'next-turn':busy?[{itemId:'fixture'}]:[],'next-step':[]},
-        ...(blank?{sessionListMetadata:{blank:true},sessionStats:{turns:0}}:{}),
+        contextBreakdown:breakdown,...(blank?{sessionListMetadata:{blank:true},sessionStats:{turns:0}}:{}),
         ...(projected===undefined?{}:{contextPressure:{pressureTokens:projected,projectedTokens:projected}})}}}};
     };
     const old=await h.ensureSession(key);
+    if(failedModel) h.recordSessionSnapshot(old,{records:[{type:'event',event:{type:'turn/end',seq:3,data:{turn:1,
+      reason:{kind:'error',error:{message:'Cannot switch to surfcore-modelsnexus/'+failedModel+': context compaction failed: QQ 压缩输入按保守估算超出 gpt-6.2-sol 的上下文预算；未提交到 API，未裁掉旧历史'}}}}}]});
+    if(background) {
+      await h.reconcileSessionPolicies();
+      await new Promise(r=>setTimeout(r,15));
+      assert.equal(h.calls.prompts.length,0);
+      assert.deepEqual(h.calls.archived,expected==='new'?[old]:[]);
+      return;
+    }
     if (sample) h.tokenLedger.ingestEvent({sessionId:old,event:{type:'assistant/message',seq:2,time:Date.now(),
       data:{turn:1,step:1,usage:{inputTokens:sample,outputTokens:1}}}});
     const result=await h.deliverPrompt(key,'synthetic same prompt', {silent:true});
@@ -48,6 +59,17 @@ await bridgeCase({expected:'defer'});
 await bridgeCase({blank:true,expected:'same'});
 await bridgeCase({sample:184729,projected:184749,enabled:0,expected:'same'});
 await bridgeCase({sample:184729,projected:184749,model:'gpt-6.2-sol',expected:'same'});
+const gemini={sample:18450,projected:18609,model:'gemini-4-carbon'};
+const breakdown={systemTokens:2175,toolsTokens:24413,messageTokens:76338};
+await bridgeCase({...gemini,breakdown,expected:'new'});
+await bridgeCase({...gemini,projected:240000,expected:'new'});
+await bridgeCase({...gemini,breakdown,running:true,expected:'defer'});
+await bridgeCase({...gemini,expected:'same'});
+await bridgeCase({...gemini,failedModel:gemini.model,background:true,expected:'new'});
+await bridgeCase({...gemini,failedModel:gemini.model,background:true,busy:true,expected:'same'});
+await bridgeCase({...gemini,failedModel:gemini.model,background:true,running:true,expected:'same'});
+await bridgeCase({...gemini,failedModel:'other',background:true,expected:'same'});
+await bridgeCase({...gemini,failedModel:gemini.model,background:true,enabled:0,expected:'same'});
 const messages=[{role:'user',content:[{type:'text',text:'SYNTHETIC: summarize these turns.'}]}];
 const request={model:'gpt-4o',purpose:'compaction',maxTokens:800,messages,tools:[{name:'send_qq'}]};
 let roundTrips=0;

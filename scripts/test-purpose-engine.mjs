@@ -1,14 +1,16 @@
 // 目的机制纯逻辑：配置/排程/素材/候选/提示词/回执/状态迁移。
 // 只测 src/purpose-engine.js，不连真 QQ / DSH，也不读写生产 state。
 import assert from 'node:assert/strict';
+import { restrictedMemorySourceRefs } from '../src/memory-source-policy.js';
 import {
   DEFAULT_DRIVES, DEFAULT_PURPOSE_CONFIG, addPendingPurpose, analyzePersona, appraiseMaterial,
   applyPurposeOutcome, buildPurposePrompt, collectMaterials, createPurposeState, deriveDrives,
   ensurePurposeDay, ensurePurposeSchedule, evaluatePurposeTick, extractTopic, formGoalHypotheses,
   formatMaterialLine, inQuietHours, isDuplicateText, markPurposeDelivered, markPurposeSkip,
   minePurposeSeeds, needAffinity, normalizePurposeConfig, normalizePurposeState, parseClock,
-  parsePurposeMemo, planNextFire, quietEndAfter, resolvePendingPurpose, selectPurpose,
-  summarizePurposeState, textSimilarity,
+  parsePurposeMemo, planNextFire, projectPurposeFollowups, projectPurposeState, pruneGoals, purposeSourceRefs, purposeSourcesAllowed,
+  quietEndAfter, resolvePendingPurpose, selectPurpose, summarizePurposeState, textSimilarity,
+  updatePurposeDerivedState,
 } from '../src/purpose-engine.js';
 
 let pass = 0;
@@ -19,6 +21,64 @@ function test(name, run) {
 }
 const local = (h, m = 0, day = 24) => new Date(2026, 9, day, h, m, 0, 0).getTime(); // 2026-10-24 本地
 const owner = '1000000001';
+
+test('待续与发送记录继承模型看到的来源，撤回后只过滤可见副本', () => {
+  const now=local(10);
+  const stable='qq:private:1000000001:701';
+  const revoked='bv:BV1000000001';
+  const state=createPurposeState(now);
+  const access={available:true,refs:new Set()};
+  const restricted={...access,refs:new Set([revoked])};
+  const [ownerMaterial]=collectMaterials({now,ownerUin:owner,conversations:[{
+    key:`private:${owner}`,recentMessages:[{messageId:'701',isOwner:true,time:now-60,text:'明天要去核对蓝釉灯尺寸'}],
+  }],memorySourceAccess:access}).items;
+  assert.deepEqual(purposeSourceRefs(ownerMaterial),['qq|'+stable]);
+  addPendingPurpose(state,{text:'问候另一件已确认的事',sourceRefs:purposeSourceRefs(ownerMaterial),now});
+
+  // The model may write about an alternative material, even when the selected purpose was owner-derived.
+  const alternative={sourceRefs:['bili|'+revoked]};
+  const planned={text:'想问核对蓝釉灯尺寸',sourceRefs:purposeSourceRefs(ownerMaterial,alternative)};
+  markPurposeDelivered(state,{now,planned});
+  assert.equal(projectPurposeState(state,restricted).lastPurpose,'');
+  applyPurposeOutcome(state,{now:now+1,planned,outcome:'sent',text:'讲到花园里的铁制长椅。',
+    memo:{purpose:'长椅部分还没问清楚',emotionText:'想起长椅',status:'待续',followUp:'下次问铁制长椅铭牌'},
+  });
+  const persisted=normalizePurposeState(JSON.parse(JSON.stringify(state)),now+100);
+  const before=JSON.stringify(persisted);
+  const view=projectPurposeState(persisted,restricted);
+  assert.equal(view.lastPurpose,'');
+  assert.equal(view.lastText,'');
+  assert.equal(view.lastEmotionText,'');
+  assert.equal(view.history.length,0);
+  assert.deepEqual(view.pending.map(row=>row.text),['问候另一件已确认的事']);
+  assert.equal(JSON.stringify(persisted),before,'projection preserves local records, counters and pending');
+  assert.equal(projectPurposeState(persisted,access).pending.length,2,'explicit restoration can recover the retained memo');
+  assert.equal(purposeSourcesAllowed(planned.sourceRefs,{...access,available:false}),false);
+  assert.equal(purposeSourcesAllowed([],null),true,'independent pending remains usable without a source card');
+});
+
+test('更新合法目标会保留隐藏旧项，已撤回来源不能继续抬高同主题的观察', () => {
+  const now=local(10);
+  const lost='memory|retired-card';
+  const stable='memory|valid-card';
+  const state=createPurposeState(now);
+  const access={available:true,refs:new Set(['retired-card'])};
+  const prior={id:'retired-material',source:'memory',kind:'memory',text:'愿意学做纸灯模型',topic:'纸灯模型',at:now-1000,sourceRefs:[lost]};
+  const next={...prior,id:'new-material',at:now,sourceRefs:[stable]};
+  const before=formGoalHypotheses({now:now-1000,materials:[prior]});
+  Object.assign(state,before);
+  const view=projectPurposeState(state,access);
+  assert.equal(view.observations.length,0);
+  const formed=formGoalHypotheses({now,materials:[next],goals:view.goals,observations:view.observations});
+  assert.equal(formed.observations[0].count,1);
+  assert.ok(formed.goals.length);
+  assert.ok(formed.goals.every(goal=>!purposeSourceRefs(goal).includes(lost)));
+  const hidden={...before.goals[0],id:'unrelated-retired'};
+  state.goals.push(hidden);
+  updatePurposeDerivedState(state,formed,access);
+  assert.ok(state.goals.some(goal=>goal.id===hidden.id));
+  assert.ok(!projectPurposeState(state,access).goals.some(goal=>goal.id===hidden.id));
+});
 
 test('配置归一化：默认值 / owner 回退 / 区间收敛 / 安静时段格式', () => {
   const c = normalizePurposeConfig({}, { ownerQQ: owner });
@@ -150,6 +210,35 @@ test('素材：主人私聊优先、QQ 号脱敏、拍一拍跳过、群/ B站/�
   assert.equal(packet.items.some((m) => m.text === '太老了'), false);
   assert.equal(packet.items.some((m) => m.text === '很久以前'), false);
   assert.ok(packet.items.some((m) => m.kind === 'thought' && m.text.includes('周末')));
+});
+
+test('主动找主人：出境素材排除已撤回和敏感来源，保留可分享见闻与主人私聊', () => {
+  const now = local(14, 0);
+  const observed = { platform: 'bili', scope: 'bili', conversationKey: 'bili', isSelf: true };
+  const card = { records: [
+    { ...observed, id: 'view', sourceId: 'bv:BV1111111111', text: '上次看剪纸分镜记住了停帧' },
+    { ...observed, id: 'withdrawn', sourceId: 'bv:BV2222222222', text: '旧副本写着蓝色行李箱' },
+    { id: 'sensitive', text: '手工标为敏感的纸船', sensitive: true },
+    { id: 'local', text: '桌边的纸鹤', localOnly: true },
+    { id: 'no-cloud', text: '纸门牌的记号', cloudAllowed: false },
+    { id: 'marked-local', text: '纸杯记号仅限本地' },
+    { id: 'group-only', text: '群里专用的蓝纸条', audience: 'group-only' },
+    { id: 'other-private', text: '其他私聊里的旧木盒', conversationKey: 'private:998', private: true },
+    { id: 'owner-private', text: '和主人约好下次一起看短片', conversationKey: `private:${owner}`, private: true, audience: 'private-only' },
+  ].map(record => ({ ...record, importance: 90, lastSeenAt: now - 3600000 })) };
+  const options = { now, ownerUin: owner, memoryRecords: card.records };
+  const available = () => ({ available: true, refs: restrictedMemorySourceRefs(card) });
+  assert.ok(collectMaterials({ ...options, memorySourceAccess: available() }).items.some(item => item.id === 'mem:withdrawn'));
+
+  card.meta = { restrictedSourceRefs: ['bv:BV2222222222'] };
+  const packet = collectMaterials({ ...options, memorySourceAccess: available() });
+  assert.deepEqual(packet.items.map(item => item.id).sort(), ['mem:owner-private', 'mem:view']);
+  assert.equal(packet.stats.memory, 2);
+  const prompt = buildPurposePrompt({ now, ownerUin: owner, materials: packet.items });
+  for (const record of card.records) {
+    assert.equal(prompt.includes(record.text), ['view', 'owner-private'].includes(record.id), record.id);
+  }
+  assert.equal(collectMaterials({ ...options, memorySourceAccess: { available: false } }).stats.memory, 0);
 });
 
 test('目的候选：未答的问题 / 已答不再提 / 计划关心 / B站想玩→索取 / 收藏→分享 / 心里惦记', () => {
@@ -286,6 +375,30 @@ test('状态迁移：sent 清 attempts / failed 重试 / silent 不重试 / 待�
   assert.equal(silent.lastOutcome, 'silent');
 });
 
+test('未核实送达按普通节奏排程，来源可持久化，旧发言不充当本次正文', () => {
+  const now = local(14);
+  const config = normalizePurposeConfig({ gapMinMs:60*60_000, gapMaxMs:60*60_000, retryMs:5*60_000 });
+  const state = createPurposeState(now);
+  const planned = { kind:'care', need:'connect', text:'稍后问问新进展' };
+  applyPurposeOutcome(state,{now:now-3600000,config,outcome:'sent',text:'上一条已经发出'});
+  markPurposeDelivered(state,{now,planned});
+  const previousSentAt = state.lastSentAt;
+  const drives = {...state.drives};
+  applyPurposeOutcome(state,{
+    now,config,outcome:'unconfirmed',planned,carrier:'qq',origin:'screen',
+    memo:{status:'待续',purpose:'新进展',followUp:'等等回应'},
+  });
+  const reload = normalizePurposeState(JSON.parse(JSON.stringify(state)),now);
+  assert.equal(reload.lastSentAt,previousSentAt);
+  assert.equal(reload.lastText,'上一条已经发出');
+  assert.deepEqual(reload.drives,drives);
+  assert.deepEqual(reload.pending,[]);
+  assert.ok(reload.nextFireAt > now + config.retryMs);
+  assert.equal(reload.history.at(-1).text,'');
+  assert.deepEqual([reload.history.at(-1).carrier,reload.history.at(-1).origin],['qq','screen']);
+  assert.equal(reload.history[0].origin,undefined);
+});
+
 test('惦记的事：新增去重 / 解析完成 / 过期清理', () => {
   const c = normalizePurposeConfig({ pendingTtlDays: 1 });
   const now = local(14, 0);
@@ -303,6 +416,63 @@ test('惦记的事：新增去重 / 解析完成 / 过期清理', () => {
   s2.pending[0].expiresAt = now - 1000;
   applyPurposeOutcome(s2, { now, config: c, outcome: 'sent', text: 'x' });
   assert.equal(s2.pending.length, 0);
+});
+
+test('明确拒绝沿同一个目标约束待续，独立待办与正常续问可继续', () => {
+  const now=local(14);
+  const id='g-etching';
+  const goal={id,status:'rejected'};
+  const follow={id:'p-etching',goalId:id,text:'下次补充一段版画上色后的保存办法',kind:'care'};
+  const unrelated={id:'p-other',text:'问问明天几点出发',kind:'care'};
+  const old=[{at:now-60000,outcome:'sent',goalId:id,purpose:'约聊怎么找一块雕版'}];
+  const rejected=selectPurpose({goals:[goal],pending:[follow,unrelated],now,random:()=>0});
+  assert.deepEqual(rejected.candidates.map(row=>row.id),[unrelated.id]);
+  const active=selectPurpose({goals:[{...goal,status:'confirmed',intent:'找一块雕版',object:{name:'雕版'}}],
+    pending:[follow],history:old,now,random:()=>0});
+  assert.equal(active.purpose?.id,follow.id);
+  assert.equal(active.purpose?.goalId,id);
+
+  const stored=createPurposeState(now);
+  applyPurposeOutcome(stored,{now,outcome:'sent',planned:{goalId:id,text:'聊版画'},
+    memo:{purpose:'聊版画',status:'待续',followUp:follow.text}});
+  addPendingPurpose(stored,{now:now+1,text:follow.text,goalId:'g-unrelated'});
+  const restored=normalizePurposeState(JSON.parse(JSON.stringify(stored)),now);
+  assert.deepEqual(restored.pending.map(row=>row.goalId),[id,'g-unrelated']);
+  assert.equal(new Set(restored.pending.map(row=>row.id)).size,2);
+  resolvePendingPurpose(restored,follow.text,{goalId:id});
+  assert.deepEqual(restored.pending.map(row=>row.goalId),['g-unrelated']);
+});
+
+test('旧待续只跟唯一结案关联，明确拒绝在候选达到上限后仍可执行', () => {
+  const now=local(14);
+  const id='g-old';
+  const ref='qq|qq:private:123:873';
+  const receipt={at:now-1000,outcome:'sent',goalId:id,carrier:'qq',purpose:'已问过旧话题',
+    deliveryReceipts:[{ref,at:now-2000}]};
+  const pending={id:'p-old',source:'memo',createdAt:receipt.at,text:'想再问一次旧话题',sourceRefs:[]};
+  const unrelated={...pending,id:'p-unrelated',goalId:'',text:'跟上另一件独立的事'};
+  const goal={id,domain:'share',intent:'旧话题',status:'rejected',confidence:0.1,value:0.1,
+    feedbackRefs:[ref,'qq|qq:private:123:874'],expiresAt:now-1000,lastFeedbackAt:now-500};
+  const active=Array.from({length:7},(_,index)=>({id:'g-other-'+index,domain:'share',intent:'另一个想法',
+    status:'active',confidence:0.7,value:0.7}));
+  const goals=pruneGoals([...active,goal],now);
+  assert.equal(goals.filter(row=>row.status==='active').length,5);
+  assert.ok(goals.some(row=>row.id===id));
+  const state={...createPurposeState(now),pending:[pending,unrelated],history:[receipt],goals,lastGoalId:id,lastPurpose:'旧话题'};
+  const visible=projectPurposeState(state);
+  const prepared=projectPurposeFollowups(visible,goals,[{id:'quoted',sourceRefs:[ref]},{id:'ordinary',sourceRefs:[]}]);
+  assert.deepEqual(prepared.pending.map(row=>row.id),[unrelated.id]);
+  assert.deepEqual(prepared.materials.map(row=>row.id),['ordinary']);
+  assert.equal(prepared.lastPurpose,'');
+  assert.equal(prepared.history.length,0);
+  assert.equal(state.pending.length,2);
+  assert.equal(state.history.length,1);
+  const ambiguous=projectPurposeState({...state,history:[receipt,{...receipt,goalId:'g-other'}]});
+  assert.equal(ambiguous.pending[0].goalId,undefined);
+  assert.equal(projectPurposeFollowups(visible,[{...goal,status:'confirmed'}]).pending.length,2);
+  const inaccessible=projectPurposeState({...state,goals:[{...goal,sourceRefs:['qq|qq:private:123:874']}]},
+    {available:true,ownerKey:'private:123',refs:new Set(['qq:private:123:874'])});
+  assert.deepEqual(inaccessible.pending.map(row=>row.id),[unrelated.id]);
 });
 
 test('坏状态/摘要/相似度/素材行格式', () => {
@@ -417,7 +587,7 @@ test('目标假设：群友的目标不冒充我的 / 单次视频低置信 / �
   assert.ok(needAffinity('装个插件试试').install > 0.5);
 });
 
-test('目标反馈：主人说好→confirmed，主人说不要→rejected', () => {
+test('目标反馈只使用明确引用本次主动搭话的主人来信', () => {
   const now = local(14, 0);
   const c = normalizePurposeConfig({});
   const base = {
@@ -427,19 +597,53 @@ test('目标反馈：主人说好→confirmed，主人说不要→rejected', () 
     attempts: 1, lastActionAt: now - 3600000, createdAt: now - 7200000, lastSeenAt: now - 7200000,
     expiresAt: now + 86400000, evidence: [], sightings: 1, source: 'media',
   };
-  const positive = formGoalHypotheses({
-    materials: [{ kind: 'owner', text: '好啊，一起聊聊', at: now - 1800000 }],
-    goals: [base], observations: [], drives: {}, now, lastMasterAt: now - 1800000, config: c,
-  }).goals.find((g) => g.id === 'g-test');
+  const other = { ...base, id:'g-other', object:{ ...base.object,name:'另一件事' } };
+  const key='private:123';
+  const history=[
+    { at:now-3600000,outcome:'sent',carrier:'qq',goalId:base.id,
+      deliveryReceipts:[{ref:'qq|qq:private:123:301',at:now-3600000}] },
+    { at:now-3600000,outcome:'sent',carrier:'qq',goalId:other.id,
+      deliveryReceipts:[{ref:'qq|qq:private:123:302',at:now-3600000}] },
+  ];
+  const message=(id,text,quote,extra={})=>({
+    text,plain:text,messageId:id,quoteTargetIsSelf:Boolean(quote),replyToMessageId:quote,
+    isOwner:true,userId:'123',time:now-1800000,...extra,
+  });
+  const run=(messages,{previous=[base,other],access,rows=history}={})=>{
+    const packet=collectMaterials({now,ownerUin:'123',conversations:[{key,recentMessages:messages}],memorySourceAccess:access});
+    return formGoalHypotheses({
+      materials:packet.items,ownerFeedback:packet.ownerFeedback,history:rows,goals:previous,observations:[],
+      drives:{},now,lastMasterAt:now-1800000,config:c,sourceAccess:access,
+    }).goals;
+  };
+  const unlinked=run([
+    message('400','好啊，一起聊聊'),
+    message('401','以后别再提这件事','999'),
+    message('402','以后别再提这件事','302',{userId:'999'}),
+  ]);
+  assert.equal(unlinked.find(g=>g.id===base.id).confidence,0.5);
+  assert.equal(unlinked.find(g=>g.id===other.id).confidence,0.5);
+
+  const confirmation=message('403','好啊，一起聊聊','301');
+  const choices=run([confirmation,message('404','今天没空，下次吧','302')]);
+  const positive=choices.find(g=>g.id===base.id);
   assert.equal(positive.status, 'confirmed');
   assert.ok(positive.confidence > 0.5);
+  assert.equal(choices.find(g=>g.id===other.id).confidence,0.5);
+  assert.equal(run([confirmation],{previous:[positive]}).find(g=>g.id===base.id).confidence,positive.confidence);
 
-  const negative = formGoalHypotheses({
-    materials: [{ kind: 'owner', text: '不要，没空', at: now - 1800000 }],
-    goals: [{ ...base, confidence: 0.5 }], observations: [], drives: {}, now, lastMasterAt: now - 1800000, config: c,
-  }).goals.find((g) => g.id === 'g-test');
+  const refusal=message('405','以后别再提这件事','301');
+  const negative=run([refusal]).find(g=>g.id===base.id);
   assert.equal(negative.status, 'rejected');
   assert.ok(negative.confidence < 0.5);
+  assert.deepEqual(negative.feedbackRefs,['qq|qq:private:123:405','qq|qq:private:123:301']);
+  const access={available:true,ownerKey:key,refs:new Set(['qq:private:123:301'])};
+  assert.equal(run([refusal],{access}).find(g=>g.id===base.id).status,'active');
+  assert.equal(run([refusal],{rows:[]}).find(g=>g.id===base.id).status,'active');
+  const legacy=run([],{previous:[{...base,status:'confirmed',confidence:0.95,lastFeedbackAt:now-3600000}]})
+    .find(g=>g.id===base.id);
+  assert.equal(legacy.status,'active');
+  assert.equal(legacy.confidence,0.55);
 });
 
 test('appraisal：寂寞 / 羡慕 / 担心 / 好奇 / 兴奋 / 无聊', () => {

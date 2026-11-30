@@ -1,5 +1,13 @@
 # 踩坑档案（PITFALLS）
 
+## 2026-11-30 · 来源归属与真实用量
+
+- 选当前偏好时先核对说话人和时间，再判断来源可见性。较新陈述撤回时收起该项，避免把已经改口的说法恢复成当前偏好。
+- 宿主的原生摘要走 `compaction/summary`，助手用量累计没有这一项。B 站按摘要编号归属并去重。
+- 草稿和待回应状态保留，群聊的已回复批次只有本回合取得网关回执才消费。线上复核队列与宿主空闲后再重载。
+- 同版号的磁盘文件与已运行模块可能不同。重载后复查实际宿主进程、桥接连接及独立 B 站的原生模块。[架构审查](guides/ARCHITECTURE-REVIEW.md)
+
+
 工具返回图片或补载工具说明时，改变固定前缀的位置会导致后续请求重算。验收使用上一请求已写入的前缀作为分母，并逐题检查最终回复。配置、回滚开关和离线验证命令见[QQ 模型与上下文指南](guides/QQ-OPENAI-API.md)。
 
 
@@ -241,12 +249,12 @@ step/start → assistant/message → tool/call(mcp__snowluma__qq_wait_for_messag
 - 同一会话连续**空等**（arrived=false）最多 2 次；第 3 次直接返回 stopped: true, reason: consecutive-wait-limit 并在 message 里要求收尾；
 - 等待到新消息（arrived=true）就清零计数，正常「等回复」不受影响；
 - 短等待（timeoutMs < 5s，测试/探针常用）不参与计数，避免挡掉「等待中权限被撤销」的 403 语义；
-- 静默满足时响应带 shouldSleep: true + 
+- 静默满足时响应带 shouldSleep: true +
 extStep，明确告诉模型去 qq_set_wake_config 收尾。
 
 **验证**：
 pm run test:wait、
-pm run test:audit 全绿；桥接重启后 /api/status 仍 
+pm run test:audit 全绿；桥接重启后 /api/status 仍
 eady=true。
 
 ---

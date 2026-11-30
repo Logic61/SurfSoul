@@ -2,6 +2,7 @@
 //   node comment-del.mjs --oid <aid> --rpid <rpid> --bvid <BV> --dry | --go
 // 文档: docs/comment-add.md「删除评论」（x/v2/reply/del，只能删自己的）
 import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -29,6 +30,7 @@ console.log(`  type=1  oid=${oid}  rpid=${rpid}  csrf=***csrf***   cookie=SESSDA
 if (bvid) console.log(`  referer=https://www.bilibili.com/video/${bvid}/`)
 if (isDry) { console.log('\n[dry] 未删除。'); process.exit(0) }
 
+biliWrite.assertCurrent()
 const r = await fetch('https://api.bilibili.com/x/v2/reply/del', {
   method: 'POST',
   headers: {

@@ -30,6 +30,7 @@ import { sanitizeStickerText } from '../src/sticker-lib.js';
 import { createTokenLedger } from '../src/token-ledger.js';
 import { DEFAULT_PRICE_TABLE } from '../src/model-prices.js';
 import { createRejectFallback, normalizePresendReviewConfig } from '../src/presend-review.js';
+import { qqWithdrawalStop } from '../src/qq-wake-packets.js';
 
 const CONSOLE = { 'x-console-token': 'fixture-console-token' };
 let failures = 0;
@@ -441,6 +442,7 @@ await test('R16 appendSocialV2Message 保留 kind/emojiId/summary/subType', asyn
 
 await test('R17 reserved2 reply and legacy sends share review, target and quota', async () => {
   let verdict = false;
+  let category = 'style';
   const reviews = [];
   let pending;
   let fireFallback;
@@ -451,7 +453,7 @@ await test('R17 reserved2 reply and legacy sends share review, target and quota'
       normalizePresendReviewConfig,
       createPresendReviewer: () => ({review: async ({messages}) => {
         reviews.push([...messages]);
-        return verdict ? {allow:true} : {allow:false, score:45, threshold:75, reason:'换个落点', attempt:1, error:'测试退回'};
+        return verdict ? {allow:true} : {allow:false, category, score:45, threshold:75, reason:'换个落点', attempt:1, error:'测试退回'};
       }}),
       createRejectFallback: options => {
         pending = createRejectFallback({...options,
@@ -496,6 +498,13 @@ await test('R17 reserved2 reply and legacy sends share review, target and quota'
       h.cfg.socialV2.send.maxSendPerMinute=2;
       fireFallback(); await fallbackFinished;
       assert.equal(sent().length,2,'at the limit, a delayed message must not be sent');
+      category = 'wrong-target';
+      const previousTimer = fireFallback;
+      const wrongRecipient = await post('/api/send/reply',{...reply,message:'发错了人'});
+      assert.equal(wrongRecipient.status,422);
+      assert.equal(fireFallback,previousTimer,'a wrong-target reply must never schedule a delayed send');
+      assert.equal(pending.size(),0);
+      category = 'style';
       const privateToken=h.getSocialV2State('private:123').agentToken;
       const privateMsg=await post('/api/send/private',{userId:'123',message:'私聊',token:privateToken},privateToken);
       assert.equal(privateMsg.status,422);
@@ -671,7 +680,7 @@ await test('R22 收藏表情成功后取消同场退回文字，失败仍能重�
         if (!downloadWorks) throw Error('模拟下载失败');
         return {buffer:Buffer.from('89504e470d0a1a0a00000000','hex')};
       },
-      createPresendReviewer: () => ({review:async () => ({allow:false,score:45,threshold:75,reason:'修错对象',error:'测试退回'})}),
+      createPresendReviewer: () => ({review:async () => ({allow:false,category:'style',score:45,threshold:75,reason:'语气生硬',error:'测试退回'})}),
       createRejectFallback: options => (fallback = createRejectFallback({...options,
         setTimeoutFn: callback => { fire = callback; return 1; }, clearTimeoutFn: () => {}}))
     }
@@ -682,7 +691,7 @@ await test('R22 收藏表情成功后取消同场退回文字，失败仍能重�
     await withServer(h,async port => {
       const post = (route,body) => call(port,route,{method:'POST',token:st.agentToken,body});
       const sticker = () => post('/api/socialV2/send-sticker',{key,stickerId:'#19'});
-      const draft = await post('/api/send/group',{groupId:'456',message:'叫坏掉的那位去修另一位',token:st.agentToken});
+      const draft = await post('/api/send/group',{groupId:'456',message:'那你再认真想一下',token:st.agentToken});
       assert.equal(draft.status,422);
       assert.equal(fallback.size(),1);
       assert.equal((await sticker()).status,500);
@@ -700,6 +709,227 @@ await test('R22 收藏表情成功后取消同场退回文字，失败仍能重�
       assert.ok(st.recentMessages.at(-1).sticker);
     });
   } finally {fallback?.dispose(); await h.close();}
+});
+
+await test('R23 群聊同批五条未读送达后只消费已见普通唤醒，保留插话、@、引用和定时器', async () => {
+  let gatewayMode = 'failed';
+  const h = await bridgeHarness({
+    config:{sendDelayMs:0, snowluma:{httpUrl:'https://fixture.invalid'}},
+    globals:{fetch:async () => ({ok:true, json:async () => gatewayMode === 'failed'
+      ? {status:'failed',retcode:1} : {status:'ok',retcode:0,data:gatewayMode === 'missing' ? {} : {message_id:9001}}})},
+  });
+  try {
+    h.setMode('reserved2');
+    const key = 'group:456', st = h.getSocialV2State(key);
+    st.lastUnreadSeq = 1523;
+    function append(n, at=false, quote=false) {
+      h.appendSocialV2Message(key,'群友','消息'+n,'消息'+n,quote,false,n,[],'33',[],at);
+    }
+    for (let n=1524;n<=1528;n++) append(n);
+    const result = await h.deliverPrompt(key,'',{wakeReason:'anyMessage',wakeSeq:1525});
+    assert.equal(result.ok,true);
+    h.alignTurnTriggerStart(result.sessionId,key);
+    h.trackTurnEvent(result.sessionId,{type:'turn/start',data:{turn:2}});
+    const pending = seq => ({reason:'anyMessage',seq,wakeSeq:seq});
+    st.pendingWakeReasons = [1525,1526,1527,1528].map(pending);
+    append(1529); append(1530,true); append(1531,false,true);
+    st.pendingWakeReasons.push(...[1529,1530,1531].map(pending),{reason:'replyCheck',seq:1531});
+    const send = () => h.sendMessagesV2(key,['合成回复'],[],null);
+    await assert.rejects(send());
+    gatewayMode = 'missing';
+    await send();
+    assert.equal(st.pendingWakeReasons.length,8,'失败和缺少网关编号都不能消耗唤醒');
+    gatewayMode = 'ok';
+    await h.sendMessagesV2(key,['上一轮迟到的回执'],[],null,null,{turnId:result.sessionId+'/1'});
+    assert.equal(st.pendingWakeReasons.length,8,'旧回合的成功回执不能替新回合作答');
+    await send();
+    assert.deepEqual(Array.from(st.pendingWakeReasons,r=>[r.reason,r.seq]), [
+      ['anyMessage',1529],['anyMessage',1530],['anyMessage',1531],['replyCheck',1531],
+    ]);
+    assert.equal(st.unread.length,8,'发送回执不代替标读');
+    assert.equal(h.replayPendingWakeReasonsV2(key).action,'replayed');
+    assert.equal(st.pendingWakeSeq,1529);
+    clearTimeout(st.pendingWakeTimer);
+    st.pendingWakeTimer = null;
+    const second = await h.deliverPrompt(key,'',{wakeReason:'anyMessage',wakeSeq:1529});
+    assert.equal(second.ok,true);
+    h.alignTurnTriggerStart(result.sessionId,key);
+    h.trackTurnEvent(result.sessionId,{type:'turn/start',data:{turn:3}});
+    await send();
+    assert.deepEqual(Array.from(st.pendingWakeReasons,r=>r.seq),[1530,1531,1531],
+      '一个普通回复也不能吞掉快照内尚待处理的 @、引用和定时器');
+    st.unread = st.unread.filter(m=>m.seq!==1528);
+    st.pendingWakeReasons.unshift(pending(1528));
+    assert.equal(h.replayPendingWakeReasonsV2(key).action,'replayed');
+    assert.equal(st.pendingWakeSeq,1530,'跳过已不在未读中的旧锚点，继续调度真正的下一条');
+    clearTimeout(st.pendingWakeTimer);
+  } finally {await h.close();}
+});
+
+await test('R24 QQ 撤回后实时快照和未读只保留水位，独立来信仍可见', async () => {
+  const h = await bridgeHarness({ character: { id: 'live-withdrawal-fixture', epoch: 4 },
+    config: { ownerQQ: 123, allow: { private: ['123'], groups: ['456'] } } });
+  try {
+    h.setMode('reserved2');
+    h.setSelfIdentity('角色', '999');
+    const key = 'group:456';
+    const st = h.getSocialV2State(key);
+    const original = '撤回前看得到的朱红色列车站';
+    h.appendSocialV2Message(key,'来信人',original,original,false,false,'-841',
+      [{kind:'image',file:'old-photo'}],'35',['fixture-old-forward'],true);
+    assert.match(JSON.stringify(h.buildWakeSnapshotV2(key)),/朱红色列车站/u);
+    h.handleQqFeedbackRecall({post_type:'notice',notice_type:'group_recall',group_id:456,self_id:999,
+      user_id:35,operator_id:35,message_id:-841});
+    st.wakeConfig.infinite = false;
+    st.wakeConfig.sleepUntil = new Date(Date.now()+60_000).toISOString();
+    await h.sendWakePromptV2(key,'atMention',1);
+    assert.ok(st.sleepTimer,'撤回早先的触发后仍保留定时唤醒');
+    assert.equal((await h.deliverPrompt(key,'',{wakeReason:'atMention',wakeSeq:1,silent:true})).skipped,true);
+    assert.equal(h.calls.prompts.length,0,'撤回的唯一唤醒锚点不会浪费一轮');
+    h.appendSocialV2Message(key,'另一位','还在筹备新的展览','还在筹备新的展览',false,false,'-842',[],'36',[],true);
+    const packet = h.buildWakeSnapshotV2(key);
+    assert.doesNotMatch(JSON.stringify(packet),/朱红色列车站/u);
+    assert.match(JSON.stringify(packet),/筹备新的展览/u);
+    assert.equal(packet.readThroughSeq,2);
+    assert.equal((await h.deliverPrompt(key,'',{wakeReason:'atMention',wakeSeq:1,silent:true})).ok,true);
+    assert.equal(h.calls.prompts.length,1);
+    const submitted = h.calls.prompts[0].content[0].text;
+    assert.doesNotMatch(submitted,/朱红色列车站/u);
+    assert.match(submitted,/筹备新的展览/u);
+    await withServer(h,async port => {
+      const response = await call(port,'/api/socialV2/unread?key=group:456',{token:st.agentToken});
+      assert.equal(response.status,200);
+      assert.doesNotMatch(JSON.stringify(response.json),/朱红色列车站/u);
+      assert.equal(response.json.readThroughSeq,2);
+      for (const ref of ['-841','1']) {
+        const detail = await call(port,`/api/socialV2/message-detail?key=group:456&messageId=${ref}`,{token:st.agentToken});
+        assert.equal(detail.status,200);
+        assert.equal(detail.json.info,null);
+        assert.equal(detail.json.recalled,true);
+        const image = await call(port,`/api/images/message?key=group:456&messageId=${ref}`,{token:st.agentToken});
+        assert.equal(image.status,200);
+        assert.equal(image.json.recalled,true);
+        assert.deepEqual(image.json.images,[]);
+      }
+      const forwarded = await call(port,'/api/socialV2/forward-message?key=group:456&id=fixture-old-forward',{token:st.agentToken});
+      assert.equal(forwarded.status,404);
+    });
+    assert.equal(st.recentMessages[0].plain,original,'取材时排除，原窗口仍可查验');
+  } finally { await h.close(); }
+});
+
+await test('R25 正在作答时撤回锚点会停掉旧草稿，引用者自己的新话和顺序仍可读取', async () => {
+  const h = await bridgeHarness({ character:{id:'draft-withdrawal-fixture',epoch:1},
+    config:{sendDelayMs:0, snowluma:{httpUrl:'https://fixture.invalid'},fishGuard:{enabled:false}} });
+  try {
+    h.setMode('reserved2');
+    h.setSelfIdentity('角色','999');
+    const key = 'group:456', st = h.getSocialV2State(key);
+    const original = '撤回的橙色票根要藏在柜子后面';
+    const after = '我只是在问展览还有多久结束';
+    const textSegment = content => ({type:'text',data:{text:content}});
+    h.bot.getMessage = async id => id === -851 ? {group_id:456, user_id:35,
+      sender:{user_id:35,nickname:'引文作者'}, message:[textSegment(original)]} : null;
+    h.appendSocialV2Message(key,'引文作者',original,original,false,false,'-851',[],'35',[],true);
+    const wake = await h.deliverPrompt(key,'',{wakeReason:'atMention',wakeSeq:1,silent:true});
+    h.alignTurnTriggerStart(wake.sessionId,key);
+    h.trackTurnEvent(wake.sessionId,{type:'turn/start',data:{turn:1}});
+    await h.handleIncoming('group',456,{post_type:'message',message_type:'group',group_id:456,self_id:999,
+      user_id:36,message_id:-852,sender:{nickname:'另一位'},message:[{type:'reply',data:{id:'-851'}},textSegment(after)]},h.cfg);
+    assert.match(st.recentMessages.at(-1).text,/橙色票根/u);
+    assert.deepEqual(Array.from(st.recentMessages.at(-1).quoteSourceIds),['-851']);
+    h.handleQqFeedbackRecall({post_type:'notice',notice_type:'group_recall',group_id:456,self_id:999,
+      user_id:35,operator_id:35,message_id:-851});
+    await assert.rejects(h.sendMessagesV2(key,['旧草稿'],[],null),{statusCode:409});
+    const gatewaySends = () => h.calls.http.filter(item => String(item.url).endsWith('/send_group_msg'));
+    assert.equal(gatewaySends().length,0);
+    await withServer(h,async port => {
+      const token = st.agentToken;
+      const recent = await call(port,'/api/socialV2/recent?key=group:456',{token});
+      assert.equal(recent.status,200);
+      assert.equal(recent.json.messages[0].text,'[消息已撤回]');
+      assert.equal(recent.json.messages[1].text,after);
+      assert.doesNotMatch(JSON.stringify(recent.json),/橙色票根/u);
+      const detail = await call(port,'/api/socialV2/message-detail?key=group:456&messageId=2',{token});
+      assert.equal(detail.json.info.text,after);
+      assert.doesNotMatch(JSON.stringify(detail.json),/橙色票根/u);
+    });
+    await assert.rejects(h.sendMessagesV2(key,['不能继续引用','也不能发后续片段'],[],'-851'),{statusCode:409});
+    assert.equal(gatewaySends().length,0);
+    await h.sendMessagesV2(key,['接重新看过的新话题'],[],null);
+    assert.equal(gatewaySends().length,1);
+  } finally { await h.close(); }
+});
+
+await test('R26 宿主撤回终止安静结算，保留独立的新唤醒', async () => {
+  const h=await bridgeHarness();
+  try {
+    h.setMode('reserved2');
+    const key='group:456';
+    const st=h.getSocialV2State(key);
+    h.appendSocialV2Message(key,'群友','这条是后来独立收到的 @','这条是后来独立收到的 @',false,false,-961,[],'35',[],true);
+    st.pendingWakeReasons=[{reason:'atMention',seq:1,wakeSeq:1}];
+    assert.equal(h.settleWithdrawnQqTurnV2(key,{kind:'error',error:{message:'普通模型故障'}}),false);
+    assert.equal(st.pendingWakeReasons.length,1);
+    assert.equal(h.settleWithdrawnQqTurnV2(key,{kind:'error',error:{message:qqWithdrawalStop}}),true);
+    assert.equal(st.pendingWakeReasons.length,0);
+    assert.equal(st.pendingWakeSeq,1);
+    assert.equal(h.calls.prompts.length,0);
+    assert.equal(h.calls.http.length,0);
+    clearTimeout(st.pendingWakeTimer);
+  } finally { await h.close(); }
+});
+
+await test('R27 B 站亲历评审凭据只跟实际来信和回复对象走', async () => {
+  const bvid='BV1Sx411y7aF';
+  const query=`${bvid} 你自己真在电脑上测过吗？`;
+  const observed=[];
+  let readOriginal;
+  const h=await bridgeHarness({
+    config:{biliBridge:{enabled:true,memory:{enabled:true}},socialV2:{review:{enabled:true}}},
+    globals:{normalizePresendReviewConfig,
+      createBiliMemory:()=>({actionReviewEvidence:value=>value===query ? {bvid,frameSample:false} : null}),
+      createPresendReviewer:()=>({async review({readActionEvidence}) {
+        readOriginal ??= readActionEvidence;
+        observed.push(readActionEvidence());
+        return {allow:false,category:'contradiction',score:45,threshold:80,reason:'仅核对是否送评',error:'测试退回'};
+      }}),
+    },
+  });
+  try {
+    h.setMode('reserved2');
+    const key='group:456', st=h.getSocialV2State(key);
+    const sid='fixture-bili-review';
+    h.state.sessions[key]=sid;
+    h.appendSocialV2Message(key,'甲',query,query,false,false,'-432',[],'9');
+    const anchor=st.recentMessages.at(-1);
+    h.activeTurnTriggers.set(sid,{wakeReason:'atMention',wakeAnchor:anchor,updatedAt:Date.now()});
+    await withServer(h,async port=>{
+      const post=async (body,endpoint='/api/send/group') => {
+        const result=await call(port,endpoint,{method:'POST',token:st.agentToken,
+          body:{groupId:'456',message:'我没在电脑上实测过这段。',token:st.agentToken,...body}});
+        assert.equal(result.status,422,result.json.error);
+      };
+      await post({});
+      await post({key,messages:['我没在电脑上实测过这段。']},'/api/socialV2/send-burst');
+      h.activeTurnTriggers.delete(sid);
+      assert.equal(readOriginal(),null);
+      assert.deepEqual(readOriginal(true),{bvid,frameSample:false});
+      h.activeTurnTriggers.set(sid,{wakeReason:'atMention',wakeAnchor:anchor,updatedAt:Date.now()});
+      assert.equal(readOriginal(true),null);
+      await post({atUserId:'10'});
+      h.appendSocialV2Message(key,'乙','晚上吃什么','晚上吃什么',false,false,'-435',[],'10');
+      await post({});
+      await post({replyToMessageId:String(anchor.seq),atUserId:'9'},'/api/send/reply');
+      await post({key,messages:'我没在电脑上实测过这段。',replyToMessageId:String(anchor.seq),atUserId:'9'},'/api/socialV2/send-message');
+      await post({replyToMessageId:String(st.recentMessages.at(-1).seq)},'/api/send/reply');
+      h.cfg.biliBridge.memory.enabled=false;
+      await post({replyToMessageId:String(anchor.seq)},'/api/send/reply');
+    });
+    const proof={bvid,frameSample:false};
+    assert.deepEqual(observed,[proof,proof,null,null,proof,proof,null,null]);
+    assert.equal(h.calls.http.filter(call=>String(call.url).endsWith('/send_group_msg')).length,0);
+  } finally {await h.close();}
 });
 
 if (failures) {

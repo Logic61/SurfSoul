@@ -1,0 +1,55 @@
+diff --git a/lib/session-delivery.js b/lib/session-delivery.js
+index ab623c9..6ff0fc2 100644
+--- a/lib/session-delivery.js
++++ b/lib/session-delivery.js
+@@ -78,7 +78,9 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+         if (migrating && state.pendingRequest) throw Error('上一条私信仍待确认，保留原会话与回执')
+         // Plain-text snapshots from the old layout cannot be separated from user history.
+         // Move at a quiet boundary and leave that entire conversation in the journal.
+-        const legacyHandoff = runtimeShared && !migrating && !state.sharedContextAtRequest
++        const sameCharacterLayout = migrating && !scopedKey && typeof state.sharedCharacter === 'string' &&
++          state.sharedCharacter === cfg.sharedMemory?.character
++        const legacyHandoff = sameCharacterLayout || (runtimeShared && !migrating && !state.sharedContextAtRequest)
+         const replayingReceipt = legacyHandoff && !!state.pendingRequest
+         if (replayingReceipt && state.pendingRequest !== request.requestId) throw Error('上一条私信仍待确认')
+         const handoff = legacyHandoff && !replayingReceipt ? await inspectHandoff(state.id,signal) : null
+diff --git a/tests/shared-memory.test.mjs b/tests/shared-memory.test.mjs
+index 8ea8695..e883601 100644
+--- a/tests/shared-memory.test.mjs
++++ b/tests/shared-memory.test.mjs
+@@ -102,6 +102,35 @@ test('legacy compatibility re-reads shared bytes after an awaited session creati
+   await delivery.send({mode:'queue',content:[{type:'text',text:'TASK'}]})
+ })
+ 
++test('the same saved character waits for an unscoped legacy session and keeps its preset', async t => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'whale-layout-handoff-'))
++  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
++  const file = path.join(dir,'whale-session.json')
++  const saved = {id:'bili-whale',startedAt:1,sharedCharacter:'one'}
++  fs.writeFileSync(file,JSON.stringify(saved))
++  const created = [], sent = []
++  let host = null, inspections = 0
++  const delivery = createSessionDelivery({
++    dshHome:dir,cwd:dir,sessionId:saved.id,cli:'/fixture/bili.mjs',
++    config:()=>({sharedMemory:{character:'one'}}),roleKey:()=>keyForIdentity('one/7'),sharedAtRequest:()=>true,
++    async inspectHandoff(id) { assert.equal(id,saved.id); inspections++; return host },
++    controller:{create:async request=>created.push(request),prompt:async request=>sent.push(request)},
++  })
++  const send = requestId => delivery.send({requestId,mode:'queue',content:[{type:'text',text:'TASK'}]})
++  await assert.rejects(send('busy'), /等待原会话空闲/u)
++  assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),saved)
++  assert.equal(created.length,0)
++  assert.equal(sent.length,0)
++
++  host = {seq:26,agentPreset:'bili-fixture-preset'}
++  await send('settled')
++  assert.equal(inspections,3)
++  assert.equal(created[0].agentPreset,host.agentPreset)
++  assert.notEqual(sent[0].sessionId,saved.id)
++  assert.equal(sent[0].requestId,'settled')
++  assert.equal(delivery.allowsSession(saved.id),false)
++})
++
+ test('scheduler reconnects the contributor immediately for a loaded shared session', t => {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'whale-shared-startup-'))
+   const cfg = path.join(dir,'bili-whale.config.json')

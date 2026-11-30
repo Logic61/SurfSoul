@@ -5,7 +5,8 @@ import { apply, createOpenAiAdapter } from '../plugins/surfcore/lib/qq-codex-pro
 import { MODELSNEXUS_PROVIDER } from '../plugins/surfcore/lib/qq-modelsnexus.js';
 
 const syntheticKey = 'mock-not-a-real-key';
-const action = {action:'qq_safe',arguments:'{"token":"QQ_SESSION_TOKEN_1"}',text:''};
+const qqTool = 'mcp__snowluma__qq_reply';
+const action = {action:qqTool,arguments:'{"groupId":"42","token":"QQ_SESSION_TOKEN_1"}',text:''};
 const key = syntheticKey;
 const token = 'a'.repeat(48); // synthetic; cannot authorize anything
 const result = (output, extra={})=>({
@@ -88,7 +89,7 @@ const providers=[];
 apply({attachments:{},llm:{registerAdapter(ids,a){providers.push([ids[0],a.providerInfo().id]);}}});
 assert.deepEqual(providers,[['surfcore-codex-cli','surfcore-codex-cli'],[OPENAI_QQ_PROVIDER,OPENAI_QQ_PROVIDER],
   [MODELSNEXUS_PROVIDER,MODELSNEXUS_PROVIDER]]);
-const options={model:'gpt-6.2-sol',reasoningEffort:'low',system:'fixture',messages:[{role:'user',content:[{type:'text',text:token},{type:'image',attachment:'fake'}]}],tools:[{name:'qq_safe'}]};
+const options={model:'gpt-6.2-sol',reasoningEffort:'low',system:'fixture',messages:[{role:'user',content:[{type:'text',text:token},{type:'image',attachment:'fake'}]}],tools:[{name:qqTool}]};
 const output=[];
 for await (const piece of adapter.stream(options)) output.push(piece);
 const request = packets.shift();
@@ -100,12 +101,41 @@ assert.equal(request.tools,undefined);
 assert.equal(request.previous_response_id,undefined);
 assert.equal(request.text.format.type,'json_schema');
 assert.equal(request.text.format.strict,true);
-assert.deepEqual(request.text.format.schema.properties.action.enum,['end','qq_safe']);
+assert.deepEqual(request.text.format.schema.properties.action.enum,['end',qqTool]);
 assert(request.input[0].content[0].text.includes('QQ_SESSION_TOKEN_1'));
 assert.equal(request.input[0].content[1].type,'input_image');
 assert(request.input[0].content[1].image_url.startsWith('data:image/jpeg;base64,'));
 assert.equal(JSON.parse(output.find(x=>x.type==='block-end').block.arguments).token,token);
 assert.deepEqual(output.find(x=>x.type==='usage').usage,{inputTokens:14,outputTokens:8,cacheReadTokens:3,cacheWriteTokens:0,reasoningTokens:2});
+{
+  const legacyToken = 'beef'.repeat(8);
+  const media = 'c1f2'.repeat(8);
+  const lifeTool = 'mcp__life-settings__life_state';
+  const foreignTool = 'mcp__reference_notes__lookup';
+  const options = { model:'gpt-6.2-sol',reasoningEffort:'low',
+    system:`【生活参数工具令牌】life_* 工具要带会话令牌 ${legacyToken}（只随本次调用使用）。`,
+    messages:[{role:'user',content:[{type:'text',text:`用户要找的是图 ${media}。`}]}],
+    tools:[{name:lifeTool},{name:foreignTool}],
+  };
+  const call = async (name,argumentsObject) => {
+    const adapter = createOpenAiAdapter({},async envelope=>{
+      const request = JSON.stringify(envelope);
+      assert.ok(!request.includes(legacyToken));
+      assert.ok(request.includes(media));
+      return {output:{action:name,arguments:JSON.stringify(argumentsObject),text:''}};
+    });
+    const items = await Array.fromAsync(adapter.stream(options));
+    return JSON.parse(items.find(item=>item.type==='block-end').block.arguments);
+  };
+  const handle = 'QQ_SESSION_TOKEN_1';
+  assert.deepEqual(await call(lifeTool,{key:'private:123',token:handle}),{key:'private:123',token:legacyToken});
+  assert.deepEqual(await call(foreignTool,{token:handle,id:media}),{token:handle,id:media});
+  assert.deepEqual(await call(foreignTool,{token:'unrelated',id:media}),{token:'unrelated',id:media});
+  await assert.rejects(call(foreignTool,{filter:{term:legacyToken}}),error=>{
+    assert.ok(!error.message.includes(legacyToken));
+    return /QQ 会话凭据/u.test(error.message);
+  });
+}
 const turn = {model:'gpt-6.2-astra',system:'fixture',input:[{type:'text',text:'synthetic only'}],schema:request.text.format.schema,effort:'low'};
 const end = {action:'end',arguments:'{}',text:'mock'};
 assert.deepEqual((await openAiQqTurn(turn,{key,fetchImpl:async()=>ok(result(end))})).output,end);

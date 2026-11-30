@@ -1,9 +1,9 @@
 // selfNote 自我认知层（2026-11-02）「接线」回归：真实 bridge.js + 夹具网关 + 临时 DSH_HOME，绝不连真 QQ。
 //
 // 覆盖：
-//   1. 源码接线：桥接/工具描述都认得 selfNote 这一类；注入被 reason==='bootstrap' 门控；
-//   2. 端到端：写入 → 重复只刷新 → bootstrap 注入一次（私聊/群聊共享）→ 非 bootstrap 不注入；
-//   3. 查询（分类/全部）、清空全部不碰 selfNote、删除单条、显式清空 selfNote、关闭开关后不注入。
+//   1. 模型提交走成长提案，旧记录留在管理台；
+//   2. 真实管理 HTTP 写入、去重、脱敏、查询、删除和清空；
+//   3. 会话重建和工具边界阻止旧记录进入三种 QQ 场合的模型视图。
 //
 // 运行：node scripts/test-self-note-wiring.mjs
 import assert from 'node:assert/strict';
@@ -13,10 +13,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
+import { fixedQqContext } from '../src/qq-session-context.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CONSOLE_TOKEN = 'fixture-console-token';
 const OWNER = 'private:123';
+const GUEST = 'private:124';
 const GROUP = 'group:456';
 const NOTE_A = '我最近好像更能接受「不知道」了，不会硬答。';
 const NOTE_A_NORMALIZED = '我最近好像更能接受「不知道」了，不会硬答';
@@ -27,14 +29,14 @@ function read(rel) {
   return fs.readFileSync(path.join(ROOT, rel), 'utf8');
 }
 
-function post(port, route, body) {
+function post(port, route, body, headers = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request({
       hostname: '127.0.0.1',
       port,
       path: `/api/socialV2/${route}`,
       method: 'POST',
-      headers: { 'x-console-token': CONSOLE_TOKEN, 'content-type': 'application/json' }
+      headers: { 'x-console-token': CONSOLE_TOKEN, 'content-type': 'application/json', ...headers }
     }, (res) => {
       let raw = '';
       res.setEncoding('utf8');
@@ -51,14 +53,14 @@ function post(port, route, body) {
   });
 }
 
-function get(port, route) {
+function get(port, route, headers = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request({
       hostname: '127.0.0.1',
       port,
       path: `/api/socialV2/${route}`,
       method: 'GET',
-      headers: { 'x-console-token': CONSOLE_TOKEN }
+      headers: { 'x-console-token': CONSOLE_TOKEN, ...headers }
     }, (res) => {
       let raw = '';
       res.setEncoding('utf8');
@@ -84,12 +86,11 @@ async function withServer(h) {
 const selfNotesFile = (h) => path.join(h.temp, 'dsh', 'surfcore', 'memory', 'self-notes.json');
 const memoryRoute = (category) => `memory?key=${encodeURIComponent(OWNER)}${category ? `&category=${category}` : ''}`;
 
-test('源码接线：selfNote 有独立模块、写入端点、bootstrap 门控、工具描述可发现', () => {
+test('源码接线：模型能提议习惯，旧记录提供控制台管理端点', () => {
   const bridge = read('src/bridge.js');
   const mcp = read('src/mcp-snowluma-safe.js');
   assert.match(bridge, /from '\.\/self-notes\.js'/, '桥接没有引入 selfNote 模块');
   assert.match(bridge, /if \(category === 'selfNote'\)/, '写入/删除端点没有 selfNote 分支');
-  assert.match(bridge, /sessionOpening && cfg\.socialV2\?\.selfNotes\?\.enabled !== false/, '注入没有按实际会话首次投递门控');
   assert.match(bridge, /qq_memory_append\(category="selfNote"/, 'bootstrap 提示没有告诉她怎么写');
   assert.match(mcp, /'rule', 'selfNote'\]/, 'qq_memory_* 工具的参数枚举缺 selfNote');
   assert.match(mcp, /selfNote=/, '工具描述里没有 selfNote 的说明');
@@ -105,7 +106,7 @@ test('源码接线：selfNote 有独立模块、写入端点、bootstrap 门控�
   assert.match(consoleHtml, /\/api\/socialV2\/self-notes/, '控制台 JS 没接 selfNote 接口');
 });
 
-test('端到端：写入 → bootstrap 注入一次 → 查询/清空/删除', async () => {
+test('端到端：管理台写入、查询、清空与去重', async () => {
   const h = await bridgeHarness({ config: { ownerQQ: 123, allow: { private: ['123'], groups: ['456'] } } });
   const server = await withServer(h);
   try {
@@ -138,15 +139,14 @@ test('端到端：写入 → bootstrap 注入一次 → 查询/清空/删除', a
       key: OWNER, category: 'selfNote', content: secretNote.replace(token, '***')
     })).data.ok, true);
 
-    // 3) 只在 bootstrap 注入一次（换新会话才读），平时不刷屏
+    // 3) 主人的模型会话也只使用证据明确的成长条目。
     const boot = h.buildWakePromptV2(OWNER, 'bootstrap');
-    assert.ok(boot.includes(BLOCK_HEADER), 'bootstrap 必须带自我记录块');
-    assert.ok(boot.includes(NOTE_A_NORMALIZED), '块里要有她写过的那句');
+    assert.equal(boot.includes(BLOCK_HEADER), false);
+    assert.equal(boot.includes(NOTE_A_NORMALIZED), false);
     for (const reason of ['question', 'replyCheck', 'timeout', 'proactiveCheck', 'atMention']) {
       assert.equal(h.buildWakePromptV2(OWNER, reason).includes(BLOCK_HEADER), false, `${reason} 不该每轮注入自我记录`);
     }
-    // 按角色共享：群聊换新会话也读得到同一个「我」
-    assert.ok(h.buildWakePromptV2(GROUP, 'bootstrap').includes(BLOCK_HEADER), '群聊 bootstrap 也应读到同一份自我记录');
+    assert.equal(h.buildWakePromptV2(GROUP, 'bootstrap').includes(NOTE_A_NORMALIZED), false);
 
     // 4) 查询：分类查 / 全部查
     const byCategory = await get(server.port, memoryRoute('selfNote'));
@@ -215,18 +215,49 @@ test('控制台接口：角色级 self-notes 列表/添加/删除/清空（不�
   }
 });
 
-test('开关关闭：文件里存着记录也不注入（可回滚）', async () => {
-  const h = await bridgeHarness({ config: { socialV2: { selfNotes: { enabled: false } } } });
+test('旧会话退休，新的 QQ 会话和普通工具无法读取或管理旧记录', async () => {
+  const keys = [OWNER, GUEST, GROUP];
+  const policy = key => JSON.stringify(['reserved2', 'qq-chat-v2', null, ...(key === GUEST ? ['shared-memory-docs'] : [])]);
+  const h = await bridgeHarness({
+    config: { ownerQQ: 123, allow: { private: ['123', '124'], groups: ['456'] } },
+    savedState: {
+      sessions: Object.fromEntries(keys.map((key, index) => [key, `old-self-note-${index}`])),
+      sessionPolicies: Object.fromEntries(keys.map(key => [key, policy(key)])),
+    },
+  });
+  const server = await withServer(h);
   try {
-    const file = selfNotesFile(h);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({
-      version: 1,
-      notes: [{ text: NOTE_A, createdAt: Date.now(), lastTouchedAt: Date.now() }]
-    }), 'utf8');
-    const boot = h.buildWakePromptV2(OWNER, 'bootstrap');
-    assert.equal(boot.includes(BLOCK_HEADER), false, 'enabled=false 时不应注入');
+    h.setMode('reserved2');
+    await h.reconcileSessionPolicies();
+    assert.deepEqual(keys.map(key => h.state.sessions[key]), [undefined, undefined, undefined]);
+    const added = await post(server.port, 'self-notes', { text: NOTE_A });
+    assert.equal(added.data.total, 1);
+    for (const key of keys) {
+      await h.deliverPrompt(key, '', { wakeReason: 'bootstrap', silent: true });
+      const actual = h.calls.prompts.at(-1).content[0].text;
+      assert.match(actual, /【本会话总提示】/);
+      assert.equal(actual.includes(NOTE_A_NORMALIZED), false);
+      const headers = { 'x-agent-call': '1', 'x-agent-token': h.getSocialV2State(key).agentToken };
+      const memoryUrl = `memory?key=${encodeURIComponent(key)}`;
+      for (const route of [memoryUrl, memoryUrl + '&category=selfNote']) {
+        const result = await get(server.port, route, headers);
+        assert.equal(result.status, 200);
+        assert.deepEqual(result.data.raw.selfNotes, []);
+        assert.equal(result.raw.includes(NOTE_A_NORMALIZED), false);
+      }
+      const removed = await post(server.port, 'memory-remove', { key, category: 'activeTopic', content: '无关话题' }, headers);
+      const cleared = await post(server.port, 'memory-clear', { key }, headers);
+      for (const result of [removed, cleared]) {
+        assert.equal(result.status, 200);
+        assert.equal(result.data.block, '');
+      }
+      assert.equal((await get(server.port, 'self-notes', headers)).status, 403);
+      assert.equal((await post(server.port, 'self-notes/clear', {}, headers)).status, 403);
+    }
+    assert.equal((await get(server.port, 'self-notes')).data.total, 1);
+    assert.doesNotMatch(fixedQqContext(`【你的身份】云团\n${BLOCK_HEADER}\n${NOTE_A_NORMALIZED}\n【反AI味】自然`), /更能接受/u);
   } finally {
+    await server.close();
     await h.close();
   }
 });

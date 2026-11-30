@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { QWEN_VOICE_LANGUAGES } from './qwen-voice.js';
 // 出站文本的敏感信息拦截**统一由桥接负责**（bridge.js 的 auditAndSend / 各发送端点的
 // SENSITIVE_RE 校验）：所有 QQ 发送都经由桥接 HTTP API，因此 MCP 侧不再重复实现一遍。
 // 这里 import 只用于「出站审计口径一致」的说明，不在 MCP 内做拦截——
@@ -172,6 +173,14 @@ async function agentApi(path, init = {}) {
     throw new Error(errorText(body.error, '桥接 API 返回 ok:false（未说明原因）'));
   }
   return body;
+}
+
+function slangToolResult(data) {
+  const {slangReceipt,...visible} = data ?? {};
+  return {
+    content:[{type:'text',text:serializeModelData(visible)}],
+    ...(slangReceipt?.version===1 ? {structuredContent:{surfcoreQqSlang:slangReceipt}} : {}),
+  };
 }
 
 /**
@@ -571,7 +580,7 @@ server.tool(
   async ({ key, token, includeRole }) => {
     try {
       const data = await agentApi(`/api/socialV2/prompt?key=${encodeURIComponent(key)}${includeRole ? '&includeRole=true' : ''}`, { headers: { 'x-agent-token': token } });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      return slangToolResult(data);
     } catch (error) {
       return { content: [{ type: 'text', text: `获取提示词失败：${error?.message ?? error}` }], isError: true };
     }
@@ -1190,7 +1199,7 @@ server.tool(
 
 server.tool(
   'qq_memory_append',
-  '记录一条轻量记忆：activeTopic=进行中的话题；pendingThought=你想说但还没说的话；memberImpression=对某位群友的印象；rule=**规矩/说话习惯**（主人定的：「以后别叫管理员」「群里别发路径」这类，要当指令遵守、不是普通记忆）；selfNote=**对你自己**的叙述（你发现自己最近变成什么样、想留住/想改掉什么）——一句一条、不写日记，按角色共享，只在换新会话的第一轮出现一次，不每轮刷屏。记忆会持久化，并在后续唤醒/qq_get_prompt 中自动出现。rule 必须用 extra.scope 指定生效场合：global=所有场合都认（私聊里定的规矩群里也认）/ private=只私聊 / group=任何群 / group:<群号>=只在那个群 / here=当前场合。不写 scope 默认 global。',
+  '记录一条轻量记忆。activeTopic=进行中的话题，pendingThought=待续想法，memberImpression=对群友的印象，rule=本场规矩，使用 extra.scope="here"。selfNote=依据本轮来信想留住或调整的表达习惯，每次一句，最多160字。桥接返回提案号，主人预览、批准并应用后才影响后续回复。角色模式下，全局人格调整由主人私聊 /growth 管理。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -1221,11 +1230,11 @@ server.tool(
 
 server.tool(
   'qq_memory_query',
-  '查看当前会话的轻量记忆：进行中的话题、你想说但还没说的话、对群友的印象、按场合生效的规矩（只读）。跨场合的全局规矩也会合并在里面。不传 category 时还会带上【你对自己的记录】（按角色共享的 selfNote）。',
+  '查看当前会话的轻量记忆，包括进行中的话题、待续想法、对群友的印象与本场适用的规矩。已生效的角色成长条目随会话提示更新。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-    category: z.enum(['activeTopic', 'pendingThought', 'memberImpression', 'rule', 'selfNote']).optional().describe('可选：只看某一类记忆（selfNote=你对自己的记录）')
+    category: z.enum(['activeTopic', 'pendingThought', 'memberImpression', 'rule', 'selfNote']).optional().describe('可选类别，旧 selfNote 查询返回空列表')
   },
   async ({ key, token, category }) => {
     try {
@@ -1241,11 +1250,11 @@ server.tool(
 
 server.tool(
   'qq_recall',
-  '按关键词查过去对话和文档里的原话，返回带时间和出处的记录。群聊里只能查本群与共享文档；主人私聊可查所有会话。查自己的经历时以原话为准；陌生词先用 qq_slang_query。',
+  '需要核对过去的事时查原话，返回带时间和出处的记录。可以用对方的自然问句，也可以用专名或日期。注意前后改口和说话人，证据不够时说明记不清。群聊和非主人私聊只查本场合与共享文档，主人私聊可按设置跨会话查找。陌生词先用 qq_slang_query。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-    query: z.string().describe('要查的关键词/短语（具体名词、人名、事件词更容易命中）'),
+    query: z.string().describe('简短的原问题或检索词，保留事件、对象和已知日期，如“上次停电时，那件能发光的东西放在哪？”'),
     limit: z.number().optional().describe('返回条数，默认 3，最多 10')
   },
   async ({ key, token, query, limit }) => {
@@ -1255,7 +1264,12 @@ server.tool(
       const data = await agentApi(`/api/socialV2/recall?${q.toString()}`, { headers: { 'x-agent-token': token } });
       const block = data && typeof data.block === 'string' && data.block ? data.block : '';
       const meta = { ok: data?.ok !== false, hits: Array.isArray(data?.hits) ? data.hits.length : 0 };
-      return { content: [{ type: 'text', text: block || `没有找到与「${query}」相关的原文。` }], ...(meta.ok ? {} : { isError: true }) };
+      const receipt = data?.recallReceipt;
+      return {
+        content: [{ type: 'text', text: block || `没有找到与「${query}」相关的原文。` }],
+        ...(meta.ok ? {} : { isError: true }),
+        ...(meta.ok && block && receipt?.version === 1 ? { structuredContent: { surfcoreQqRecall: receipt } } : {}),
+      };
     } catch (error) {
       return { content: [{ type: 'text', text: `原文召回失败：${error?.message ?? error}` }], isError: true };
     }
@@ -1264,7 +1278,7 @@ server.tool(
 
 server.tool(
   'qq_memory_remove',
-  '删除一条轻量记忆：activeTopic/pendingThought/rule/selfNote 用 content 匹配原文删除；memberImpression 用 target 参数指定群友名字删除。',
+  '删除一条本场轻量记忆。activeTopic、pendingThought 和 rule 用 content 匹配。memberImpression 用 target 指定群友。旧 selfNote 由本人在控制台管理。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -1288,7 +1302,7 @@ server.tool(
 
 server.tool(
   'qq_memory_clear',
-  '清空轻量记忆：不传 category 清空全部（**不碰 selfNote**，它是按角色共享的自我记录）；传 activeTopic/pendingThought/memberImpression/rule/selfNote 只清空对应类别。',
+  '清空本场轻量记忆。可以指定 activeTopic、pendingThought、memberImpression 或 rule。旧 selfNote 由本人在控制台管理。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -1320,7 +1334,7 @@ server.tool(
     try {
       const query = q ? `&q=${encodeURIComponent(String(q))}` : '';
       const data = await agentApi(`/api/socialV2/slang/query?key=${encodeURIComponent(key)}${query}`, { headers: { 'x-agent-token': token } });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      return slangToolResult(data);
     } catch (error) {
       return { content: [{ type: 'text', text: `查询黑话失败：${error?.message ?? error}` }], isError: true };
     }
@@ -1588,17 +1602,18 @@ if (cfg.socialV2?.voice?.enabled !== false && cfg.socialV2?.tools?.sendVoice !==
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
       voice: z.string().optional().describe('语音库里的文件名（来自 qq_list_voices 的 name，可带子目录/可省略扩展名）。与 text 二选一'),
       text: z.string().optional().describe('要说的话，现场合成一条语音。与 voice 二选一'),
+      language: z.enum(QWEN_VOICE_LANGUAGES).optional().describe('按话题和听众自己选语种，text 写成相应的语言。普通话可省略。粤语 zh-yue、闽南语 nan、日语 ja，其他按枚举（如 es 西语、pt-br 巴西葡语、tl 他加禄语）。'),
       label: z.string().optional().describe('可选：写进会话记录里的说明，如「说了句晚安」'),
       verify: z.boolean().optional().describe('是否回读校验语音已落地（默认 true，建议保持开启）'),
       readback: z.boolean().optional().describe('是否额外索取 QQ 转写文本（自己发的语音通常没有，默认 false）')
     },
-    async ({ key, token, voice, text: sayText, label, verify, readback }) => {
+    async ({ key, token, voice, text: sayText, language, label, verify, readback }) => {
       try {
         const data = await agentApi('/api/socialV2/send-voice', {
           method: 'POST',
           body: JSON.stringify({
             key,
-            ...(sayText ? { text: String(sayText) } : { voice: String(voice ?? '') }),
+            ...(sayText ? { text: String(sayText), language } : { voice: String(voice ?? '') }),
             label: label || '',
             verify: verify !== false,
             readback: readback === true,

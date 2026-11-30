@@ -1,0 +1,10 @@
+{
+  "label": "local-role-intent-first",
+  "engine": "ollama",
+  "model": "qwen2.5:0.5b",
+  "currentPersona": true,
+  "prompt": "作答前在心里分清对方现在需要事实、陪伴、接梗，还是希望安静。选定要表达的一件事，再用你在当前场合平常会用的语气表达。不要输出这段判断。",
+  "seed": 19,
+  "temperature": 0.3,
+  "maxTokens": 512
+}

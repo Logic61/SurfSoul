@@ -1,0 +1,80 @@
+diff --git a/lib/scheduler.js b/lib/scheduler.js
+--- a/lib/scheduler.js
++++ b/lib/scheduler.js
+@@ -336,7 +336,7 @@
+   }
+   const sharedView = async binding => (await sharedApi(dshHome)).sharedView(binding)
+   const detach = []
+-  let sharedContext = false, sharedContextLoad
++  let sharedContext = false, sharedContextLoad, actionQuestionPacket
+   const installSharedContext = api => {
+     if (stopped || sharedContext) return !!sharedContext
+     sharedContext = api.registerWhaleSharedContext?.(ctx,{
+@@ -346,7 +346,10 @@
+         (!identity || keyFromSessionId(id) === keyForIdentity(identity)),
+       log,
+     }) || false
+-    if (sharedContext) detach.push(sharedContext)
++    if (sharedContext) {
++      actionQuestionPacket = api.makeBiliActionQuestionPacket
++      detach.push(sharedContext)
++    }
+     return !!sharedContext
+   }
+   const sharedAtRequest = async () => {
+@@ -502,6 +505,8 @@
+       if (!fresh.length) { commentFailures = 0; return }
+       fresh.sort((a, b) => a.t - b.t)
+       const who = fresh.map((x) => `${x.who}（${x.kind === 'at' ? '@' : '回复'}）`).join('、')
++      const actionQuestions = cfg.sharedMemory && await sharedAtRequest() && actionQuestionPacket?.(
++        fresh.slice(0,6).map(x=>({text:x.source,coordinates:x.replyTarget})))
+       if (stopped) return
+       await delivery.send(
+         {
+@@ -540,7 +545,7 @@
+               '4) 主人回了「发」→ 用 reply-draft show <id> --json 取已审正文和完整回复参数，再跑 comment --go；回「不发」→ `reply-draft drop <id>` ✓',
+               '5) 别贪多：这一批处理完就停 ✓（**只有设置页「同一个人最多只回一条」= 开时**才加 --once-per-person ✓；关掉就别加 ✗）',
+             ].join('\n'),
+-          }],
++          }, ...(actionQuestions ? [{type:'text',text:actionQuestions}] : [])],
+         },
+         lifecycle.signal, {scope},
+       )
+diff --git a/tests/helpers/scheduler.mjs b/tests/helpers/scheduler.mjs
+--- a/tests/helpers/scheduler.mjs
++++ b/tests/helpers/scheduler.mjs
+@@ -80,3 +80,34 @@
+ s3.invalidate(false)
+ assert.deepEqual(JSON.parse(fs.readFileSync(listenFile)),cursor,'saving settings must retain listener cursor')
+ s3.stop()
++
++// The shared package receives only the current notification body and its verified address.
++const roleId='whale-action-fixture'
++fs.mkdirSync(path.join(dsh,'surfcore','characters'),{recursive:true})
++fs.writeFileSync(path.join(dsh,'surfcore','characters','current.json'),JSON.stringify({id:roleId,epoch:1}))
++cfg.sharedMemory={character:roleId,topics:false}
++fs.writeFileSync(process.env.BILI_WHALE_CONFIG,JSON.stringify(cfg))
++const delivered=[]
++const question='你真的亲自看完这条视频了吗？'
++const s4=startScheduler({sessionController:{create:async()=>{},prompt:async p=>delivered.push(p)}},
++  {dshHome:dsh,biliMjs:'unused',cwd:process.env.USERPROFILE,initialSharedApi:{
++    registerWhaleSharedContext:()=>()=>{},
++    makeBiliActionQuestionPacket(rows){
++      assert.equal(rows.length,1)
++      assert.equal(rows[0].text,question)
++      assert.deepEqual(rows[0].coordinates,{type:1,oid:'42',root:'90',parent:'93',bvid:'BV1234567890'})
++      return '【本批亲历问句】\n夹具'
++    },
++  }})
++now+=901000
++fs.writeFileSync(process.env.TEST_FEEDS,JSON.stringify({reply:[{
++  id:'action-one',reply_time:Math.floor(now/1000),user:{mid:'222'},
++  item:{business_id:1,subject_id:42,root_id:'90',source_id:'93',source_content:question,
++    uri:'https://www.bilibili.com/video/BV1234567890/#reply93'},
++}],at:[]}))
++await s4.listenTick()
++assert.equal(delivered.length,1)
++assert.equal(delivered[0].content.at(-1).text,'【本批亲历问句】\n夹具')
++assert.match(delivered[0].sessionId,/^bili-whale-scope-/u)
++assert.doesNotMatch(JSON.stringify(delivered[0]),/确认取过|【B站回忆核对】/u)
++s4.stop()

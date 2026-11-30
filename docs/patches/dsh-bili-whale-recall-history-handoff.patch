@@ -1,0 +1,250 @@
+diff --git a/lib/scheduler.js b/lib/scheduler.js
+index 50c9b15..a140d1a 100644
+--- a/lib/scheduler.js
++++ b/lib/scheduler.js
+@@ -1,4 +1,4 @@
+-import { inspectSessionContext, inspectSessionHandoff } from './session-context.js'
++import { inspectSessionContext, inspectSessionHandoff, inspectSessionPromptReceipt } from './session-context.js'
+ import { createSessionDelivery, roleToolGate } from './session-delivery.js'
+ import { sharedApi } from './shared-memory.js'
+ import { mentionSummaryLines } from './mention-summary.js'
+@@ -363,6 +363,7 @@ export function startScheduler(ctx, opts) {
+   }
+   const delivery = createSessionDelivery({controller:ctx.sessionController,dshHome,cwd,sessionId,config:readCfgNow,
+     persona:personaBlock,sharedView,roleKey,cli:biliMjs,isBusy:sheIsBusy,log,inspectContext,sharedAtRequest,inspectHandoff,
++    inspectReceipt:(id,requestId,signal)=>inspectSessionPromptReceipt(ctx,id,requestId,signal),
+     onSession:id=>{ if(activeSessionId!==id) { activeSessionId=id; sessionFileCache=null } }})
+   if (initialSharedApi && !installSharedContext(initialSharedApi)) {
+     const remove = ctx.inject?.(['systemPrompt'], () => { installSharedContext(initialSharedApi) })
+diff --git a/lib/session-context.js b/lib/session-context.js
+index e8e330c..17575c5 100644
+--- a/lib/session-context.js
++++ b/lib/session-context.js
+@@ -33,6 +33,35 @@ export async function inspectSessionHandoff(ctx, id, signal) {
+   return inspectHandoff(ctx,id,signal,null)
+ }
+ 
++export async function inspectSessionPromptReceipt(ctx, id, requestId, signal) {
++  if (typeof requestId !== 'string' || !requestId || signal?.aborted) return false
++  try {
++    const query = ctx.get?.('sessionQuery')
++    if (typeof query?.inspectSession !== 'function') return false
++    const accepted = await query.inspectSession(id, session => {
++      const { seq: end, inheritedEventCount: inherited } = session
++      if (session.header?.id !== id || !Number.isSafeInteger(inherited) || !Number.isSafeInteger(end) ||
++          inherited < 0 || inherited > end || typeof session.eventAt !== 'function') return false
++      const seen = new Set()
++      for (let seq = 0; seq < end; seq++) {
++        const event = session.eventAt(seq)
++        if (event?.seq !== seq) return false
++        const messages = event.type === 'agent/inbox/spliced' ? event.data?.inserted
++          : event.type === 'user/message' ? [event.data] : []
++        if (!Array.isArray(messages)) return false
++        for (const message of messages) {
++          if (!message?.id || seen.has(message.id)) continue
++          seen.add(message.id)
++          const source = message.source
++          if (seq >= inherited && (source?.kind === 'user' || source?.kind === 'retry') && source.rpcId === requestId) return true
++        }
++      }
++      return false
++    }, signal)
++    return accepted === true && !signal?.aborted
++  } catch { return false }
++}
++
+ async function inspectHandoff(ctx, id, signal, threshold) {
+   const service = name => ctx.get(name)
+   const agents = service('agents'), sessions = service('sessions'), jobs = service('jobs')
+diff --git a/lib/session-delivery.js b/lib/session-delivery.js
+index 6ff0fc2..bd072c5 100644
+--- a/lib/session-delivery.js
++++ b/lib/session-delivery.js
+@@ -4,6 +4,8 @@ import crypto from 'node:crypto'
+ import { recoveryNote } from './session-context.js'
+ import { keyForIdentity, keyFromSessionId, legacySession, roleSessionId, StaleRoleError } from '../tools/lib/role-scope.mjs'
+ 
++const recallHistoryVersion = 1
++
+ export function roleToolGate(delivery) {
+   return (exec, next) => {
+     const session = exec?.agent?.session
+@@ -16,7 +18,7 @@ export function roleToolGate(delivery) {
+ // One queue owns session selection and persona acknowledgement for all channels.
+ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,persona,sharedView,roleKey,cli,
+   isBusy=()=>false,now=Date.now,log=()=>{},onSession=()=>{},inspectContext=async()=>null,
+-  sharedAtRequest=()=>false,inspectHandoff=async()=>null}) {
++  sharedAtRequest=()=>false,inspectHandoff=async()=>null,inspectReceipt=async()=>false}) {
+   const file=path.join(dshHome,'whale-session.json')
+   let state={id:sessionId,startedAt:now()},ready=false,tail=Promise.resolve(),lastDelivered=0
+   // 2026-10-24：进程启动后有没有投递过 —— 用来做「重启后首次必注入人设」
+@@ -76,15 +78,21 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+         const scopedKey = keyFromSessionId(state.id)
+         const migrating = targetKey !== (scopedKey ?? (state.sharedCharacter ? null : 'local'))
+         if (migrating && state.pendingRequest) throw Error('上一条私信仍待确认，保留原会话与回执')
+-        // Plain-text snapshots from the old layout cannot be separated from user history.
+-        // Move at a quiet boundary and leave that entire conversation in the journal.
++        // Older shared sessions may contain untyped snapshots or shell recall outputs.
+         const sameCharacterLayout = migrating && !scopedKey && typeof state.sharedCharacter === 'string' &&
+           state.sharedCharacter === cfg.sharedMemory?.character
+-        const legacyHandoff = sameCharacterLayout || (runtimeShared && !migrating && !state.sharedContextAtRequest)
+-        const replayingReceipt = legacyHandoff && !!state.pendingRequest
+-        if (replayingReceipt && state.pendingRequest !== request.requestId) throw Error('上一条私信仍待确认')
+-        const handoff = legacyHandoff && !replayingReceipt ? await inspectHandoff(state.id,signal) : null
+-        if (legacyHandoff && !replayingReceipt && !handoff) throw Error('共享记忆迁移等待原会话空闲')
++        const currentHistory = state.sharedContextAtRequest === true && state.sharedRecallHistoryVersion === recallHistoryVersion
++        const legacyHandoff = sameCharacterLayout || (runtimeShared && !migrating && !currentHistory)
++        if (legacyHandoff && state.pendingRequest) {
++          if (!retainUntilAck || state.pendingRequest !== request.requestId) throw Error('上一条私信仍待确认')
++          const accepted = await inspectReceipt(state.id,state.pendingRequest,signal)
++          signal?.throwIfAborted()
++          checkScope()
++          if (accepted !== true) throw Error('未证实宿主已接纳上一条私信，保留原会话与回执')
++          return
++        }
++        const handoff = legacyHandoff ? await inspectHandoff(state.id,signal) : null
++        if (legacyHandoff && !handoff) throw Error('共享记忆迁移等待原会话空闲')
+         const threshold = cfg.contextRotateTokens ?? 0
+         const ageDue = Number.isFinite(days) && days > 0 && now()-state.startedAt >= days*86400000
+         const idle = () => !state.pendingRequest && now()-lastDelivered >= 8*60000 && !isBusy()
+@@ -92,10 +100,10 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+           try { return await inspectContext(state.id,threshold,signal) }
+           catch { signal?.throwIfAborted(); return null }
+         }
+-        let candidate = !migrating && !handoff && !replayingReceipt && allowContextRotation && threshold && idle() ? await inspect() : null
++        let candidate = !migrating && !handoff && allowContextRotation && threshold && idle() ? await inspect() : null
+         signal?.throwIfAborted()
+         checkScope()
+-        let rotating = migrating || !!handoff || Boolean(!replayingReceipt && (candidate || ageDue) && idle())
++        let rotating = migrating || !!handoff || Boolean((candidate || ageDue) && idle())
+         let rotatedId = state.id
+         if (rotating) {
+           const uuid = crypto.randomUUID()
+@@ -151,7 +159,10 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+         const bootFirst = !booted
+         if (cfg.sharedMemory) {
+           next = {...next,sharedCharacter:cfg.sharedMemory.character}
+-          if (runtimeShared && !replayingReceipt) next.sharedContextAtRequest = true
++          if (runtimeShared) {
++            next.sharedContextAtRequest = true
++            if (rotating) next.sharedRecallHistoryVersion = recallHistoryVersion
++          }
+         } else if (next.sharedCharacter) {
+           next = {...next}; delete next.sharedCharacter
+         }
+@@ -169,7 +180,7 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+         if (cfg.sharedMemory) {
+           const last = sharedReceipt?.session === next.id && sharedReceipt.identity === targetKey ? sharedReceipt : null
+           const changed = []
+-          if (!last && !replayingReceipt) changed.push('QQ 和 B 站是同一个人。以当前角色摘要为准。工具入口：node "' + cli + '"。查旧事实用本会话的 bili_memory_find 工具；可跨场合复述的个人感想用 diary log thought --shared --note "…"，对应已知视频时加 --target <BV>。旧日记按需核对，待办需确认。')
++          if (!last) changed.push('QQ 和 B 站是同一个人。以当前角色摘要为准。工具入口：node "' + cli + '"。查旧事实用本会话的 bili_memory_find 工具；可跨场合复述的个人感想用 diary log thought --shared --note "…"，对应已知视频时加 --target <BV>。旧日记按需核对，待办需确认。')
+           if (shared && (!last || last.persona !== shared.persona)) changed.push('［当前人设］' + (shared.persona || '本次未提供。'))
+           if (shared && (!last || last.memory !== shared.memory)) changed.push('［可共享记忆，以此为准］' + (shared.memory || '暂无。'))
+           prefix = changed.join('\n')
+@@ -183,7 +194,7 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+           if (reply?.ok === false || reply?.accepted === false || reply?.result?.ok === false) throw Error('宿主拒绝了本次投递')
+         }
+         catch(e) {ready=false;throw e}
+-        sharedReceipt = cfg.sharedMemory && !replayingReceipt && generation === preparedGeneration
++        sharedReceipt = cfg.sharedMemory && generation === preparedGeneration
+           ? {persona:shared?.persona,memory:shared?.memory,identity:targetKey,session:next.id} : null
+         booted=true   // 投递成功了才算
+         lastDelivered=now()
+diff --git a/tests/shared-memory.test.mjs b/tests/shared-memory.test.mjs
+index 68c6920..da6316c 100644
+--- a/tests/shared-memory.test.mjs
++++ b/tests/shared-memory.test.mjs
+@@ -6,6 +6,7 @@ import test from 'node:test'
+ import { execFileSync } from 'node:child_process'
+ import { fileURLToPath, pathToFileURL } from 'node:url'
+ import { createSessionDelivery } from '../lib/session-delivery.js'
++import { inspectSessionPromptReceipt } from '../lib/session-context.js'
+ import { startScheduler } from '../lib/scheduler.js'
+ import { keyForIdentity, roleSessionId } from '../tools/lib/role-scope.mjs'
+ 
+@@ -32,37 +33,40 @@ test('shared bytes follow accepted delivery, generation, changes and rotation',
+   cfg.sharedMemory={character:'another'};await assert.rejects(send(),/独立/);
+ })
+ 
+-test('runtime sharing migrates only a settled legacy session and sends bare tasks', async t => {
++test('runtime sharing settles positive receipts and rotates an older recall history once', async t => {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'whale-shared-at-request-'))
+   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
+   const stateFile = path.join(dir,'whale-session.json')
+   const roleKey = () => keyForIdentity('one/1')
+   const old = roleSessionId(roleKey(),'171574fd-5e46-45c0-8a26-ed7758ca87ab')
+-  const initial = {id:old,startedAt:1,sharedCharacter:'one',pendingRequest:'dm-one'}
++  const initial = {id:old,startedAt:1,sharedCharacter:'one',sharedContextAtRequest:true,pendingRequest:'dm-one'}
+   fs.writeFileSync(stateFile,JSON.stringify(initial))
+   const sent = [], created = []
+-  let snapshots = [], runtime = true
++  let snapshots = [], runtime = true, accepted = false
+   const opts = {
+     dshHome:dir,cwd:dir,sessionId:'bili-whale',cli:'/fixture/bili.mjs',
+     config:()=>({sharedMemory:{character:'one'}}), roleKey, sharedAtRequest:async()=>runtime,
+     sharedView:()=>({identity:'one/1',persona:'OLD VOICE',memory:'OLD FACT'}),
+     inspectHandoff:async()=>snapshots.shift(),
++    inspectReceipt:async (id,requestId)=>{assert.equal(id,old);assert.equal(requestId,'dm-one');return accepted},
+     controller:{create:async request=>created.push(request),prompt:async request=>{sent.push(request);return {accepted:true}}},
+   }
+   let delivery = createSessionDelivery(opts)
+   const task = requestId => ({requestId,mode:'queue',content:[{type:'text',text:'TASK'}]})
+   await assert.rejects(delivery.send(task('other')), /待确认/)
++  await assert.rejects(delivery.send(task('dm-one'),undefined,{retainUntilAck:true}), /未证实宿主已接纳/)
++  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile,'utf8')),initial)
++  accepted = true
+   await delivery.send(task('dm-one'),undefined,{retainUntilAck:true})
+-  assert.equal(sent[0].sessionId,old)
+-  assert.equal(sent[0].content[0].text,'TASK','retrying the legacy receipt must not add another memory snapshot')
++  assert.deepEqual(sent,[],'recovering an accepted receipt sends no new host prompt')
+   await delivery.confirm('dm-one')
+   await assert.rejects(delivery.send(task('blocked')), /空闲/)
+-  assert.equal(created.length,1)
++  assert.equal(created.length,0)
+ 
+   snapshots = [{seq:10,agentPreset:'bili-preset'},{seq:11,agentPreset:'bili-preset'}]
+   await assert.rejects(delivery.send(task('raced')), /空闲/)
+   assert.equal(JSON.parse(fs.readFileSync(stateFile,'utf8')).id,old)
+-  assert.equal(sent.length,1)
++  assert.equal(sent.length,0)
+   snapshots = [{seq:12,agentPreset:'bili-preset'},{seq:12,agentPreset:'bili-preset'}]
+   await delivery.send(task('approved'))
+   const active = sent.at(-1).sessionId
+@@ -70,12 +74,13 @@ test('runtime sharing migrates only a settled legacy session and sends bare task
+   assert.equal(created.at(-1).agentPreset,'bili-preset')
+   assert.equal(delivery.allowsSession(old),false)
+   assert.equal(delivery.activeSharedSession(active),true)
++  assert.equal(JSON.parse(fs.readFileSync(stateFile,'utf8')).sharedRecallHistoryVersion,1)
+   assert.doesNotMatch(sent.at(-1).content[0].text,/OLD VOICE|OLD FACT/)
+ 
+   delivery = createSessionDelivery(opts)
+   runtime = false
+   await assert.rejects(delivery.send(task('lost-service')), /运行时/)
+-  assert.equal(sent.length,2)
++  assert.equal(sent.length,1)
+   runtime = true
+   await delivery.send(task('restart'))
+   assert.equal(sent.at(-1).sessionId,active)
+@@ -83,6 +88,22 @@ test('runtime sharing migrates only a settled legacy session and sends bare task
+   assert.doesNotMatch(sent.at(-1).content[0].text,/OLD VOICE|OLD FACT|［当前人设］|［可共享记忆/)
+ })
+ 
++test('receipt inspection requires an exact own admission and ignores inherited or copied inputs', async () => {
++  const receipt = (id, rpcId, kind = 'user') => ({ id, source:{kind,rpcId} })
++  const copied = receipt('copied','fixture-request')
++  const rows = [
++    {seq:0,type:'user/message',data:copied},
++    {seq:1,type:'agent/inbox/spliced',data:{inserted:[copied,receipt('wrong-source','fixture-request','schedule')]}},
++  ]
++  const ctx = { get: name => name === 'sessionQuery' ? {
++    inspectSession(id,read) { return read({header:{id},seq:rows.length,inheritedEventCount:1,eventAt:seq=>rows[seq]}) },
++  } : undefined }
++  assert.equal(await inspectSessionPromptReceipt(ctx,'fixture-session','fixture-request'),false)
++  rows.push({seq:2,type:'agent/inbox/spliced',data:{inserted:[receipt('new-admission','fixture-request','retry')]}})
++  assert.equal(await inspectSessionPromptReceipt(ctx,'fixture-session','fixture-request'),true)
++  assert.equal(await inspectSessionPromptReceipt(ctx,'fixture-session','unmatched'),false)
++})
++
+ test('legacy compatibility re-reads shared bytes after an awaited session creation', async t => {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'whale-shared-recheck-'))
+   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))

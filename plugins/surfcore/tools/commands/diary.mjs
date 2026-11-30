@@ -16,6 +16,8 @@ import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { config } from '../lib/config.mjs'
+import { bindBiliExperience } from '../lib/bili-experience.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 
 const argv = process.argv.slice(2)
 // 设置页的「日记总开关」真的生效（2026-10-18 修）：关掉就什么都不记
@@ -23,7 +25,7 @@ if (config().diary?.enabled === false) { console.log('（日记总开关关着 �
 const cmd = argv[0]
 const opt = {}
 for (let i = 1; i < argv.length; i += 1) {
-  if (argv[i].startsWith('--')) opt[argv[i].slice(2)] = argv[i + 1]?.startsWith('--') ? true : argv[++i]
+  if (argv[i].startsWith('--')) opt[argv[i].slice(2)] = !argv[i + 1] || argv[i + 1].startsWith('--') ? true : argv[++i]
   else if (!opt._a) opt._a = argv[i]
 }
 const HOME = (process.env.USERPROFILE || process.env.HOME || '/')
@@ -35,8 +37,22 @@ const hhmm = (iso) => String(iso).slice(11, 16)
 
 if (cmd === 'log') {
   const kind = opt._a ?? 'event'
-  fs.mkdirSync(path.dirname(LOG), { recursive: true })
-  fs.appendFileSync(LOG, JSON.stringify({ at: new Date().toISOString(), kind, target: opt.target ?? null, note: opt.note ?? null }) + '\n')
+  const sharedThought = kind === 'thought' && opt.shared === true
+  if (sharedThought && (typeof opt.target !== 'string' || !/^BV[0-9A-Za-z]{10}$/u.test(opt.target) ||
+      typeof opt.note !== 'string' || !opt.note.trim())) {
+    console.error('共享感想需要明确的视频 BV 号和正文。')
+    process.exit(2)
+  }
+  if (sharedThought && !biliWrite.isCurrent()) {
+    console.error('B站任务的角色或代次已过期，请在当前角色的会话重新发起。')
+    process.exit(2)
+  }
+  const logFile = sharedThought ? biliWrite.state('whale-log.jsonl') : LOG
+  fs.mkdirSync(path.dirname(logFile), { recursive: true })
+  fs.appendFileSync(logFile, JSON.stringify({ at: new Date().toISOString(), kind, target: opt.target ?? null, note: opt.note ?? null }) + '\n')
+  if (sharedThought && !bindBiliExperience()({ kind:'shared-thought', bvid:opt.target, text:opt.note })) {
+    console.log('这条感想已留在本地日记，共享记忆未登记。')
+  }
   console.log(`已记：${kind}${opt.target ? ' → ' + opt.target : ''}`)
   process.exit(0)
 }
@@ -110,4 +126,4 @@ if (cmd === 'show' || !cmd) {
   process.exit(0)
 }
 
-console.log('用法: node diary.mjs show [--days 1] | log <kind> [--target X] [--note "…"] | tail [--n 20]')
+console.log('用法: node diary.mjs show [--days 1] | log <kind> [--target X] [--note "…"] | log thought --target <BV> --shared --note "…" | tail [--n 20]')

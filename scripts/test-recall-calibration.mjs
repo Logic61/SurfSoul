@@ -9,13 +9,13 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(),'recall-calibration-'));
 const paths = resolveMemoryCardPaths(dir);
 const cases = [
  ['development','天气怎么样',''], ['development','今晚吃什么夜宵',''],
- ['development','上次山顶看星星天气怎么样','山顶看星星'], ['development','你怎么又说完就跑了','话题的开头'],
+ ['development','上次山顶看星星天气怎么样','山顶看星星'], ['development','你怎么又说完就跑了','主动开启话题'],
  ['heldout','要不要现在去山顶看星星',''], ['heldout','给我推荐一部电影',''],
  ['heldout','现在陪我买一把雨伞吧',''], ['heldout','今天还要交答辩材料',''],
  ['heldout','咱俩头回去山顶的时候看到什么','山顶看星星'],
  ['heldout','那天答辩材料里改的是哪一页','目录那一页'],
  ['heldout','是谁提起去买雨伞这件事的','他提起去买雨伞'],
- ['heldout','每回都得我先开个头','话题的开头'],
+ ['heldout','每回都得我先开个头','主动开启话题'],
 ];
 const entries = [
  ['山顶看星星','我们去山顶看星星，天气怎么样影响视野。'],

@@ -85,6 +85,8 @@ SOFTWARE.
 | --- | --- | --- | --- |
 | **本机 DSH**（默认 `127.0.0.1:3080`） | 群/私聊消息文本、图片、昵称、会话上下文 | 开 | 不运行 DSH 就没有这个桥接的意义 |
 | **LLM 提供方**（经 DSH 调用，默认 provider `deepseek-official`） | 同上——**包括群里其他人的消息**（旁观者数据） | 开 | 在 DSH 里换 provider/model；或不用本程序 |
+| **ModelsNexus**（仅 QQ 二代的可选 LLM 提供方） | 模型页查询只读目录时使用各模型系列的密钥。选择并启用后还会发送模型可见的群/私聊上下文和图片 | 对话默认关；打开模型页会尝试查询已配置的目录 | 切回其他引擎可停止对话请求；移除两把 ModelsNexus 环境变量可停止目录查询 |
+| **Google Gemini Developer API**（QQ 二代选 Gemini 时优先尝试） | 用 `GEMINI_KEY` 读取官方模型目录和请求生成。生成含模型可见的 QQ 上下文及图片。Google 免费服务会使用所提交内容改进产品 | 选 Gemini 且配置了 `GEMINI_KEY` 时开启 | 设置 `SURFCORE_QQ_GEMINI_OFFICIAL=off` 并重载 DSH，或使用其他引擎 |
 | **OneBot 网关**（默认 `127.0.0.1:3000/3001`） | 你发出的消息、动作参数 | 开 | 不接 QQ 就没有这个程序的意义 |
 | ⚠️ **`web_search` → DeepSeek 联网搜索接口**（默认；与 LLM 同一提供方）/ **Bing**（仅 DeepSeek 不可用时兜底） | **搜索关键词**。**黑话学习默认开启**（`slang.autoResearch: true`），会把**从群聊里提取的词条**作为关键词发出去 | **开** | 不挂载 `mcp-web-search-safe`，或在控制台关掉黑话自动研究 |
 | ⚠️ **`web_fetch` → 任意公网 URL** | 被抓取的页面地址（由模型决定，可能包含从聊天内容里得到的线索） | **开** | 同上（`safe-fetch.js` 只拦内网/私有地址，公网都放行） |
@@ -94,7 +96,7 @@ SOFTWARE.
 > （不额外多一个第三方）；只有它不可用时才回退 Bing。若你在意，请在群里启用前告知群成员、
 > 关闭黑话自动研究，或把 `webSearch.provider` 设为 `bing` 明确只用 Bing（也可用 `deepseek` 只走 DeepSeek）。
 > QSH 计划里有一条**"不引入遥测"的设计不变式**：本程序不上报任何遥测/统计/phone-home 数据
-> （已实测确认：源码中没有 telemetry/analytics 类调用，外部目的地只有上面这五个）。
+> （已实测确认：源码中没有 telemetry/analytics 类调用。外部请求见上方数据出机清单）。
 
 ### ⚠️ 关于 SnowLuma 许可的说明（读这段可以省掉你自己研究的一小时）
 

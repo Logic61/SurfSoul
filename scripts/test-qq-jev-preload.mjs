@@ -49,6 +49,9 @@ test('remote choice is constrained, redacted and reused across retries',async()=
   assert.equal(await s.preload(w,menu),sticker);
   assert.equal(await s.preload(w,menu),sticker);
   assert.equal(s.requests.length,1);
+  assert.equal(s.metrics.length,1);
+  assert.match(s.metrics[0].receiptId,/^[\da-f-]{36}$/u);
+  assert.ok(Number.isSafeInteger(s.metrics[0].at));
   assert.deepEqual(Object.keys(s.requests[0].state),['最新用户消息']);
   assert.deepEqual(Object.keys(s.requests[0].q.criteria).sort(),['standard','qq_list_stickers','bilibili_video'].sort());
   assert.doesNotMatch(JSON.stringify([s.requests,s.metrics]),/fixture-secret|demo@|76234101|名字不应上传|绝密编号|附件内容|旁人的整段|引用外部/);

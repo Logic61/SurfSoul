@@ -15,6 +15,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { bridgeHarness } from './audit-bridge-harness.mjs';
+import { normalizeQqConfig } from '../plugins/surfcore/lib/store.js';
 import {
   CARD_MODES, normalizeCardMode, httpsifyImage, buildBiliCardArk, buildBiliShareText, createBiliCardSender,
 } from '../src/bili-card.js';
@@ -163,8 +165,15 @@ assert.equal(ark.prompt, '[分享] 测试 标题 带换行');
   const bridge = fs.readFileSync(path.join(ROOT, 'src', 'bridge.js'), 'utf8');
   assert.match(bridge, /createBiliCardSender\(/, 'sendBiliCard 必须走 createBiliCardSender');
   assert.ok(!bridge.includes('biliCardCache'), '旧的 biliCardCache 已搬进 bili-card.js，不能留两份');
-  assert.match(bridge, /normalizeCardMode\(/, 'config 收敛必须用同一个 normalizeCardMode');
-  assert.match(bridge, /cardMode:\s*(shareCardMode|normalizeCardMode)/, 'config 收敛必须带 cardMode');
+  for (const [share, expected] of [[{ card: false }, 'off'], [{ cardMode: 'link' }, 'text'], [{ cardMode: 'miniapp' }, 'miniapp']]) {
+    const config = { biliBridge: { share } };
+    const h = await bridgeHarness({ config });
+    try {
+      assert.equal(h.cfg.biliBridge.share.cardMode, expected);
+      assert.equal(normalizeQqConfig(config).biliBridge.share.cardMode, expected);
+      assert.equal(h.cfg.biliBridge.share.card, expected !== 'off');
+    } finally { await h.close(); }
+  }
   const pluginIndex = fs.readFileSync(path.join(ROOT, 'plugins', 'surfcore', 'lib', 'index.js'), 'utf8');
   assert.match(pluginIndex, /\/api\/bili\/share-now', \{ method: 'POST', body: \{\}/, '分享代理必须带 JSON body');
 }

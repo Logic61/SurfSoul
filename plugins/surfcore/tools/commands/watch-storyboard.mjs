@@ -14,12 +14,14 @@
 // 用法与选项见 lib/watch-storyboard.mjs 的 USAGE（node bili.mjs watch-storyboard --help）。
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 import { accountBili } from '../lib/state-paths.mjs'
 import { requireFfmpeg } from '../lib/ffmpeg.mjs'
-import { appendWatch } from '../lib/watch-history.mjs'
+import { bindWatchHistory } from '../lib/watch-history.mjs'
+import { bindBiliExperience, hasBiliFrameOutput } from '../lib/bili-experience.mjs'
+import { renderBiliFrameSheet } from '../lib/bili-frame-sheet.mjs'
 import { fetchWithTimeout, DEFAULT_HTTP_TIMEOUT_MS } from '../lib/http-timeout.mjs'
 import {
   USAGE, parseArgs, gridForCells, resolveStoryboardCli, buildStoryboardArgs,
@@ -44,6 +46,8 @@ async function main() {
   let opts
   try { opts = parseArgs(process.argv.slice(2)) } catch (err) { usageError(err) }
   if (opts.help) { line(USAGE); return }
+  const watchHistory = bindWatchHistory()
+  const rememberFrames = bindBiliExperience(watchHistory.roleKey)
 
   let ffmpeg
   try { ffmpeg = requireFfmpeg() } catch (err) { warn(String(err.message)); process.exit(2) }
@@ -70,6 +74,30 @@ async function main() {
   const owner = view.data.owner ?? {}
   line(`标题: ${title}`)
   line(`UP: ${owner.name ?? ''}   时长: ${duration}s   cid=${cid}`)
+
+  function recordFrames(sheet, subs, source) {
+    if (opts.noHistory) return
+    if (!process.env.SURFCORE_WATCH_PARENT) {
+      const record = watchHistory.append({
+        at: new Date().toISOString(),
+        bvid: opts.bvid,
+        aid: String(aid ?? ''),
+        title,
+        up: owner.name ?? '',
+        upMid: owner.mid ?? '',
+        duration,
+        tname: tname ?? '',
+        mode: 'frames',
+        frames: true,
+        source,
+        sheet,
+        subs,
+      })
+      if (record.ok) line(`[观看历史] 已记一笔：${opts.bvid}（${storyboardCli ? '分镜' : '抽帧'}）`)
+      else if (record.reason === 'stale-role') line('[观看历史] 角色归属已变化或无法确认，跳过本次登记')
+    }
+    if (!view.data.bvid || view.data.bvid === opts.bvid) rememberFrames({kind:'frames',bvid:opts.bvid,text:title})
+  }
 
   // 窗口参数先按真实时长校正（CLI 对越界窗口会退化成最后一格，静默又难查）
   if (opts.from >= duration) { warn(`--from ${opts.from}s 超出视频时长 ${duration}s`); process.exit(2) }
@@ -118,16 +146,18 @@ async function main() {
   // ── ③ 主路径：dsh-video-storyboard 出分镜；没装则降级九宫格（不阻断）
   if (!storyboardCli) {
     line('')
-    line('[fallback] 没找到 dsh-video-storyboard CLI（~/.dsh/plugins/… 或 SURFCORE_STORYBOARD_CLI）')
-    line('           先跑九宫格版；装插件后这条命令会自动升级成「编号分镜 + 可寻址清单」。')
-    line('           安装：node ~/.dsh/plugins/dsh-video-storyboard/scripts/install-dev.mjs')
-    const fallback = spawnSync(
-      process.execPath,
-      [path.join(HERE, 'bili-watch.mjs'), opts.bvid, gridForCells(opts.cells), outDir],
-      { stdio: 'inherit' },
-    )
-    if (opts.from || opts.to) warn('（--from/--to 只在分镜模式生效，降级九宫格时忽略）')
-    process.exit(fallback.status ?? 1)
+    line('[fallback] 没找到 dsh-video-storyboard CLI，使用已下载原片生成分格图及时间点。')
+    const [cols, rows] = gridForCells(opts.cells).split('x').map(Number)
+    try {
+      const { sheet, subs } = renderBiliFrameSheet({ ffmpeg, mp4: paths.mp4, cols, rows, duration,
+        from: opts.from, to: opts.to, line })
+      recordFrames(sheet, subs, process.env.SURFCORE_WATCH_SOURCE || 'watch')
+      line(`（原片留着: ${paths.mp4}）`)
+    } catch (error) {
+      warn(`ffmpeg 抽帧失败：${error.message}`)
+      process.exit(6)
+    }
+    return
   }
 
   const args = buildStoryboardArgs({
@@ -141,7 +171,6 @@ async function main() {
     detail: opts.detail,
   })
   let stdout = ''
-  let rendered = true
   try {
     stdout = execFileSync(process.execPath, [storyboardCli, ...args], {
       encoding: 'utf8',
@@ -150,9 +179,12 @@ async function main() {
       env: { ...process.env, DSH_FFMPEG_PATH: ffmpeg, ...(hasFfprobe ? { DSH_FFPROBE_PATH: ffprobe } : {}) },
     })
   } catch (err) {
-    rendered = false
     const detail = String(err?.stderr ?? err?.message ?? err).split('\n').slice(0, 8).join('\n')
     warn(`分镜生成失败（保留原片 ${paths.mp4}，可手动重跑）：\n${detail}`)
+    process.exit(7)
+  }
+  if (!hasBiliFrameOutput(paths.sheet)) {
+    warn(`分镜未生成画面文件（原片保留 ${paths.mp4}）`)
     process.exit(7)
   }
   fs.writeFileSync(paths.index, stdout, 'utf8')
@@ -178,25 +210,7 @@ async function main() {
     if (preview.length > 12) line(`…（其余 ${preview.length - 12} 行在 INDEX 里）`)
   }
 
-  // ── ④ 观看历史（被 debrief 之类父进程调用时不重复记账）
-  if (!process.env.SURFCORE_WATCH_PARENT && !opts.noHistory) {
-    const record = appendWatch({
-      at: new Date().toISOString(),
-      bvid: opts.bvid,
-      aid: String(aid ?? ''),
-      title,
-      up: owner.name ?? '',
-      upMid: owner.mid ?? '',
-      duration,
-      tname: tname ?? '',
-      mode: 'frames',
-      frames: true,
-      source: 'watch-storyboard',
-      sheet: rendered ? paths.sheet : '',
-      subs: subtitleJson ?? '',
-    })
-    if (record.ok) line(`[观看历史] 已记一笔：${opts.bvid}（分镜）`)
-  }
+  recordFrames(paths.sheet, subtitleJson ?? '', 'watch-storyboard')
   line(`（原片留着: ${paths.mp4}；换参数重出不必重新下载）`)
 }
 

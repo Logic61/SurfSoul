@@ -6,16 +6,14 @@
 // 数据源（都不需要维护线程清单）：
 //   · /x/msgfeed/reply  「回复我的」
 //   · /x/msgfeed/at     「@我的」
-// ⚠️ 收件箱的 title/source 字段语义不可靠（实测多条 title 是同一句）→
-//    **正文一律回读楼层核实**（lib/msgfeed.mjs 的 resolveLatestReply）。
+// 以收件箱正文和引用为起点，缺字段时按来信编号回读同一楼层。
 //
 // 用法:
 //   node bili.mjs comment-digest [--hours 24] [--pages 2] [--only-unread] [--max-resolve 20] [--raw]
-//     --raw          不核实正文，直接用收件箱字段（快，但可能不准）
-import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
+//     --raw          只读收件箱字段，缺正文时可展示未核实的提示
+import { accountBili } from '../lib/state-paths.mjs'
 import fs from 'node:fs'
-import path from 'node:path'
-import { makeHeaders, pullFeed, resolveLatestReply } from '../lib/msgfeed.mjs'
+import { createIncomingReplyReader, formatIncomingReply, makeHeaders, pullFeed } from '../lib/msgfeed.mjs'
 
 const args = process.argv.slice(2)
 const get = (k, d) => {
@@ -39,11 +37,11 @@ const at = await pullFeed('at', { headers: H, pages: PAGES }).catch((e) => ({ it
 if (reply.err) console.log(`（回复收件箱读不到：${reply.err}）`)
 if (at.err) console.log(`（@收件箱读不到：${at.err}）`)
 
-let all = [...reply.items, ...at.items].filter((x) => x.t === 0 || x.t >= since)
-if (ONLY_UNREAD) {
-  const lv = Math.max(reply.lastView ?? 0, at.lastView ?? 0)
-  if (lv) all = all.filter((x) => x.t >= lv)
-}
+const all = [reply, at].flatMap(({ items, lastView }) => items.filter(({ t }) => {
+  const withinHours = t === 0 || t >= since
+  const unread = !ONLY_UNREAD || !lastView || t >= lastView
+  return withinHours && unread
+}))
 all.sort((a, b) => a.t - b.t)
 
 const replies = all.filter((x) => x.kind === 'reply')
@@ -52,31 +50,15 @@ console.log(`【B 站 · 谁找过人家】最近 ${HOURS} 小时`)
 console.log(`共 ${all.length} 条 —— 回复 ${replies.length} · @ ${ats.length}${ONLY_UNREAD ? '（只看未读）' : ''}${RAW ? '（未核实正文）' : ''}`)
 if (!all.length) { console.log('\n安静得很，没人找。'); process.exit(0) }
 
-// 回读楼层核实正文（同一楼同一人只查一次）
-const cache = new Map()
-let resolved = 0
-async function realText(x) {
-  // source_content 才是我要的正文（title 是不可靠的陈旧字段）；为空才回读楼层兜底
-  if (x.source || x.title) return { text: (x.source || x.title).replace(/\n/g, ' '), rpid: x.parent }
-  if (RAW || x.kind !== 'reply' || resolved >= MAX_RESOLVE) return { text: '', rpid: x.parent }
-  const key = `${x.oid}|${x.root}|${x.mid}`
-  if (cache.has(key)) return cache.get(key)
-  resolved += 1
-  const r = await resolveLatestReply({ business: x.business, oid: x.oid, root: x.root, mid: x.mid, parentRpid: x.parent, headers: H }).catch(() => null)
-  const out = { text: (r?.text ?? '').replace(/\n/g, ' '), rpid: r?.rpid || x.parent, ctime: r?.ctime }
-  cache.set(key, out)
-  return out
-}
+const readIncomingReply = createIncomingReplyReader({ headers: H, raw: RAW, maxLookups: MAX_RESOLVE })
 
 console.log('')
 for (const x of all) {
   const tag = x.kind === 'reply' ? '回复' : '@ '
-  const real = await realText(x)
-  const text = (real.text || '(读不到正文)').slice(0, 80)
+  const real = await readIncomingReply(x)
   console.log(`· ${hhmm(real.ctime || x.t)} [${tag}] ${x.who}`)
-  console.log(`    「${text}」`)
+  for (const line of formatIncomingReply(real)) console.log(`    ${line}`)
   if (x.uri) console.log(`    位置：${x.uri}`)
-  if (x.kind === 'reply') console.log(`    坐标：type=${x.business} oid=${x.oid} root=${x.root} parent=${real?.rpid || x.parent}`)
 }
 
 const byWho = new Map()

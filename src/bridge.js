@@ -23,9 +23,19 @@ import { SENSITIVE_RE } from './sensitive.js';
 import { findIdentityLeaks, formatIdentityLeakError } from './identity-guard.js';
 import { looksLikeUnfinished } from './v2-wait.js';
 import { formatWakeFocus, readReactionScene } from './qq-reaction.js';
-import { sealQqWake } from './qq-wake-checkpoint.js';
-import { isQqDialogueWake, indexQqSessionContext, fixedQqContext, qqCheckpointValues } from './qq-session-context.js';
-import { compactModelMessage } from './qq-model-view.js';
+import {createInteractionOutcome} from './interaction-outcome.js';
+import {reviewArm} from './review-policy.js';
+import { isAuthenticatedQqWake, qqWakeId, sealQqWake, stripWakeSeal } from './qq-wake-checkpoint.js';
+import { createQqPurposeDispatch, qqPurposeWakeText } from './qq-purpose-request.js';
+import { markQqNativePrequeue } from './qq-native-prequeue-receipts.js';
+import { createQqNativePrequeueOutbox, qqNativePrequeueUrl, submitQqNativePrequeue } from './qq-native-prequeue-dispatch.js';
+import { addQqGrowthScope, hasQqGrowthProjection, qqGrowthPersonaFingerprint } from './qq-growth-wake.js';
+import { formatQqConversationView, formatQqEpisodeRecall, qqTurnMemoryInput } from './qq-turn-memory.js';
+import { isQqWithdrawnModelRequest, qqGroupMemberIds, qqWakeRowsMatch } from './qq-wake-packets.js';
+import { matchQqFactCorrection, matchQqFactWithdrawal, recallQqFactCorrection, recordQqCorrectionDelivery, recordQqFactCorrection,
+  withdrawQqFactCorrection } from './qq-correction-store.js';
+import { isQqDialogueWake, indexQqSessionContext, fixedQqContext, qqCheckpointValues, formatQqGrowthContext, replaceLegacyQqAdminAddress, stripQqGrowthContext } from './qq-session-context.js';
+import { compactModelMessage, projectQqLiveMessage } from './qq-model-view.js';
 import { readQqMessageFiles } from './qq-message-files.js';
 import { DEFAULT_CODEX_MODEL, codexEffortFor, readCodexCatalog, requireCodexModel, validateCodexEffort } from '../plugins/surfcore/lib/qq-codex-catalog.js';
 import { refreshCodexCatalog } from '../plugins/surfcore/lib/qq-codex-cli.js';
@@ -44,10 +54,12 @@ import { discoverDshBaseUrl, isLoopbackBaseUrl, probeDshBaseUrl } from './dsh-po
 import { AUDIO_EXTS, cleanupTemp, describeAudio, inspectAudio, listAudioFiles, parseTargetKey, processAudioVolume, resolveAudioProcessing, resolveAudioSource, safeJoinLibrary } from './send-voice-lib.js';
 import { createVoicePacks } from './voice-packs.js';
 import { discoverSnowLumaConnection, persistSnowLumaEndpoint, persistToken, readOneBotTokens, snowLumaHomeCandidates } from './snowluma-conn.js';
-import { synthesizeToFile, wavDurationMs } from './voice-tts.js';
+import { isDeepSeekTts, synthesizeToFile, wavDurationMs } from './voice-tts.js';
+import { createQqRvc } from './qq-rvc.js';
 import { hardenDir, manualDirCommand } from './state-acl.mjs';
 import { extractForwardIds, forwardIdFromData, sanitizeForwardId, formatForwardResponse } from './forward.js';
 import { formatQqCard, formatQqCqCards, qqMessageCardLinks } from './qq-card-links.js';
+import { prepareQqVisionImage } from './qq-gif-preview.js';
 import { buildProvenanceBlock, buildSelfIdentityBlock, selfIdentityPath } from './self-identity.js';
 import {
   GREETING_RETRY_MS, buildMorningGreetingPrompt, localDateKey, parseGreetingTime,
@@ -61,10 +73,12 @@ import {
 } from './life-review.js';
 import {
   analyzePersona, applyPurposeOutcome, buildPurposePrompt, collectMaterials, deriveDrives,
-  ensurePurposeDay, ensurePurposeSchedule, evaluatePurposeTick, formGoalHypotheses,
+  ensurePurposeDay, ensurePurposeSchedule, evaluatePurposeTick, findPurposeGoalRefusal, formGoalHypotheses,
   markPurposeDelivered, markPurposeSkip, minePurposeSeeds, normalizePurposeConfig,
-  normalizePurposeState, parsePurposeMemo, planNextFire, selectPurpose, summarizePurposeState,
+  normalizePurposeState, parsePurposeMemo, planNextFire, projectPurposeFollowups, projectPurposeState, purposeSourceRefs,
+  purposeSourcesAllowed, selectPurpose, summarizePurposeState, updatePurposeDerivedState,
 } from './purpose-engine.js';
+import { createPurposeAttempt, isPurposeAttemptActive, readPurposeStateSnapshot, writePurposeStateSnapshot } from './purpose-state-store.js';
 import { resolvePriceTable } from './model-prices.js';
 import {
   DEFAULT_QQ_FISH_GUARD, appendFishGuardTrigger, assessFishDensity, fishGuardPromptLine, fishGuardReasonText,
@@ -81,21 +95,30 @@ import {
 import { createTokenLedger } from './token-ledger.js';
 // 生活参数（2026-11-08）：受管 sidecar 覆盖 + 消费者热采用 + 桥接 HTTP 面（MCP 工具只是代理）。
 // 权限/归因/限频/审计集中在 bridge（见 src/life-bridge-api.js 头注释），MCP 进程不自己做授权。
+import { resolveRunMode, selectableRunModes } from './qq-run-modes.js';
+import { chooseContextBlocks, QQ_CONTEXT_LIMITS, wakeContextLimits } from './context-broker.js';
 import { createLifeApi } from './life-bridge-api.js';
 import { applyManagedSettings } from './life-settings/runtime.js';
 import { createQqLifeRuntime } from './life-settings/qq-runtime.js';
 import { evaluateWakeBudget, evaluateOutbound, localDayStart } from './token-guard.js';
 import {
-  blockMessage, evaluateBudget, localDayKey, readBudget, readDailyUsage, writeReviewDaily,
+  blockMessage, evaluateBudget, localDayKey, readBudget, readDailyUsage, writeReviewDaily, recordUsageFacts, withLegacySupplementalUsage,
 } from './token-budget.js';
 import { createBiliMemory } from './bili-memory.js';
 import {
-  appendMemoryInboxEvent, looksNoteworthyMessage, resolveMemoryCardPaths,
+  appendMemoryInboxEvent, cloudMemoryText, createMemoryCardPromptReader, looksNoteworthyMessage, resolveMemoryCardPaths, redactForMemory,
 } from './memory-card.js';
+import { createMemorySourceAccess, hasRestrictedMemorySource, localOnlyMemory, memorySourceFileRevision } from './memory-source-policy.js';
+import { qqMemoryWithdrawalSnapshot, qqWithdrawalSource, recordQqMemoryWithdrawal } from './qq-memory-withdrawals.js';
 import { createEventRecall, formatRecallHits } from './memory-search.js';
+import { createSemanticRecall, flashRecallKeyAvailable, flashRecallModel } from './memory-semantic.js';
+import { createRecallBudget } from './recall-budget.js';
 import { formatDocHits, readMemoryDocs, renderDocBlock, searchMemoryDocs } from './memory-docs.js';
-// selfNote 自我认知层（2026-11-02）：按角色共享、只在 bootstrap 注入一次（见 src/self-notes.js 头部）。
+// 旧自我记录供管理台查阅。模型只消费经角色成长流程批准的变更。
 import { addSelfNote, clearSelfNotes, formatSelfNotesBlock, loadSelfNotes, removeSelfNote } from './self-notes.js';
+import { growthBlock, ownerGrowthCommand, proposeHabit, matchExpressionCue, matchExpressionFeedback,
+  selectExpressionTrial, recordExpressionDelivery, recordExpressionFeedback, recordExpressionFeedbackWithdrawal } from './role-growth.js';
+import { createMemoryUseTracker, growthEvidence, recallTurn } from './memory-use.js';
 import { completeText } from './llm-text.js';
 // 本回合触发者归因（2026-11-06）：纯函数在 src/turn-trigger.js；bridge 负责采集（真实 sender QQ）
 // 并原子写 state/turn-triggers.json，DSH 插件只读。字段契约见该文件头注释。
@@ -121,13 +144,15 @@ import {
 } from './character-persona.js';
 import { createBiliDynamicsSync } from './bili-dynamics.js';
 import { createBiliShareScheduler } from './bili-share-scheduler.js';
-import { createBiliCardSender, normalizeCardMode } from './bili-card.js';
+import { createBiliCardSender } from './bili-card.js';
+import { normalizeQqBiliSettings } from './qq-bili-settings.js';
 import { fetchVideoInfo } from './bili-api.js';
 import {
   loadSlang,
   saveSlang,
   upsertSlangEntry,
   buildSlangContext,
+  rankScopedSlang, slangScope, slangEntryVisible, slangReceiptRevision, researchableSurface,
   buildExtractionPrompt,
   buildResearchPrompt,
   parseExtractionJson,
@@ -234,12 +259,13 @@ const MEMORY_CARD_PATHS = resolveMemoryCardPaths(activeMemoryPaths().dir);
 // 原文召回（qq_recall，2026-11-01）：events/ 由插件维护器写，桥接只读；按目录懒加载索引（mtime 变了自动重建）。
 // 关键词触发（不是每轮都塞）：最后一句像在问过去的事时，才提醒她先查原文库。
 const RECALL_HINT_RE = /记得|上次|之前|以前|那个|说过|忘|聊过|还记/;
+const semanticRecall = createSemanticRecall();
 let eventRecall = null;
 let eventRecallDir = '';
 function eventRecallForMemoryDir() {
   const dir = path.join(MEMORY_CARD_PATHS.dir, 'events');
   if (!eventRecall || eventRecallDir !== dir) {
-    eventRecall = createEventRecall({ dir });
+    eventRecall = createEventRecall({ dir, memoryCardFile:MEMORY_CARD_PATHS.json });
     eventRecallDir = dir;
   }
   return eventRecall;
@@ -264,21 +290,9 @@ const memoryCardNotifyAt = new Map();
  * 都和二代不同，`v2ToolEnabled` 之类的闸门也不生效）。用户以为切到了仿真，实际跑的是另一套，
  * 而且没有任何日志。规范名与历史名必须在这里收敛成同一个内部值。
  */
-const MODE_INPUT_ALIASES = Object.freeze({
-  chat: 'chat',
-  reserved: 'reserved',
-  reserved2: 'reserved2',
-  simulation: 'reserved2',
-  'closed-agent': 'closed-agent'
-});
-/** 内部合法模式集合（由别名表派生，避免"两份名单各自漂移"）。 */
-const VALID_MODES = Object.freeze([...new Set(Object.values(MODE_INPUT_ALIASES))]);
-
-/** 输入侧归一：返回内部拼写；无法识别返回 null，由调用方 fail-closed。 */
-function normalizeModeInput(value) {
-  if (typeof value !== 'string') return null;
-  const key = value.trim();
-  return Object.prototype.hasOwnProperty.call(MODE_INPUT_ALIASES, key) ? MODE_INPUT_ALIASES[key] : null;
+const VALID_MODES = [...new Set(selectableRunModes().map(name => resolveRunMode(name)))];
+function normalizeModeInput(value, persisted = false) {
+  return resolveRunMode(value, { persisted, policy: process.env.SURFCORE_QQ_LEGACY_MODES });
 }
 
 /**
@@ -868,22 +882,23 @@ const appendPublicFeedLog = createCappedLogger(PUBLIC_FEED, 5000);
  * 桥接不应该继续写 inbox / feed 原料（旧实现会一直堆，关也关不掉）。
  * 读不到配置文件时按默认（记忆卡开、同步关）处理。
  */
-let unifiedMemoryFlagsCache = { mtime: -1, memoryCardEnabled: true, qqToBiliEnabled: false };
+let unifiedMemoryFlagsCache = { revision: '', memoryCardEnabled: true, qqToBiliEnabled: false };
 function unifiedMemoryFlags() {
   try {
     const file = path.join(DSH_HOME, 'surfcore', 'config.json');
-    const stat = fs.statSync(file);
-    if (stat.mtimeMs !== unifiedMemoryFlagsCache.mtime) {
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const revision = memorySourceFileRevision(file);
+    if (revision !== unifiedMemoryFlagsCache.revision) {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/u, ''));
       unifiedMemoryFlagsCache = {
-        mtime: stat.mtimeMs,
+        revision,
         memoryCardEnabled: raw?.memoryCard?.enabled !== false,
+        cardConfig: { ...raw?.memoryCard, ownerName: raw?.memoryCard?.ownerName || raw?.admin?.displayName },
         qqToBiliEnabled: raw?.memory?.qqToBili?.enabled === true,
       };
     }
   } catch (error) {
-    if (error?.code === 'ENOENT') return { mtime: -1, memoryCardEnabled: true, qqToBiliEnabled: false };
-    unifiedMemoryFlagsCache = { mtime: -1, memoryCardEnabled: false, qqToBiliEnabled: false };
+    if (error?.code === 'ENOENT') return { memoryCardEnabled: true, qqToBiliEnabled: false };
+    unifiedMemoryFlagsCache = { revision: '', memoryCardEnabled: false, qqToBiliEnabled: false };
   }
   return unifiedMemoryFlagsCache;
 }
@@ -897,6 +912,7 @@ function appendPublicFeed(entry) {
       groupId: String(entry.groupId ?? ''),
       senderId: String(entry.senderId ?? ''),
       senderName: String(entry.senderName ?? '').slice(0, 60),
+      ...(qqWithdrawalSource(`group:${entry.groupId}`,entry.messageId) ? {messageId:String(entry.messageId)} : {}),
       isOwner: entry.isOwner === true,
       text,
     })}\n`);
@@ -1191,6 +1207,8 @@ function loadConfig() {
       // 原文召回（qq_recall，2026-11-01）：查 events/ 原话；群聊只查本会话，主人私聊可跨会话。
       recall: {
         enabled: true,
+        semantic: true,
+        cloudHistory: false,
         crossConversation: true,
         maxHits: 5
       },
@@ -1232,9 +1250,9 @@ function loadConfig() {
         unreadLimit: 30,
         contextWindow: 20,
         inlineWakeMessages: true,
-        wakeMessageLimit: 12,
-        wakeRecentLimit: 4,
-        wakeMaxChars: 6000,
+        wakeMessageLimit: QQ_CONTEXT_LIMITS.wakeMessageLimit[0],
+        wakeRecentLimit: QQ_CONTEXT_LIMITS.wakeRecentLimit[0],
+        wakeMaxChars: QQ_CONTEXT_LIMITS.wakeMaxChars[0],
         // 唤醒快照从"最近"往回取：更早的未读折叠成一条计数（PITFALLS #76）。
         // false = 恢复旧行为（从最早未读开始塞，积压时会先回老消息）。
         wakeFoldOld: true,
@@ -1574,44 +1592,7 @@ function loadConfig() {
   cfg.purpose = normalizePurposeConfig(file.purpose, { ownerQQ: cfg.ownerQQ });
 
   // B站记忆 / 动态同步 / 每日分享（config.json → biliBridge，全部可选，默认开启）。
-  {
-    const b = file.biliBridge && typeof file.biliBridge === 'object' && !Array.isArray(file.biliBridge) ? file.biliBridge : {};
-    const clampMs = (value, fallback, min, max) => {
-      const n = Number(value);
-      return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
-    };
-    const rawTimes = Array.isArray(b.share?.times) ? b.share.times : null;
-    const times = (rawTimes && rawTimes.length ? rawTimes : ['07:00', '11:00', '13:00', '15:00', '17:00', '19:00', '21:00', '23:00'])
-      .map((t) => {
-        const m = /^(\d{1,2}):(\d{2})$/.exec(String(t ?? '').trim());
-        if (!m) return '';
-        return `${String(Math.min(23, Number(m[1]))).padStart(2, '0')}:${String(Math.min(59, Number(m[2]))).padStart(2, '0')}`;
-      })
-      .filter(Boolean);
-    // 卡片样式：link（默认，普通分享卡）/ miniapp（B站小程序已下架，opt-in）/ off。
-    // 旧配置只有 card:boolean，normalizeCardMode 会把它收敛掉。
-    const shareCardMode = normalizeCardMode(b.share ?? {});
-    cfg.biliBridge = {
-      enabled: b.enabled !== false,
-      memory: {
-        enabled: b.memory?.enabled !== false,
-        refreshIntervalMs: clampMs(b.memory?.refreshIntervalMs, 10 * 60 * 1000, 60 * 1000, 60 * 60 * 1000)
-      },
-      dynamics: {
-        enabled: b.dynamics?.enabled !== false,
-        pollIntervalMs: clampMs(b.dynamics?.pollIntervalMs, 3 * 60 * 1000, 60 * 1000, 60 * 60 * 1000),
-        groups: normalizeIdList(b.dynamics?.groups)
-      },
-      share: {
-        enabled: b.share?.enabled !== false && times.length > 0,
-        times,
-        groups: normalizeIdList(b.share?.groups),
-        gapMs: clampMs(b.share?.gapMs, 4000, 0, 60_000),
-        cardMode: shareCardMode,
-        card: shareCardMode !== 'off'
-      }
-    };
-  }
+  cfg.biliBridge = normalizeQqBiliSettings(file.biliBridge);
 
   // DSH 每次重启可能换 Web 端口（GUI URL 是动态的）。DSH 启动的子进程会带
   // DSH_WEB_URL；优先用它，避免桥接还指着上一次的端口。手动从 Explorer 启动时
@@ -2068,19 +2049,13 @@ async function main() {
     PURPOSE_FILE = path.join(STATE_DIR, 'purpose-outreach.json');
     fs.mkdirSync(STATE_DIR, { recursive: true });
   }
-  let purposeState = normalizePurposeState(readJsonSafe(PURPOSE_FILE, null));
-  // 上次进程在回合中途退出：不知道她到底发没发出去。别立刻补发（会变成连发），
-  // 记成 interrupted，等一个初始延迟后再来一次。
-  if (purposeState.lastOutcome === 'pending') {
-    purposeState.lastOutcome = 'interrupted';
-    purposeState.nextFireAt = 0;
-  }
-  ensurePurposeSchedule(purposeState, { now: Date.now(), config: cfg.purpose });
-  let purposeStateMtime = 0;
-  savePurposeState();
+  let purposeSnapshot = null;
+  let purposeState = normalizePurposeState(null);
   let purposeTimer = null;
-  let purposeRun = null; // { runId, at, key, sessionId, planned, sentTexts, timer }
+  let purposeRun = null;
+  let purposeSettlement = null;
   let purposeLastLog = { at: 0, reason: '', nextFireAt: 0 };
+  reloadPurposeState();
 
   // ── 载体：QQ / 桌宠（设置页「目的」）────────────────────────────────────
   // 2026-10-25 用户要求：目的机制独立成一个栏目，可选择由桌宠还是 QQ 触发；
@@ -2090,8 +2065,8 @@ async function main() {
   // 这里每次 tick 重读 config.json（30 秒缓存），切换载体不需要重启桥接。
   const PURPOSE_CONFIG_FILE = path.join(ROOT, 'config.json');
   let purposeCarrierCache = { at: 0, carrier: 'qq' };
-  function purposeCarrierNow() {
-    if (Date.now() - purposeCarrierCache.at < 30_000) return purposeCarrierCache.carrier;
+  function purposeCarrierNow(refresh = false) {
+    if (!refresh && Date.now() - purposeCarrierCache.at < 30_000) return purposeCarrierCache.carrier;
     let carrier = 'qq';
     try {
       const raw = readJsonSafe(PURPOSE_CONFIG_FILE, null);
@@ -2224,41 +2199,275 @@ async function main() {
     }
   }
 
-  function savePurposeState() {
+  function savePurposeState(attempt) {
+    if (!purposeSnapshot) return false;
     try {
-      atomicWriteJson(PURPOSE_FILE, purposeState);
-      purposeStateMtime = purposeFileMtime();
-    } catch (error) {
-      log(`[目的] 写 state/purpose-outreach.json 失败：${error?.message ?? error}`);
-    }
-  }
-
-  // ── 和桌宠载体共用同一份状态文件 ────────────────────────────────────────
-  // 载体=桌宠时由插件写这个文件；桥接内存里的 purposeState 会过期。切回 QQ / 桌宠离线回落时
-  // 如果不重读，桥接会拿旧状态覆盖掉插件刚记的「今日次数 / 惦记的事」，甚至重复出发。
-  function purposeFileMtime() {
-    try { return fs.statSync(PURPOSE_FILE).mtimeMs || 0; } catch { return 0; }
-  }
-  function reloadPurposeStateIfChanged() {
-    const mtime = purposeFileMtime();
-    if (!mtime || mtime === purposeStateMtime) return false;
-    try {
-      const raw = readJsonSafe(PURPOSE_FILE, null);
-      purposeState = normalizePurposeState(raw, Date.now());
-      if (purposeState.lastOutcome === 'pending') purposeState.lastOutcome = 'interrupted';
-      ensurePurposeSchedule(purposeState, { now: Date.now(), config: cfg.purpose });
-      purposeStateMtime = mtime;
-      log('[目的] 状态文件被外部更新（桌宠载体），已重新载入');
+      purposeSnapshot = writePurposeStateSnapshot(purposeSnapshot, purposeState, { attempt });
       return true;
     } catch (error) {
-      log(`[目的] 重新载入状态失败：${error?.message ?? error}`);
+      purposeSnapshot = null;
+      log('[目的] 状态保存失败：' + (error?.message ?? error));
       return false;
     }
   }
 
+  function reloadPurposeState() {
+    try {
+      const snapshot = readPurposeStateSnapshot(PURPOSE_FILE);
+      const changed = !purposeSnapshot || snapshot.revision !== purposeSnapshot.revision;
+      if (changed) {
+        purposeState = normalizePurposeState(snapshot.state);
+      }
+      purposeSnapshot = snapshot;
+      if (!isPurposeAttemptActive(snapshot)) {
+        // 旧 pending 或已退出的进程无法证明有没有发送，等新的排期。
+        const interrupted = purposeState.lastOutcome === 'pending';
+        if (interrupted) {
+          purposeState.lastOutcome = 'interrupted';
+          purposeState.nextFireAt = 0;
+        }
+        if (changed || interrupted) ensurePurposeSchedule(purposeState, { now: Date.now(), config: cfg.purpose });
+      }
+      return true;
+    } catch (error) {
+      purposeSnapshot = null;
+      log('[目的] 载入状态失败：' + (error?.message ?? error));
+      return false;
+    }
+  }
+
+  function persistPurposeSettlement() {
+    if (!purposeSettlement) return true;
+    try {
+      purposeSnapshot = writePurposeStateSnapshot(purposeSettlement.snapshot, purposeSettlement.state);
+      purposeSettlement = null;
+      return true;
+    } catch (error) {
+      if (error?.code === 'PURPOSE_STATE_CONFLICT') {
+        purposeSnapshot = null;
+        purposeSettlement = null;
+        log('[目的] 主动状态已被更新，旧回执未覆盖较新状态');
+        return true;
+      }
+      log('[目的] 回执暂未持久化：' + (error?.message ?? error));
+      return false;
+    }
+  }
+
+  function settlePurposeRun(run) {
+    purposeSettlement = { snapshot: run.snapshot, state: JSON.parse(JSON.stringify(purposeState)) };
+    persistPurposeSettlement();
+  }
+
   // B站那边的角色：把公开经历做成记忆，注入 QQ 提示词；动态与每日分享在启动时排定。
   // 隐私：这个模块只读公开数据与公开见闻，不读任何私信文件。
-  const biliMemory = createBiliMemory({ stateDir: PLATFORM_STATE_DIR, log });
+  const biliMemory = createBiliMemory({ stateDir: PLATFORM_STATE_DIR, memoryCardFile: MEMORY_CARD_PATHS.json, log });
+  // activePlatformStateDir historically points at the role's bili/ directory.
+  const legacyRole=CHARACTER_ID ? '' : String(readRoleState()?.role || '');
+  const qualityDir=CHARACTER_ID ? path.join(characterPaths(CHARACTER_ID).dir,'qq') :
+    path.join(STATE_DIR,'qq','legacy-'+crypto.createHash('sha256').update(legacyRole).digest('hex').slice(0,16));
+  const interaction = createInteractionOutcome({dir:qualityDir,channel:'qq',log});
+  function learningEnabled() {
+    if (currentMode!=='reserved2' || socialV2.paused || cfg.socialV2?.enabled===false ||
+        cfg.socialV2?.interactionLearning?.enabled===false || !unifiedMemoryFlags().memoryCardEnabled) return false;
+    const current=readCurrentCharacter();
+    if (CHARACTER_ID) return current?.id===CHARACTER_ID && Number(current.epoch)===CHARACTER_EPOCH;
+    return !current && String(readRoleState()?.role || '')===legacyRole;
+  }
+  function activeExpressionRole() {
+    if (cfg.socialV2?.interactionLearning?.expressionTrials !== true || !learningEnabled()) return null;
+    return readCurrentCharacter();
+  }
+  function activeCorrectionRole() {
+    if (!CHARACTER_ID || !learningEnabled()) return null;
+    return readCurrentCharacter();
+  }
+  function qqExpressionText(event) {
+    if (!Array.isArray(event.message)) return '';
+    const botId = String(event.self_id ?? selfUserId ?? '');
+    let quoted = false;
+    let text = '';
+    for (const part of event.message) {
+      if (part?.type === 'text') text += String(part.data?.text ?? '');
+      else if (part?.type === 'reply' && !quoted) quoted = true;
+      else if (part?.type !== 'at' || !botId || String(part.data?.qq) !== botId) return '';
+    }
+    return text;
+  }
+  function prepareQqGrowthOffer(key, sessionId, reason, anchor, snapshot) {
+    const previous = state.promptReceipts?.[key];
+    const through = previous?.sessionId === sessionId ? previous.throughSeq || 0 : 0;
+    if (!anchor || anchor.history || anchor.isSelf || anchor.fish || anchor.kind === 'poke'
+        || isNonMessageWakeReason(reason) || reason === 'poke' || !/^-?[1-9]\d*$/u.test(anchor.messageId || '') || !anchor.userId
+        || !(anchor.seq > through) || !snapshot?.messages.some(message => message.seq === anchor.seq && message.messageId === anchor.messageId)) return null;
+    return { messageId: anchor.messageId, peer: anchor.userId, accepted: false };
+  }
+  function prepareQqCorrection(key, sessionId, offer, anchor, snapshot) {
+    if (!offer || anchor.seq !== snapshot.readThroughSeq || anchor.hasForward || anchor.hasMedia) return null;
+    const role = activeCorrectionRole();
+    if (!role) return null;
+    try {
+      return { scene:key, sessionId, offer, role, base:qqGrowthPersonaFingerprint(role),
+        peer:offer.peer, triggerId:offer.messageId, anchorId:anchor.correctionQuote || '' };
+    } catch { return null; }
+  }
+  function commitQqCorrectionDelivery(correction) {
+    if (!correction?.offer.accepted || !correction.replyId || correction.recorded) return;
+    const role = activeCorrectionRole();
+    if (!role || role.id !== correction.role.id || role.epoch !== correction.role.epoch
+        || !isCurrentSession(correction.scene, correction.sessionId)) return;
+    try {
+      if (qqGrowthPersonaFingerprint(role) === correction.base) {
+        correction.recorded = recordQqCorrectionDelivery(MEMORY_CARD_PATHS.dir, role, correction, correction.sentAt);
+      }
+    } catch { log('[角色成长] 无法保存更正关联的送达凭据'); }
+  }
+  function correctionForActiveTurn(key) {
+    return activeTurnTriggers.get(state.sessions[key])?.correction;
+  }
+  function noteQqCorrectionDelivery(key, correction, messages, replyTo, atUserId, replyId) {
+    if (!correction || correction !== correctionForActiveTurn(key) || correction.replyId || messages.length !== 1
+        || (typeof replyId === 'number' && !Number.isSafeInteger(replyId))
+        || !/^-?[1-9]\d{0,19}$/u.test(String(replyId ?? ''))) return;
+    const target = String(replyTo ?? '');
+    if ((key.startsWith('group:') || target) && target !== correction.triggerId) return;
+    if (atUserId && String(atUserId) !== correction.peer) return;
+    correction.replyId = String(replyId);
+    correction.sentAt = Date.now();
+    commitQqCorrectionDelivery(correction);
+  }
+  function prepareQqExpression(key, sessionId, offer, anchor, snapshot) {
+    const { qqEngine, provider } = currentQqDshConfig();
+    const native = qqEngine === 'deepseek' && (provider || 'deepseek-official') === 'deepseek-official';
+    if (!native && !QQ_PROJECTED_ENGINES.includes(qqEngine)) return null;
+    const role = activeExpressionRole();
+    if (!role || !offer || anchor.seq !== snapshot.readThroughSeq || anchor.hasForward || anchor.hasMedia
+        || (key.startsWith('group:') && !(anchor.atSelf || anchor.quoteTargetIsSelf))) return null;
+    const cue = anchor.expressionCue;
+    if (!cue) return null;
+    return { scene: key, peer: offer.peer, cue, triggerId: offer.messageId, sessionId, role, offer, native };
+  }
+  function commitQqExpression(expression) {
+    if (!expression.offer.accepted || !expression.replyId || expression.recorded) return;
+    const role = activeExpressionRole();
+    const version = expression.trial?.version;
+    const replyId = expression.native ? expression.replyId : undefined;
+    if (!role || role.id !== expression.role.id || role.epoch !== expression.role.epoch
+        || !isCurrentSession(expression.scene, expression.sessionId)
+        || !hasQqGrowthProjection(STATE_DIR, expression.scene, expression.sessionId, expression.wakeId, role, version, replyId)) return;
+    try { expression.recorded = recordExpressionDelivery(MEMORY_CARD_PATHS.dir, role, {...expression,version}, expression.sentAt); }
+    catch { log('[角色成长] 无法保存表达试行的送达回执'); }
+  }
+  function expressionForActiveTurn(key) {
+    return activeTurnTriggers.get(state.sessions[key])?.expression;
+  }
+  function noteQqExpressionDelivery(key, expression, messages, replyTo, atUserId, replyId) {
+    if (!expression || expression !== expressionForActiveTurn(key) || expression.replyId || messages.length !== 1
+        || (typeof replyId === 'number' && !Number.isSafeInteger(replyId))
+        || !/^-?[1-9]\d{0,19}$/u.test(String(replyId ?? ''))) return;
+    const target = String(replyTo ?? '');
+    if ((key.startsWith('group:') || target) && target !== expression.triggerId) return;
+    if (atUserId && String(atUserId) !== expression.peer) return;
+    expression.replyId = String(replyId);
+    expression.sentAt = Date.now();
+    commitQqExpression(expression);
+  }
+  function noteQqExpressionFeedback(key, event, quotedSelfMessageId) {
+    if (!quotedSelfMessageId || String(event.user_id) === String(event.self_id)) return;
+    const rawId=event.message_id ?? event.msg_id;
+    if (typeof rawId==='number' && !Number.isSafeInteger(rawId)) return;
+    const feedbackId = String(rawId ?? '');
+    const verdict = matchExpressionFeedback(qqExpressionText(event));
+    const role = verdict && /^-?[1-9]\d*$/u.test(feedbackId) ? activeExpressionRole() : null;
+    if (!role) return;
+    const peer=String(event.user_id);
+    if (verdict==='positive' && qqFeedbackRecalled(key,peer,feedbackId,role.epoch)) return;
+    try { recordExpressionFeedback(MEMORY_CARD_PATHS.dir, role, {
+      scene: key, peer, replyId: quotedSelfMessageId, feedbackId, verdict,
+    }); } catch { log('[角色成长] 无法记录引用反馈'); }
+  }
+  // The notice can arrive while the inbound message is awaiting quoted-message lookup.
+  const recalledQqFeedback = new Map();
+  function qqFeedbackRecalled(key, peer, feedbackId, epoch) {
+    const recalled = recalledQqFeedback.get(`${key}/${peer}/${feedbackId}`);
+    return recalled?.epoch === epoch && recalled.until > Date.now();
+  }
+  function handleQqFeedbackRecall(event) {
+    if (event?.post_type!=='notice' || !['group_recall','friend_recall'].includes(event.notice_type) ||
+      !selfUserId || String(event.self_id)!==String(selfUserId) || !CHARACTER_ID) return false;
+    const id=value=>typeof value==='string' || Number.isSafeInteger(value) ? String(value) : '';
+    const group=event.notice_type==='group_recall';
+    const peer=id(event.user_id), target=group?id(event.group_id):peer, feedbackId=id(event.message_id);
+    if ((!group && peer===String(selfUserId)) || ![peer,target].every(value=>/^[1-9]\d{0,19}$/u.test(value)) ||
+      !/^-?[1-9]\d{0,19}$/u.test(feedbackId)) return false;
+    const key=(group?'group:':'private:')+target;
+    const role=readCurrentCharacter({fresh:true});
+    if (role?.id!==CHARACTER_ID || Number(role.epoch)!==CHARACTER_EPOCH) return false;
+    rememberPlatformMemoryRecall(key,feedbackId,peer,role);
+    if (peer===String(selfUserId)) return false;
+    if (isSessionAllowedInCurrentMode(key)) {
+      const cacheKey=`${key}/${peer}/${feedbackId}`;
+      recalledQqFeedback.delete(cacheKey);
+      recalledQqFeedback.set(cacheKey,{epoch:role.epoch,until:Date.now()+5*60000});
+      if (recalledQqFeedback.size>512) recalledQqFeedback.delete(recalledQqFeedback.keys().next().value);
+    }
+    const source = {scene:key,peer,feedbackId};
+    const correction = recallQqFactCorrection(MEMORY_CARD_PATHS.dir,role,source);
+    try { return recordExpressionFeedbackWithdrawal(MEMORY_CARD_PATHS.dir,role,source) || correction; }
+    catch { log('[角色成长] 无法记录表达反馈的撤回凭据'); return correction; }
+  }
+  function rememberPlatformMemoryRecall(key, messageId, authorId, role = readCurrentCharacter({fresh:true})) {
+    if (!CHARACTER_ID || role?.id !== CHARACTER_ID || Number(role.epoch) !== CHARACTER_EPOCH ||
+        !isSessionAllowedInCurrentMode(key)) return;
+    const rows = socialV2.conversations.get(key)?.recentMessages ?? [];
+    const original = rows.find(row=>String(row.messageId) === messageId);
+    const knownAuthor = original?.isSelf ? String(selfUserId) : original?.userId;
+    if (knownAuthor && String(knownAuthor) !== authorId) return;
+    try { recordQqMemoryWithdrawal(MEMORY_CARD_PATHS.dir,key,messageId); }
+    catch { log('[记忆] 无法登记 QQ 平台撤回'); }
+  }
+  function recalledMemoryQuote(key, messageId) {
+    try { return qqMemoryWithdrawalSnapshot(MEMORY_CARD_PATHS.dir).refs.has(qqWithdrawalSource(key,messageId)); }
+    catch { return true; }
+  }
+  function liveQqProjection(key) {
+    let refs;
+    try { refs = qqMemoryWithdrawalSnapshot(MEMORY_CARD_PATHS.dir).refs; } catch { /* Refs are unverified. */ }
+    const affected = !refs || [...refs].some(ref => ref.startsWith(`qq:${key}:`));
+    const withdrawn = id => {
+      const source = qqWithdrawalSource(key,id);
+      return Boolean(source && (!refs || refs.has(source)));
+    };
+    return message => projectQqLiveMessage(message,withdrawn,affected);
+  }
+  function pendingQqWakeNeedsProjection(key,text) {
+    const project = liveQqProjection(key);
+    return qqWakeRowsMatch(text,row => project(row) !== row);
+  }
+  function qualityTurn(key) {
+    const sid=state.sessions[key], turn=collectors.get(sid)?.accountingTurn;
+    if (sid && Number.isSafeInteger(turn)) return sid+'/'+turn;
+    const started=sid && v2TurnStartAt.get(sid);
+    return started ? sid+'/start-'+started : '';
+  }
+  function observedTerms(key,body) {
+    if (cfg.slang?.enabled===false || !body) return [];
+    const access = currentSlangSourceAccess();
+    return slangEntries.filter(e=>e.status===SLANG_STATUS.CONFIRMED && e.content.length>=2 &&
+      body.includes(e.content) && slangEntryVisible(e,key,access,{roleId:CHARACTER_ID})).slice(0,24).map(e=>e.content);
+  }
+  function observeSent(key,messageId,body,medium,turnId,purposeRunId) {
+    if (purposeRunId) notePurposeOutbound(purposeRunId,messageId,body,medium);
+    if (messageId && turnId && turnId === qualityTurn(key)) {
+      const batch = activeTurnTriggers.get(state.sessions[key])?.wakeBatch;
+      if (batch) {
+        batch.replied = true;
+        consumeRepliedWakes(key, batch);
+      }
+    }
+    if (messageId && learningEnabled()) interaction.sent({key,messageId,text:body,medium,turnId,
+      terms:medium==='text'?observedTerms(key,body):[]});
+  }
   let biliDynamics = null;
   let biliShare = null;
 
@@ -2280,8 +2489,10 @@ async function main() {
   const learnerSessions = new Set();    // sessionId -> 学习会话（不映射 QQ，不发送）
   const learnerCollectors = new Map();  // sessionId -> turn collector
   const learnerWaiters = new Map();     // sessionId -> [{resolve,reject,timer}]
-  let slangLearnerSessionId = null;
+  const slangSessionIds = new Map();
+  const slangSessionFile = phase => phase === 'research' ? path.join(STATE_DIR,'slang-research-session.json') : SLANG_SESSION_FILE;
   let slangTaskChain = Promise.resolve();
+  const readSlangSourcePolicy = createMemorySourceAccess(MEMORY_CARD_PATHS.json);
 
   // ── 表情包体系（二代仿真）本地知识库 ────────────────────────────────────
   // 库文件损坏/读不动时**不能当成空库继续**：下面任何一次 saveStickerStoreSafe 都会把
@@ -2445,6 +2656,12 @@ async function main() {
     return null;
   }
 
+  const qqRvc = createQqRvc({
+    ...cfg.socialV2?.voice?.tts?.rvc,
+    cacheDir:path.join(STATE_DIR, 'voice-tts'),
+    log,
+  });
+
   function voiceCfg() {
     const v = cfg.socialV2?.voice ?? {};
     return {
@@ -2512,7 +2729,7 @@ async function main() {
   /**
    * text → 本地 wav。AI 通道与操作者通道共用，抛出的错误已经是可直接展示的句子。
    */
-  async function synthesizeVoiceText(text, { character = '', voice = '', route = '' } = {}) {
+  async function synthesizeVoiceText(text, { character = '', voice = '', route = '', language = '' } = {}) {
     const vc = voiceCfg();
     const say = String(text ?? '').trim();
     if (!say) throw new Error('要合成的内容是空的');
@@ -2522,19 +2739,24 @@ async function main() {
     }
     const t0 = Date.now();
     try {
-      const r = await synthesizeToFile({
+      const baseUrl = (route && vc.tts.endpoints?.[route]) || vc.tts.endpoints?.[vc.tts.route] || vc.tts.baseUrl;
+      const voiceId = String(voice || character || vc.tts.character || 'stella').trim().toLowerCase();
+      const base = await synthesizeToFile({
         text: say,
         character: voice ? '' : character || vc.tts.character,
         voice: voice || '',
-        baseUrl: (route && vc.tts.endpoints?.[route]) || vc.tts.endpoints?.[vc.tts.route] || vc.tts.baseUrl,
+        language,
+        baseUrl,
         timeoutMs: vc.tts.timeoutMs,
         // 换了音色/映射就把它 +1，否则会一直命中旧音色的缓存
         cacheVersion: vc.tts.cacheVersion ?? null,
         outDir: vc.tts.dir
       });
+      const r = language || (isDeepSeekTts(baseUrl) && voiceId === 'stella') ? await qqRvc.convert(base) : base;
       // 合成耗时进日志：下次再报「超时」时，先能分清是引擎慢还是引擎挂了
       log(`[voice] TTS 合成完成 ${Date.now() - t0}ms（${say.length} 字${r.cached ? '，本地缓存' : ''}）`);
-      return { path: r.path, via: 'tts', ttsCached: r.cached, ttsDurationMs: r.durationMs };
+      return { path: r.path, via: 'tts', ttsCached: r.cached, ttsDurationMs: r.durationMs,
+        rvcApplied:r.rvcApplied === true, ...(language ? {language} : {}) };
     } catch (error) {
       log(`[voice] TTS 合成失败 ${Date.now() - t0}ms：${error?.code ?? ''} ${error?.message ?? error}`);
       throw error;
@@ -2545,7 +2767,7 @@ async function main() {
     const [kind, id] = key.split(':');
     const vc = voiceCfg();
     if (!vc.enabled || !v2ToolEnabled('sendVoice') || voiceTriggerBlock(key, kind, Number(id))) return '';
-    if (vc.tts.enabled) return '先顾对方能不能听：图书馆、开会、没带耳机，或要复制内容，就发文字。听得方便时，念个词、学个腔、故意拖长一句，优先用 qq_send_voice(text) 直接演给对方听。普通闲聊随你。';
+    if (vc.tts.enabled) return '先顾对方能不能听，开会、没耳机或要复制就打字。念个词、学个腔，适合用 qq_send_voice(text) 直接演。发语音时自己选语种，平时大致偏好普通话 60%、粤语 15%、闽南语 10%、日语 10%、其他 5%。比例只供参考，不用计数或轮换。对方用的语言、能不能听懂、话题和梗、明确请求都优先，熟人接得住时可以主动换腔。台词写成对应语种，普通话可省略 language。';
     return voiceLibrary().length ? '想用现成录音接话，可以用 qq_list_voices 挑一条，再用 qq_send_voice 发。' : '';
   }
 
@@ -2787,9 +3009,10 @@ async function main() {
   }
 
   /** 把「我发了条语音」写进二代会话的 recentMessages，让 AI 自己知道刚发过什么。 */
-  function recordVoiceSentV2(key, sent, label) {
+  function recordVoiceSentV2(key, sent, label, turnId, purposeRunId) {
     const st = getSocialV2State(key);
     const display = redactKnownTokensOnly(label || `[语音 ${sent.detail}]`);
+    observeSent(key,sent.messageId,display,'voice',turnId,purposeRunId);
     const now = Date.now();
     const entry = {
       messageId: sent.messageId ? String(sent.messageId) : null,
@@ -2860,7 +3083,7 @@ async function main() {
    * AI 通道入口：解析引用 → 限流 → 发送 → 记账 → 回读校验。
    * 返回 { messageId, detail, verified, readback }。
    */
-  async function sendVoiceForV2(key, voiceRef, { label = '', verify = null, readback = false, audio = null, resolved = null, beforeSend = null } = {}) {
+  async function sendVoiceForV2(key, voiceRef, { label = '', verify = null, readback = false, audio = null, resolved = null, beforeSend = null, turnId=qualityTurn(key), purposeRunId } = {}) {
     const vc = voiceCfg();
     if (!vc.enabled) throw new Error('语音功能已关闭（socialV2.voice.enabled=false）');
     // resolved：调用方已经拿到文件（如 text→TTS），就跳过「语音库查找」这一步。
@@ -2870,7 +3093,7 @@ async function main() {
     const sent = await sendVoiceV2(key, target.path, { guard: true, audit: true, audio, beforeSend });
     cancelPresendFallback(key);
     voiceLastSentAt.set(String(key), Date.now());
-    recordVoiceSentV2(key, sent, label);
+    recordVoiceSentV2(key, sent, label, turnId, purposeRunId);
     log(`[voice] ${key} 已发送语音 ${path.basename(target.path)} (${sent.detail}, messageId=${sent.messageId ?? '?'})`);
     appendActivity(`${key} [voice] 发送语音 ${path.basename(target.path)} (${sent.detail})`);
     let readbackText = null;
@@ -2901,7 +3124,7 @@ async function main() {
 
   // 发送一个收藏表情（按 emoji_id/url/md5 解析，发图片段）。
   async function sendStickerV2(key, stickerRef, options = {}) {
-    const assertSendAllowed = captureSendGuard(key, true);
+    const assertSendAllowed = captureSendGuard(key, true, options.purposeTool);
     // 发送前强制同步一次，确保“刚新增的表情能立即用、刚删除的表情不会继续发”。
     const synced = await syncStickerLibrary(true);
     const entry = findSticker(synced?.entries ?? stickerEntries, stickerRef);
@@ -2972,7 +3195,7 @@ async function main() {
   const SEND_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 
   async function sendImageV2(key, source, options = {}) {
-    const assertSendAllowed = captureSendGuard(key, true);
+    const assertSendAllowed = captureSendGuard(key, true, options.purposeTool);
     let rawSource = String(source ?? '').trim();
     // 转发别人发来的图：不要求调用方手里有 URL/路径，按 messageId + index 从会话媒体里取。
     // 优先走 fetchOneBotImage（它先试 CDN，再回落到网关缓存 get_image）——QQ 的图 URL 带 rkey，
@@ -3117,6 +3340,8 @@ async function main() {
   // 「求求别再嘲笑我的回复了」正好在 wait 期间到达，唤醒提示里的推荐根本没机会出现，
   // 模型只回了一句文字。所以 wait / unread 的返回里也要带同一份推荐。
   function reactionScene(key, messages, recent) {
+    messages = messages.filter(m => m && !m.recalled);
+    recent = recent.filter(m => m && !m.recalled);
     const scene = readReactionScene(messages, recent, key.startsWith('private:'), selfNickname);
     if (!stickerEnabled() || !v2ToolEnabled('collectSticker') || cfg.socialV2?.sticker?.collect?.enabled === false) return scene;
     const msg = messages.at(-1);
@@ -3133,7 +3358,7 @@ async function main() {
     if (!v2ToolEnabled('sendSticker') || stickerCfg.enabled === false || stickerCfg.includeInPrompt === false) return null;
     if (!Array.isArray(stickerEntries) || !stickerEntries.length) return null;
     // 只看最近 4 条：未读一次可能几十条，全拼进去会把当前情绪稀释掉
-    const incoming = (Array.isArray(messages) ? messages : []).filter((m) => m && !m.isSelf);
+    const incoming = (Array.isArray(messages) ? messages : []).filter((m) => m && !m.isSelf && !m.recalled);
     if (!incoming.length) return null;
     const last = incoming.at(-1);
     const line = String(last.plain || last.text || '').trim();
@@ -3254,8 +3479,7 @@ async function main() {
 
   function saveSlangStore() {
     if (!slangStoreWritable) {
-      log('⚠️ 黑话库处于只读降级状态（启动时加载失败），本次改动不落盘');
-      return;
+      throw new Error('黑话库只读，本次改动未保存');
     }
     try {
       const result = saveSlang(SLANG_FILE, slangEntries);
@@ -3263,7 +3487,12 @@ async function main() {
         slangEntries = result.entries;
         log(`黑话库超过 ${SLANG_MAX_ENTRIES} 条上限，已按「已确认优先」丢弃 ${result.dropped} 条最不活跃的词条`);
       }
-    } catch (error) { log('保存黑话库失败:', error?.message ?? error); }
+    } catch (error) {
+      try { slangEntries=loadSlang(SLANG_FILE); }
+      catch { slangStoreWritable=false; slangEntries=[]; }
+      log('保存黑话库失败:',error?.code || '未提交');
+      throw error;
+    }
   }
 
   function queueSlangTask(fn) {
@@ -3271,12 +3500,14 @@ async function main() {
     return slangTaskChain;
   }
 
-  async function ensureSlangLearnerSession() {
+  async function ensureSlangLearnerSession(phase='extract') {
     const preset = resolvePresetName(cfg.slang?.learnerPreset || cfg.agentPreset, { strict: true });
     if (!preset) throw new Error('黑话学习缺少已验证的安全 preset，拒绝创建或复用会话');
-    const saved = readJsonSafe(SLANG_SESSION_FILE, null);
+    const file=slangSessionFile(phase);
+    const saved = readJsonSafe(file, null);
     // 旧记录没有 preset 元数据，无法证明其权限，必须重新创建。
-    if (saved?.preset !== preset) invalidateSlangLearnerSession();
+    if (saved?.preset !== preset) invalidateSlangLearnerSession(phase);
+    let slangLearnerSessionId=slangSessionIds.get(phase);
     if (slangLearnerSessionId) {
       learnerSessions.add(slangLearnerSessionId);
       api.events.follow(slangLearnerSessionId);
@@ -3291,15 +3522,16 @@ async function main() {
       const applied = await ensureChatModel(candidate);
       if (applied === 'not-found') {
         log(`黑话学习会话 ${candidate} 在 DSH 侧已不存在，重建`);
-        invalidateSlangLearnerSession();
+        invalidateSlangLearnerSession(phase);
       } else {
         slangLearnerSessionId = candidate;
+        slangSessionIds.set(phase,candidate);
         learnerSessions.add(slangLearnerSessionId);
         api.events.follow(slangLearnerSessionId);
         return slangLearnerSessionId;
       }
     }
-    const dir = path.join(STATE_DIR, 'slang-agent');
+    const dir = path.join(STATE_DIR, phase==='research'?'slang-public-research':'slang-agent');
     fs.mkdirSync(dir, { recursive: true });
     const wsValue = unwrap(await api.workspace.create({ path: dir }), 'slang workspace.create');
     const workspaceTitle = cfg.slang?.workspaceTitle || 'QQ 黑话学习';
@@ -3310,24 +3542,25 @@ async function main() {
     params.agentPreset = preset;
     const value = unwrap(await api.sessions.create(params), 'slang session.create');
     slangLearnerSessionId = value.sessionId;
+    slangSessionIds.set(phase,value.sessionId);
     learnerSessions.add(slangLearnerSessionId);
     api.events.follow(slangLearnerSessionId);
     await ensureChatModel(slangLearnerSessionId);
     fs.mkdirSync(STATE_DIR, { recursive: true });
-    atomicWriteJson(SLANG_SESSION_FILE, { sessionId: slangLearnerSessionId, preset });
+    atomicWriteJson(file, { sessionId: slangLearnerSessionId, preset });
     log(`黑话学习会话已创建：${slangLearnerSessionId}`);
     return slangLearnerSessionId;
   }
 
-  function invalidateSlangLearnerSession() {
+  function invalidateSlangLearnerSession(phase='extract') {
     // 如果在途任务仍在使用旧会话，先保留 learnerSessions 以便事件继续被消费；
     // 没有等待/收集中的旧会话才从集合移除。
-    const oldId = slangLearnerSessionId;
-    slangLearnerSessionId = null;
+    const oldId = slangSessionIds.get(phase);
+    slangSessionIds.delete(phase);
     if (oldId && !learnerWaiters.has(oldId) && !learnerCollectors.has(oldId)) {
       learnerSessions.delete(oldId);
     }
-    try { fs.unlinkSync(SLANG_SESSION_FILE); } catch {}
+    try { fs.unlinkSync(slangSessionFile(phase)); } catch {}
   }
 
   function waitLearnerTurn(sessionId, timeoutMs = 120000) {
@@ -3346,13 +3579,35 @@ async function main() {
     });
   }
 
+  function currentSlangSourceAccess() {
+    return isCurrentBridgeRole() ? readSlangSourcePolicy() : {available:false,refs:new Set()};
+  }
+
+  function slangSourceFilter(key) {
+    const access = currentSlangSourceAccess();
+    if (!access.available) return null;
+    return row => !localOnlyMemory(row) && !hasRestrictedMemorySource(access.refs, {key,messageId:row.messageId});
+  }
+
+  function slangMessageSource(key, row) {
+    const messageId = String(row.messageId ?? '').trim();
+    return /^-?\d{1,21}$/u.test(messageId) ? `qq:${key}:${messageId}` : '';
+  }
+
+  function consumeSlangWindowRows(key, window, rows) {
+    if (slangWindows.get(key) !== window) return;
+    const consumed = new Set(rows);
+    slangWindows.set(key, window.filter(row => !consumed.has(row)));
+  }
+
   async function runSlangExtraction(key) {
+    if (!slangStoreWritable) return;
     if (cfg.slang?.enabled === false) return;
     if (!dshReady) return;
     if (learnerBudgetBlock()) return;
-    const messages = slangWindows.get(key) ?? [];
+    const window = slangWindows.get(key) ?? [];
     const min = Math.max(1, Number(cfg.slang?.extractMinMessages ?? 10));
-    if (messages.length < min) return;
+    if (window.length < min) return;
 
     let sessionId;
     try {
@@ -3362,6 +3617,15 @@ async function main() {
       return;
     }
 
+    if (slangWindows.get(key) !== window || cfg.slang?.enabled === false || !dshReady) return;
+    const allowed = slangSourceFilter(key);
+    if (!allowed) return;
+    const snapshot = window.slice();
+    const messages = snapshot.filter(allowed);
+    if (messages.length < min) {
+      consumeSlangWindowRows(key, window, snapshot.filter(row => !allowed(row)));
+      return;
+    }
     const promptText = buildExtractionPrompt(messages);
     try {
       const accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] });
@@ -3374,11 +3638,19 @@ async function main() {
         return;
       }
       const output = await waitLearnerTurn(sessionId);
+      if (slangWindows.get(key) !== window || cfg.slang?.enabled === false) return;
+      const stillAllowed = slangSourceFilter(key);
+      if (!stillAllowed) return;
+      const hidden = new Set(snapshot.filter(row => !stillAllowed(row)));
+      // A candidate can depend on another row in the same prompt without citing it.
+      if (messages.some(row => hidden.has(row))) {
+        consumeSlangWindowRows(key, window, hidden);
+        return;
+      }
       const items = parseExtractionJson(output);
       if (!items.length) {
         log(`黑话提取：${key} 未发现候选`);
-        const win = slangWindows.get(key) ?? [];
-        slangWindows.set(key, win.slice(messages.length));
+        consumeSlangWindowRows(key, window, [...messages,...hidden]);
         return;
       }
       let added = 0;
@@ -3386,21 +3658,29 @@ async function main() {
       const researchCandidates = [];
       const thresholds = Array.isArray(cfg.slang?.inferenceThresholds) ? cfg.slang.inferenceThresholds.map(Number).filter(Boolean) : [2, 4, 8];
       const seenContents = new Set();
+      const batchRefs = messages.map(row=>slangMessageSource(key,row));
+      const sourceRefs = [...new Set(batchRefs.filter(Boolean))];
+      const sourceRefsIncomplete = batchRefs.includes('');
       for (const item of items) {
         if (seenContents.has(item.content)) continue;
         seenContents.add(item.content);
         const idx = Number(item.source_id) - 1;
         const src = Number.isInteger(idx) && idx >= 0 && idx < messages.length ? messages[idx] : null;
-        const evidence = src ? [{ key, sender: src.sender, text: src.text, time: src.time }] : [];
-        const result = upsertSlangEntry(slangEntries, item.content, { evidence, countIncrement: 1 });
+        if (!src || !String(src.text ?? '').includes(item.content)) continue;
+        const origin=learningEnabled()?interaction.originReference({key,userId:src.userId,messageId:src.messageId}):null;
+        const evidence = [{ key, sender:src.sender, text:src.text, time:src.time,
+          ...(batchRefs[idx] ? {messageId:String(src.messageId).trim(),sourceId:batchRefs[idx]} : {}),
+          ...(origin ? {actor:origin.actor,message:origin.message} : {}) }];
+        const result = upsertSlangEntry(slangEntries, item.content, {
+          evidence, scope:key, sourceRefs, sourceRefsIncomplete, sourceRole:CHARACTER_ID, countIncrement:1,
+        });
         if (result.created) added += 1; else updated += 1;
         if (result.entry && result.entry.status === SLANG_STATUS.CANDIDATE && thresholds.includes(result.entry.count) && result.entry.count > result.entry.lastInferenceCount) {
           researchCandidates.push(result.entry);
         }
       }
-      const win = slangWindows.get(key) ?? [];
-      slangWindows.set(key, win.slice(messages.length));
       saveSlangStore();
+      consumeSlangWindowRows(key, window, [...messages,...hidden]);
       log(`黑话提取：${key} 新增 ${added} 条，更新 ${updated} 条`);
       if (researchCandidates.length && cfg.slang?.autoResearch !== false) {
         queueSlangTask(() => runSlangResearch(researchCandidates));
@@ -3413,41 +3693,59 @@ async function main() {
     }
   }
 
+  function currentSlangResearchTargets(targets) {
+    if (cfg.slang?.enabled === false || !slangStoreWritable) return [];
+    const access = currentSlangSourceAccess();
+    return targets.map(({id,content})=>slangEntries.find(entry=>entry.id===id && entry.content===content &&
+      entry.status===SLANG_STATUS.CANDIDATE && slangEntryVisible(entry,slangScope(entry),access,{roleId:CHARACTER_ID})))
+      .filter(Boolean);
+  }
+
   async function runSlangResearch(candidates) {
+    if (!slangStoreWritable) return;
     if (!candidates || !candidates.length) return;
     if (cfg.slang?.enabled === false) return;
     if (!dshReady) return;
     if (learnerBudgetBlock()) return;
     // 过滤掉已经在研究队列里的候选，避免同一批被重复排队研究。
-    const targets = candidates.filter((e) => e && !slangResearchingIds.has(e.id));
+    const targets = candidates.filter(e=>e && researchableSurface(e.content) && !slangResearchingIds.has(e.id))
+      .map(({id,content})=>({id,content}));
     if (!targets.length) return;
     for (const e of targets) slangResearchingIds.add(e.id);
     let sessionId;
     try {
-      sessionId = await ensureSlangLearnerSession();
+      sessionId = await ensureSlangLearnerSession('research');
     } catch (error) {
       for (const e of targets) slangResearchingIds.delete(e.id);
       log('黑话研究会话创建失败:', error?.message ?? error);
       return;
     }
-    const promptText = buildResearchPrompt(targets);
     try {
+      if (!dshReady) return;
+      const selected = currentSlangResearchTargets(targets).map(({id,content})=>({id,content}));
+      if (!selected.length) return;
+      const promptText = buildResearchPrompt(selected);
       const accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] });
       if (!accepted.result.ok) {
         log(`黑话研究被拒: ${accepted.result.error.code}: ${accepted.result.error.message}`);
         return;
       }
       const output = await waitLearnerTurn(sessionId);
+      const current = currentSlangResearchTargets(selected);
+      // The same model request saw all selected words.
+      if (current.length !== selected.length) return;
       const results = parseResearchJson(output);
+      let updated = 0;
       for (const r of results) {
-        const entry = slangEntries.find((e) => e.content === r.content);
-        if (!entry) continue;
+        const matches = current.filter(e=>e.content===r.content);
+        if (matches.length!==1) continue;
         // 只有明确确认（confirmed: true）的结果才写入解释字段；
         // 不确定/未确认的结果保留原状，允许后续再次研究。
         if (r.confirmed !== true) {
           log(`黑话研究：${r.content} 未确认，保留候选待后续研究`);
           continue;
         }
+        const [entry] = matches;
         if (r.meaning) entry.meaning = r.meaning;
         if (r.usage) entry.usage = r.usage;
         if (r.example) entry.example = r.example;
@@ -3455,12 +3753,13 @@ async function main() {
         if (Array.isArray(r.sources) && r.sources.length) entry.sources = r.sources.map((s) => String(s ?? '').trim()).filter(Boolean).slice(0, 10);
         entry.lastInferenceCount = entry.count;
         entry.updatedAt = new Date().toISOString();
+        updated++;
       }
-      saveSlangStore();
-      log(`黑话研究：已更新 ${results.length} 条候选解释`);
+      if (updated) saveSlangStore();
+      log(`黑话研究：已更新 ${updated} 条候选解释`);
     } catch (error) {
       if (/会话|session|not found|404/i.test(String(error?.message ?? error))) {
-        invalidateSlangLearnerSession();
+        invalidateSlangLearnerSession('research');
       }
       log('黑话研究失败:', error?.message ?? error);
     } finally {
@@ -3483,15 +3782,15 @@ async function main() {
 
   // 黑话学习素材入口：群聊普通消息进入滚动窗口（命令/角色控制语不学；
   // 只学当前消息自己的文字，不学引用原文）。一代/二代共用。
-  function feedSlangWindow(key, sender, plainContent) {
+  function feedSlangWindow(key, sender, plainContent, userId, messageId) {
     if (cfg.slang?.enabled === false) return;
     if (!key || !plainContent || typeof plainContent !== 'string') return;
     const text = plainContent.trim();
-    if (!text || text.startsWith('/')) return;
+    if (!text || text.startsWith('/') || localOnlyMemory({text})) return;
     if (/进入角色扮演|退出角色扮演|切换角色|设置角色|改角色|换角色|关闭角色扮演|开启角色扮演/.test(text)) return;
     if (!slangWindows.has(key)) slangWindows.set(key, []);
     const win = slangWindows.get(key);
-    win.push({ sender: String(sender || '未知'), text: truncateText(text, 200), time: Date.now() });
+    win.push({ sender: String(sender || '未知'), text: truncateText(text, 200), time: Date.now(), userId, messageId });
     if (win.length > 80) win.splice(0, win.length - 80);
     maybeQueueSlangExtraction(key);
   }
@@ -3518,38 +3817,78 @@ async function main() {
   }
 
   // 已确认黑话的公开列表（按出现次数排序，最多 injectMax 条）。
-  function confirmedSlangListV2(query = '') {
+  function rankedSlangEntries(key,query = '',access) {
     const max = Math.max(1, Math.min(30, Number(cfg.slang?.injectMax) || 8));
-    return slangEntries
-      .filter((e) => e.status === SLANG_STATUS.CONFIRMED && e.content && e.meaning)
-      .filter(e => !query || [e.content,e.meaning,e.usage,e.example].some(value => String(value || '').toLowerCase().includes(query)))
-      .sort((a, b) => Number(b.content.toLowerCase() === query) - Number(a.content.toLowerCase() === query)
-        || (Number(b.count) || 0) - (Number(a.count) || 0))
-      .slice(0, max)
-      .map(publicSlangEntry);
+    if (cfg.slang?.enabled===false) return [];
+    access ??= currentSlangSourceAccess();
+    const eligible = slangEntries.filter(entry=>slangEntryVisible(entry,key,access,{roleId:CHARACTER_ID}));
+    const visible = rankScopedSlang(eligible,key,{query});
+    const scene=getSocialV2State(key).recentMessages.at(-1);
+    const serious=/(?:急救|住院|报警|去世|救命|求助|别开玩笑)/u.test(scene?.plain || '');
+    const weights=access.available && learningEnabled()
+      ? interaction.profile(key,visible.map(e=>e.content),access.refs).weights
+      : new Map();
+    return rankScopedSlang(visible,key,{query,weights,serious:!query && serious}).slice(0,max);
+  }
+
+  function confirmedSlangListV2(key,query = '',access) {
+    return rankedSlangEntries(key,query,access).map(publicSlangEntry);
+  }
+
+  function scopedLanguageHint(key) {
+    return cfg.socialV2?.interactionLearning?.register === true && learningEnabled() ? interaction.profile(key).hint : '';
+  }
+
+  function scopedLanguageBlock(key, entries = confirmedSlangListV2(key), hint = scopedLanguageHint(key)) {
+    const block=buildSlangContext(entries,cfg.slang?.injectMax ?? 8,true);
+    return [block,hint].filter(Boolean).join('\n');
+  }
+
+  function slangToolReceipt(agent,key,entries,unconfirmed,details) {
+    if (!agent || !/^(group|private):\d{1,20}$/u.test(key) || !CHARACTER_ID ||
+        !Number.isSafeInteger(CHARACTER_EPOCH) || CHARACTER_EPOCH<=0 || !isCurrentBridgeRole()) return undefined;
+    const proof = entry=>({id:entry.id,revision:slangReceiptRevision(entry)});
+    return {version:1,scene:key,characterId:CHARACTER_ID,epoch:CHARACTER_EPOCH,
+      entries:entries.map(proof),unconfirmed:unconfirmed.map(proof),...details};
+  }
+
+  function qqRecallEventProof({id,sourceScene,shard,at,messageId,revision},key,crossConversation=false) {
+    if (typeof id !== 'string' || !id || !/^(?:(?:group|private):\d+|pet|bili)$/.test(sourceScene) ||
+        (sourceScene!==key && !crossConversation) || !/^(?:\d{4}-(?:0[1-9]|1[0-2])|events)\.jsonl$/.test(shard) ||
+        !/^[a-f0-9]{64}$/.test(revision) || !Number.isSafeInteger(at) || at<=0) return null;
+    return {kind:'event',key:sourceScene,id,shard,at,revision,...(messageId ? {messageId} : {})};
+  }
+
+  function qqRecallDocProof({docId:id,scope,rev:revision}) {
+    if (typeof id !== 'string' || !id || (scope!=='shared' && scope!=='qq') || !/^[a-f0-9]{16}$/.test(revision)) return null;
+    return {kind:'doc',id,scope,revision};
   }
 
   function termMemoryFor(key, term) {
     const recall = cfg.socialV2?.recall;
-    if (!v2ToolEnabled('memory') || recall?.enabled === false || !unifiedMemoryFlags().memoryCardEnabled) return {status:'disabled'};
+    if (!v2ToolEnabled('memory') || recall?.enabled === false || !unifiedMemoryFlags().memoryCardEnabled) return {data:{status:'disabled'}};
     try {
-      const examples = eventRecallForMemoryDir().termExamples(term,key);
+      const examples = eventRecallForMemoryDir().termExamples(term,key,{withSources:true});
       const canReadDocs = recall?.docs !== false && cfg.socialV2?.docMemory?.enabled !== false;
       const docs = canReadDocs ? searchMemoryDocs(readMemoryDocs({memoryDir:MEMORY_CARD_PATHS.dir}),term,{
-        limit:2, platform:isOwnerPrivateKey(key,cfg.ownerQQ) ? 'qq' : 'group'
-      }).filter(hit => hit.text.toLowerCase().includes(term)).map(hit => ({title:hit.title,text:hit.text})) : [];
-      return {status:examples.length || docs.length ? 'matches' : 'empty',examples,docs};
+        limit:2, platform:qqMemoryDocPlatform(key), excludeLocalOnly:true
+      }).filter(hit => hit.text.toLowerCase().includes(term)) : [];
+      return {
+        data:{status:examples.length || docs.length ? 'matches' : 'empty',
+          examples:examples.map(hit=>hit.text),docs:docs.map(({title,text})=>({title,text}))},
+        proofs:{examples:examples.map(hit=>qqRecallEventProof(hit,key)),docs:docs.map(qqRecallDocProof)},
+      };
     } catch {
-      return {status:'unavailable'};
+      return {data:{status:'unavailable'}};
     }
   }
 
-  function withSlangContext(promptText) {
+  function withSlangContext(promptText,key) {
     const now = new Date();
     const timeLine = `【当前时间】${now.toLocaleString('zh-CN', { hour12: false })}（${Intl.DateTimeFormat().resolvedOptions().timeZone}）`;
     const parts = [timeLine];
     if (cfg.slang?.enabled !== false) {
-      const block = buildSlangContext(slangEntries, cfg.slang?.injectMax ?? 8);
+      const block = scopedLanguageBlock(key);
       if (block) parts.push(block);
     }
     return parts.join('\n\n') + '\n\n' + promptText;
@@ -3657,6 +3996,7 @@ async function main() {
   const pendingSendToolCalls = new Map(); // sessionId -> Set<callId>：等待 tool/result 的发送类调用
   // reserved2 防“忘记设置唤醒条件”：key -> 当前是否等待 AI 处理唤醒回合 / 本回合已更新唤醒配置 / 连续未设置次数
   const pendingWakeKeys = new Set();
+  const nativePrequeueOutbox = createQqNativePrequeueOutbox(STATE_DIR,atomicWriteJson);
   // key -> 开始等待的时间戳（带租约）：正在执行 qq_wait_for_messages 长轮询的会话，防止同一会话并发挂起。
   // 存时间戳而不是单纯放进 Set，是因为 handler 中间任何异常都会跳过 finishWait ——
   // 那样这个 key 会被永远 429 掉（DSH 的 fetch 不会主动断开连接，req 'close' 也不会触发）。
@@ -3705,6 +4045,7 @@ async function main() {
   // （插件读不到归因时一律 fail-closed）。
   const pendingTurnTriggers = new Map(); // sessionId -> TriggerRecord[]（FIFO，等 turn/start 消费）
   const activeTurnTriggers = new Map();  // sessionId -> TriggerRecord（当前在跑的回合）
+  const nativePrequeueReissues = new Map(); // Exact replay proof only, never a turn attribution.
   const approvedActions = new Map(); // bounded, single-use approvals local to this process and turn
 
   async function filteredFriendRequests(now) {
@@ -3769,14 +4110,17 @@ async function main() {
   function buildTriggerRecordV2(key, wakeSnapshot, wakeReason) {
     try {
       const st = getSocialV2State(key);
+      const project = liveQqProjection(key);
       return buildTriggerRecord({
         key,
         kind: String(key).startsWith('group:') ? 'group' : 'private',
         groupName: groupNameForSceneV2(key),
         wakeReason: String(wakeReason ?? ''),
         mode: currentMode,
-        snapshot: { ...wakeSnapshot, messages: (wakeSnapshot?.messages || []).filter(m => m.seq > (st.ownerRequestThroughSeq || 0)) },
-        recentMessages: Array.isArray(st.recentMessages) ? st.recentMessages : [],
+        snapshot: { ...wakeSnapshot, messages: (wakeSnapshot?.messages || []).map(project)
+          .filter(m => m && !m.recalled && m.seq > (st.ownerRequestThroughSeq || 0)),
+          recent: (wakeSnapshot?.recent || []).map(project).filter(m => m && !m.recalled) },
+        recentMessages: (st.recentMessages || []).map(project).filter(m => m && !m.recalled),
         now: Date.now(),
         // 归因文件里只放脱敏后的纯文本（路径/凭据/token 一律置换），且不含 media/forward。
         sanitizeText: (value) => redactSensitiveText(value),
@@ -3793,13 +4137,15 @@ async function main() {
       const now = Date.now();
       const ownerQQ = String(cfg.ownerQQ ?? '');
       const entries = [];
-      const sessionIds = new Set([...pendingTurnTriggers.keys(), ...activeTurnTriggers.keys()]);
+      const sessionIds = new Set([...pendingTurnTriggers.keys(), ...activeTurnTriggers.keys(), ...nativePrequeueReissues.keys()]);
       for (const sessionId of sessionIds) {
         const active = activeTurnTriggers.get(sessionId) ?? null;
-        const pending = pendingTurnTriggers.get(sessionId)?.[0] ?? null;
-        const record = active ?? pending;
+        const pending = pendingTurnTriggers.get(sessionId) ?? [];
+        const reissue = nativePrequeueReissues.get(sessionId);
+        const record = active ?? pending[0] ?? reissue;
         if (!record) continue;
-        entries.push({ sessionId, turnActive: Boolean(active), record });
+        const nativeToolAdmissions = [active,...pending,reissue].map(item=>item?.nativeToolAdmission).filter(Boolean);
+        entries.push({ sessionId, turnActive: Boolean(active), record, nativeToolAdmissions });
       }
       const next = buildTurnTriggerState({
         mode: currentMode,
@@ -3870,6 +4216,7 @@ async function main() {
       if (sessionId) {
         pendingTurnTriggers.delete(sessionId);
         activeTurnTriggers.delete(sessionId);
+      nativePrequeueReissues.delete(sessionId);
         lastTurnTrigger.delete(sessionId);
         approvedActions.delete(sessionId);
       }
@@ -3884,6 +4231,7 @@ async function main() {
     try {
       pendingTurnTriggers.clear();
       activeTurnTriggers.clear();
+    nativePrequeueReissues.clear();
       lastTurnTrigger.clear();
       approvedActions.clear();
       writeTurnTriggerState();
@@ -3910,6 +4258,7 @@ async function main() {
     const sessionId = state.sessions[key];
     if (!sessionId) return false;
     const record = activeTurnTriggers.get(sessionId) ?? null;
+    if (record?.ownerRequest?.messageId && recalledMemoryQuote(key,record.ownerRequest.messageId)) return false;
     return isOwnerTurnFromRecord(record, {
       ownerKey, mode: currentMode, expectedKey: key, now: Date.now(), windowMs: approval.triggerWindowMs,
     });
@@ -3973,19 +4322,38 @@ async function main() {
   // 权威总量取 DSH 的 tokenUsage 投影（整条会话日志累计，含桥接启动前的历史），
   // 逐轮明细由 assistant/message 的 usage 折叠而来；花费在读取时按价目表折算。
   const priceTable = resolvePriceTable(cfg.pricing);
+  const recallBudget = createRecallBudget({ dir:SURFCORE_DIR, usage:bridgeDailyUsage, limits:bridgeBudgetLimits, table:priceTable });
   const tokenLedger = createTokenLedger({
     file: TOKEN_USAGE_FILE,
+    onUsageFacts: rows => {
+      const days = new Map();
+      for (const row of rows) {
+        const day = localDayKey(row.at);
+        if (!days.has(day)) days.set(day, []);
+        days.get(day).push(row);
+      }
+      for (const [day, facts] of days) recordUsageFacts(SURFCORE_DIR, day, facts);
+    },
     log: (...args) => log(...args),
     priceTable,
     // 会话 → QQ 会话归属：学习会话单独记账，其余未知会话归入「未归属」。
     resolveKey: (sessionId) => reverse.get(sessionId)
-      ?? (learnerSessions.has(sessionId) || (slangLearnerSessionId && sessionId === slangLearnerSessionId)
+      ?? (learnerSessions.has(sessionId) || [...slangSessionIds.values()].includes(sessionId)
         ? 'internal:黑话学习'
         : undefined)
   });
 
   /** sessionId -> 最近一次已知的实际模型。切换模型会让单价差好几倍，所以按会话记。 */
   const sessionModels = new Map();
+  const blockedModelSwitches = new Map();
+  const contextRecoveryChecks = new Set();
+  function observeSwitchResult(sessionId, event) {
+    if (event?.type !== 'turn/end') return;
+    const reason = event.data?.reason;
+    const target = reason?.kind === 'error' && /^Cannot switch to ([\w./-]+): context compaction failed: (?:QQ 压缩输入按保守估算超出 |ModelsNexus 压缩输入超出保守上下文预算)/.exec(reason.error?.message ?? '')?.[1];
+    if (target) blockedModelSwitches.set(sessionId,target);
+    else blockedModelSwitches.delete(sessionId);
+  }
   const nominalModel = () => cfg.dsh?.model || 'deepseek-flash';
 
   function rememberModel(sessionId, selection) {
@@ -3998,6 +4366,7 @@ async function main() {
   /** 摄入一条会话事件到 token 账本；任何异常都不能影响 QQ 主链路。 */
   function recordSessionUsage(sessionId, event) {
     try {
+      observeSwitchResult(sessionId, event);
       if (event?.type === 'model/selection') rememberModel(sessionId, event.data?.lastUsed ?? event.data?.next ?? event.data);
       if (event?.type === 'request/header') rememberModel(sessionId, event.data?.header?.config);
       const known = sessionModels.get(sessionId);
@@ -4033,7 +4402,11 @@ async function main() {
       });
       tokenLedger.ingestSnapshotRecords({ sessionId, records: snapshot.records });
       rebuildInFlightCollector(sessionId, snapshot.records);
-      if (Array.isArray(snapshot.records)) restoredSessions.add(sessionId);
+      if (Array.isArray(snapshot.records)) {
+        restoredSessions.add(sessionId);
+        const last = snapshot.records.findLast(r => (r?.type === 'event' ? r.event : r)?.type === 'turn/end');
+        observeSwitchResult(sessionId, last?.type === 'event' ? last.event : last);
+      }
     } catch (error) {
       log('token 账本：处理会话快照失败', error?.message ?? error);
     }
@@ -4109,7 +4482,7 @@ async function main() {
   let dshReady = false;
   let dshCheckStarted = false;
   let snowlumaWatchStarted = false; // SnowLuma 上游健康探测只启动一次（见 startSnowlumaWatch）
-  let currentMode = 'chat'; // chat | closed-agent | reserved（仿真模式，由 DSH settings / state/mode.json 驱动）
+  let currentMode = 'reserved2'; // chat | closed-agent | reserved（仿真模式，由 DSH settings / state/mode.json 驱动）
   let lastMode = currentMode;
   // closed-agent 模式使用的 DSH agent preset：留空表示「用 DSH 自己声明的默认 preset」。
   // 旧版本这里硬编码 'router-standard'，但 DSH 0.1.5 已移除该 preset，硬编码会导致
@@ -4166,7 +4539,7 @@ async function main() {
       // 规范化后再比较：`simulation` 也走这里（见 MODE_INPUT_ALIASES）。
       // 读取必须 user 层优先：DSH 0.2.0-rc.2 写完 settings 后同进程内 value 不更新，
       // 只读 value 会让控制台切的模式被 5 秒轮询改回去（issue #22）。
-      const fromDsh = normalizeModeInput(settingFromDshNamespace(ns, 'mode'));
+      const fromDsh = normalizeModeInput(settingFromDshNamespace(ns, 'mode'), true);
       if (fromDsh) {
         if (fromDsh !== currentMode) {
           currentMode = fromDsh;
@@ -4202,7 +4575,7 @@ async function main() {
       }
     } catch {}
     const local = readJsonSafe(path.join(STATE_DIR, 'mode.json'), null);
-    const fromLocal = local ? normalizeModeInput(local.mode) : null;
+    const fromLocal = local ? normalizeModeInput(local.mode, true) : null;
     if (fromLocal) {
       if (fromLocal !== currentMode) {
         currentMode = fromLocal;
@@ -4303,7 +4676,14 @@ async function main() {
   }
 
   function sessionPolicy(key) {
-    return JSON.stringify([currentMode, modePreset(key, currentMode, cfg) ?? '', currentMode === 'closed-agent' ? cfg.ownerQQ : null]);
+    const policy = [currentMode, modePreset(key, currentMode, cfg) ?? '', currentMode === 'closed-agent' ? cfg.ownerQQ : null];
+    if (currentMode === 'reserved2' && key.startsWith('private:') && !isOwnerPrivateKey(key, cfg.ownerQQ)) {
+      // Older private sessions could already contain owner-only documents in their native history.
+      policy.push('shared-memory-docs');
+    }
+    // Older native histories may still contain the unscoped bootstrap block.
+    if (currentMode === 'reserved2') policy.push('legacy-self-notes-console', 'current-role-growth-view');
+    return JSON.stringify(policy);
   }
 
   function isCurrentSession(key, sessionId) {
@@ -4363,6 +4743,7 @@ async function main() {
     forgetTurnTriggers(sessionId);
     collectors.delete(sessionId);
     sessionModels.delete(sessionId);
+    blockedModelSwitches.delete(sessionId);
     modelAppliedSessions.delete(sessionId);
     sendToolSucceededSessions.delete(sessionId);
     pendingSendToolCalls.delete(sessionId);
@@ -4436,7 +4817,10 @@ async function main() {
     const checks = [];
     for (const [key, sessionId] of Object.entries(state.sessions)) {
       if (!isCurrentSession(key, sessionId)) { retireSession(key); continue; }
-      checks.push(rotateSessionIfIdle(key, sessionId, sessionRevision()));
+      if (blockedModelSwitches.has(sessionId) && !contextRecoveryChecks.has(sessionId)) {
+        contextRecoveryChecks.add(sessionId);
+        checks.push(prepareQqContextBeforeDispatch(key,false,true).finally(() => contextRecoveryChecks.delete(sessionId)));
+      } else if (!contextRecoveryChecks.has(sessionId)) checks.push(rotateSessionIfIdle(key, sessionId, sessionRevision()));
     }
     return Promise.all(checks);
   }
@@ -4813,6 +5197,7 @@ async function main() {
   // Shared by the legacy and v2 send routes. Both are lazy until review is enabled.
   let presendReviewer = null;
   let presendFallback = null;
+  const latestReview = new WeakMap();
   function startConsoleServer() {
     const port = cfg.consolePort ?? 3100;
     // 控制台鉴权：优先用 config.consoleToken，未配置则自动生成并持久化，不再默认无鉴权。
@@ -5093,6 +5478,9 @@ async function main() {
         // 因此仅靠控制台令牌挡不住 AI。这里改成白名单：只有 AI 真正需要的面放行，
         // 其余（人格/提示词/思考强度/白名单/重启…）一律 403——避免以后新增管理端点时忘记拉黑。
         if (req.headers['x-agent-token']) {
+          if (url.pathname === '/api/socialV2/style-notes' || url.pathname.startsWith('/api/socialV2/self-notes')) {
+            sendJson({ok:false,error:'角色管理接口仅供管理端使用'},403); return;
+          }
           const agentAllowed = url.pathname === '/api/status'
             || url.pathname.startsWith('/api/socialV2/')
             || url.pathname.startsWith('/api/send/')
@@ -5250,7 +5638,17 @@ async function main() {
           }
           sendJson({
             mode: currentMode,
+            availableModes: selectableRunModes(),
             root: ROOT,
+            semanticRecallConfigured: cfg.socialV2?.recall?.enabled !== false && cfg.socialV2?.recall?.semantic !== false && cfg.socialV2?.recall?.cloudHistory === true,
+            semanticRecallModel: flashRecallModel,
+            semanticRecallKeyAvailable: await flashRecallKeyAvailable(),
+            qqWork: {
+              queuedSendConversations: sendTails.size,
+              awaitingSendToolResults: [...pendingSendToolCalls.values()].reduce((sum, calls) => sum + calls.size, 0),
+              pendingWakeTimers: [...socialV2.conversations.values()].filter(st => st.pendingWakeTimer).length,
+              pendingReviewFallbacks: presendFallback?.size() ?? 0,
+            },
             dshBaseUrl: cfg.dsh.baseUrl,
             closedAgentPreset,
             role: rs.role ?? null,
@@ -5678,6 +6076,7 @@ async function main() {
             sources: Array.isArray(body.sources) ? body.sources.map(String).filter(Boolean) : [],
             status: body.status === SLANG_STATUS.CANDIDATE ? SLANG_STATUS.CANDIDATE : SLANG_STATUS.CONFIRMED,
             source: 'manual',
+            scope: body.scope, register: body.register,
             evidence: Array.isArray(body.evidence) ? body.evidence : []
           });
           slangEntries.push(entry);
@@ -5785,6 +6184,9 @@ async function main() {
           if (idx < 0) { sendJson({ ok: false, error: '黑话不存在' }, 404); return; }
           const body = await readBody();
           const entry = { ...slangEntries[idx] };
+          if (['teasing','self-deprecating','praise','neutral'].includes(body.register)) entry.register=body.register;
+          if (/^(?:group|private):\d+$/.test(body.scope || '')) entry.scope=body.scope;
+          if (body.scope==='global' && entry.source==='manual') entry.scope='global';
           if (body.content !== undefined) entry.content = String(body.content ?? '').trim();
           if (body.content !== undefined && slangEntries.some((e) => e.id !== id && e.content === entry.content)) {
             sendJson({ ok: false, error: `黑话「${entry.content}」已存在` }, 400);
@@ -5902,9 +6304,11 @@ async function main() {
           cfg.slang = { ...cfg.slang, ...merged };
           if (body.learnerPreset !== undefined && String(body.learnerPreset ?? '').trim() !== String(oldPreset ?? '')) {
             invalidateSlangLearnerSession();
+            invalidateSlangLearnerSession('research');
             log('黑话学习 preset 已变更，已重置学习会话');
           } else if (body.workspaceTitle !== undefined && String(body.workspaceTitle ?? '').trim() !== String(oldWorkspaceTitle ?? '')) {
             invalidateSlangLearnerSession();
+            invalidateSlangLearnerSession('research');
             log('黑话学习工作区名已变更，已重置学习会话');
           }
           log('控制台：黑话系统配置已更新');
@@ -6388,7 +6792,9 @@ async function main() {
         }
         // ── 目的机制：状态 / 预览 / 立刻试一次（控制台专用，智能体不可见）─────
         if (req.method === 'GET' && url.pathname === '/api/purpose/status') {
-          ensurePurposeDay(purposeState, Date.now());
+          if (!purposeEvaluating && !purposeRun && !purposeSettlement) reloadPurposeState();
+          const statusState = projectPurposeState(normalizePurposeState(purposeState), currentPurposeSourceAccess());
+          ensurePurposeDay(statusState, Date.now());
           sendJson({
             ok: true,
             enabled: cfg.purpose?.enabled !== false,
@@ -6396,8 +6802,8 @@ async function main() {
             ownerUin: purposeOwnerId(),
             ownerName: String(adminIdentity()?.displayName || '').trim() || '主人',
             config: cfg.purpose,
-            state: summarizePurposeState(purposeState, { config: cfg.purpose }),
-            running: Boolean(purposeRun),
+            state: summarizePurposeState(statusState, { config: cfg.purpose }),
+            running: Boolean(purposeRun) || Boolean(purposeSnapshot && isPurposeAttemptActive(purposeSnapshot)),
           });
           return;
         }
@@ -6796,7 +7202,7 @@ async function main() {
                 merged.context[k] = Number.isFinite(n) ? Math.max(1, Math.round(n)) : current.context?.[k] ?? 20;
               }
             }
-            for (const [name, fallback, min, max] of [['wakeMessageLimit', 12, 1, 100], ['wakeRecentLimit', 4, 0, 20], ['wakeMaxChars', 6000, 500, 20000]]) {
+            for (const [name, fallback, min, max] of ['wakeMessageLimit','wakeRecentLimit','wakeMaxChars'].map(name => [name, ...QQ_CONTEXT_LIMITS[name]])) {
               const n = Number(merged.context[name] ?? fallback);
               merged.context[name] = Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
             }
@@ -6998,6 +7404,9 @@ async function main() {
           }
           if (key.startsWith('group:') && v2ToolEnabled('setGroupCard')) enabledTools.push('qq_set_my_group_card');
           if (isOwnerPrivateKey(key, cfg.ownerQQ) && purposeScreenConfigNow().enabled === true) enabledTools.push('qq_look_at_screen');
+          const language = rankedSlangEntries(key);
+          const languageEntries = language.map(publicSlangEntry);
+          const languageHint = scopedLanguageHint(key);
           sendJson({
             ok: true,
             key,
@@ -7044,9 +7453,10 @@ async function main() {
             participation: String(key).startsWith('private:') ? null : formatParticipationV2(st),
             slang: {
               enabled: cfg.slang?.enabled !== false,
-              entries: confirmedSlangListV2(),
-              block: buildSlangContext(slangEntries, cfg.slang?.injectMax ?? 8)
+              entries: languageEntries,
+              block: scopedLanguageBlock(key,languageEntries,languageHint)
             },
+            slangReceipt:slangToolReceipt(req.headers['x-agent-token'],key,language,[],{hintLength:languageHint.length}),
             stickers: {
               enabled: cfg.socialV2?.sticker?.enabled !== false,
               total: stickerEntries.length,
@@ -7107,13 +7517,16 @@ async function main() {
           const st = getSocialV2State(key);
           // Preserve the old tail read by default; cursor paging lets a backlog
           // larger than one response be read completely, even outside recent.
-          const messages = afterSeq === null ? st.unread.slice(-limit)
-            : st.unread.filter((m) => Number.isSafeInteger(m.seq) && m.seq > afterSeq).slice(0, limit);
+          const project = req.headers['x-agent-token'] ? liveQqProjection(key) : m => m;
+          const messages = (afterSeq === null ? st.unread.slice(-limit)
+            : st.unread.filter((m) => Number.isSafeInteger(m.seq) && m.seq > afterSeq).slice(0, limit)).map(project);
+          const recent = st.recentMessages.map(project);
           const readThroughSeq = req.headers['x-agent-token'] ? noteModelMessagesV2(st, messages) : readThroughSeqV2(st);
+          if (req.headers['x-agent-token']) noteSeenQqWithdrawalV2(key,messages);
           const authorization = req.headers['x-agent-token'] ? noteOfferedOwnerRequest(key, activeTurnTriggers.get(state.sessions[key]), messages) : '';
           // 翻未读是最常见的新消息入口，同样带上表情推荐
-          const scene = reactionScene(key, messages, st.recentMessages);
-          const stickerMatch = stickerMatchFor(key, messages, st.recentMessages, scene);
+          const scene = reactionScene(key, messages, recent);
+          const stickerMatch = stickerMatchFor(key, messages, recent, scene);
           const episode = messages.length ? memoryContextForTurn(key, messages).episode : '';
           const boundary = req.headers['x-agent-token'] && closedSegmentHint(key, st, messages);
           sendJson({ ok: true, key, unreadCount: st.unread.length, ...(boundary ? { conversationBreak: boundary } : {}), ...(episode ? { memoryCard:episode } : {}), ...(authorization ? { authorization } : {}), ...(scene.cue ? { reaction: scene.cue } : {}), ...(stickerMatch ? { stickerMatch } : {}), messages:messages.map(m => groupMessageView(key,m)), readThroughSeq });
@@ -7130,8 +7543,10 @@ async function main() {
           const st = getSocialV2State(key);
           const start = Math.max(0, st.recentMessages.length - offset - limit);
           const end = Math.max(0, st.recentMessages.length - offset);
-          const messages = st.recentMessages.slice(start, end);
+          const project = req.headers['x-agent-token'] ? liveQqProjection(key) : m => m;
+          const messages = st.recentMessages.slice(start, end).map(project);
           const readThroughSeq = req.headers['x-agent-token'] ? noteModelMessagesV2(st, messages) : readThroughSeqV2(st);
+          if (req.headers['x-agent-token']) noteSeenQqWithdrawalV2(key,messages);
           sendJson({ ok: true, key, messages:messages.map(m => groupMessageView(key,m)), readThroughSeq });
           return;
         }
@@ -7365,7 +7780,7 @@ async function main() {
           return;
         }
         // 唤醒提示词预览（只读，2026-11-02）：控制台/排障用——不发送、不写状态、不建会话。
-        // 为什么需要它：文档记忆/记忆卡/selfNote 都是「拼进唤醒提示」才生效，光看文件不知道
+        // 为什么需要它：文档记忆和角色成长都通过唤醒提示投递，光看文件不知道
         // 真正喂给模型的是什么；这个接口直接跑同一个 buildWakePromptV2（AI 看到的同一份）。
         if (req.method === 'GET' && url.pathname === '/api/socialV2/wake-preview') {
           const key = String(url.searchParams.get('key') ?? '').trim();
@@ -7586,7 +8001,10 @@ async function main() {
               return;
             }
           }
+          assertQqToolTextIsPublic(messages);
           const st = getSocialV2State(key);
+          const turnId = qualityTurn(key);
+          const expression = expressionForActiveTurn(key);
           const fishBlock = fishGuardSendBlock(key, st);
           if (fishBlock) { sendJson({ ok: false, error: fishBlock.error }, 403); return; }
           if (await rejectReviewedSend({ key, kind, messages, st, flag:'sendBurst' }, sendJson)) return;
@@ -7602,7 +8020,7 @@ async function main() {
             for (let i = 0; i < messages.length; i++) st.sendTimes.push(now);
             if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
             const delays = computeGapsV2(messages, 'auto', undefined, undefined, sendCfg);
-            const sentMessages = await sendMessagesV2(key, messages, delays);
+            const sentMessages = await sendMessagesV2(key, messages, delays, null, null, {turnId,expression,purposeTool:true});
             recordSentMessagesV2(key, sentMessages);
             cancelPresendFallback(key); // 已经重发成功：取消退回兜底
             st.lastAiReplyAt = now;
@@ -7722,9 +8140,13 @@ async function main() {
               return;
             }
           }
+          assertQqToolTextIsPublic(messages);
           const delays = computeGapsV2(messages, gapMode, gapMs, gaps, sendCfg);
           // 先做发送频率检查并预占额度，再解析引用目标，避免未限流的引用查询打爆 OneBot。
           const st = getSocialV2State(key);
+          const turnId = qualityTurn(key);
+          const expression = expressionForActiveTurn(key);
+          const correction = correctionForActiveTurn(key);
           const fishBlock = fishGuardSendBlock(key, st);
           if (fishBlock) { sendJson({ ok: false, error: fishBlock.error }, 403); return; }
           if (await rejectReviewedSend({ key, kind, messages, st, flag:'sendMessage', replyToMessageId, atUserId }, sendJson)) return;
@@ -7756,7 +8178,7 @@ async function main() {
             actualReplyToMessageId = resolved.messageId;
           }
           try {
-            const sentMessages = await sendMessagesV2(key, messages, delays, actualReplyToMessageId, atUserId);
+            const sentMessages = await sendMessagesV2(key, messages, delays, actualReplyToMessageId, atUserId, {turnId,expression,correction,purposeTool:true});
             recordSentMessagesV2(key, sentMessages);
             cancelPresendFallback(key); // 已经重发成功：取消退回兜底
             st.lastAiReplyAt = now;
@@ -7819,6 +8241,7 @@ async function main() {
             const result = await reviewer.review({
               key,
               kind: previewMatch[1],
+              ownerPrivate: isOwnerPrivateKey(canonicalV2Key(key), cfg.ownerQQ),
               messages,
               groupName: groupNameForSceneV2(key),
               personaName: String(ACTIVE_CHARACTER?.name ?? '').trim() || '她',
@@ -7882,6 +8305,7 @@ async function main() {
           if (shouldBlockSilentReply(target)) { sendJson({ ok: false, error: '静默模式已开启，当前不允许跨场合投递' }, 403); return; }
           if (message.length > csCfg.maxChars) { sendJson({ ok: false, error: `跨场合投递单条不能超过 ${csCfg.maxChars} 字` }, 400); return; }
           if (SENSITIVE_RE.test(message)) { sendJson({ ok: false, error: '消息含敏感信息（路径/凭据等），已阻止发送' }, 403); return; }
+          assertQqToolTextIsPublic([message]);
           // 公开面不许出现已知账号标识。这里**不能**复用下面 set-signature 分支里的
           // selfExpressionProtectedIds()：那是同一个请求回调函数体内更靠后声明的 const，
           // 从更早的分支调用会命中 TDZ（ReferenceError）。所以就地算一份只读名单。
@@ -7910,7 +8334,7 @@ async function main() {
           st.lastActionAt = now;
           saveSocialV2State();
           try {
-            const sent = await sendMessagesV2(target, [message], [], null, null);
+            const sent = await sendMessagesV2(target, [message], [], null, null, {turnId:qualityTurn(key),memoryTurn:''});
             recordSentMessagesV2(target, sent);
             const targetAfter = getSocialV2State(target);
             targetAfter.lastActionAt = now;
@@ -8512,6 +8936,7 @@ async function main() {
             sendJson({ ok: false, error: `撤回失败：${detail}` }, 500);
             return;
           }
+          rememberPlatformMemoryRecall(key,String(realId),senderId);
           // 成功记账：频率、最后动作时间；把本地最近消息里那条标为已撤回（后续读消息/prompt 能看到）。
           {
             const now = Date.now();
@@ -8522,8 +8947,9 @@ async function main() {
             for (const m of recent) {
               if (m && m.messageId != null && String(m.messageId) === String(realId)) m.recalled = true;
             }
-            saveSocialV2State();
-            log(`[reserved2] 工具撤回消息 ${key} message_id=${realId}（${isSelf ? '自己' : '他人'}）`);
+              if (isSelf && learningEnabled()) interaction.moderation({key,messageId:realId,notice:'self-recalled'});
+              saveSocialV2State();
+              log(`[reserved2] 工具撤回消息 ${key} message_id=${realId}（${isSelf ? '自己' : '他人'}）`);
             appendActivity(`${key} [reserved2] 工具撤回消息 ${realId}（${isSelf ? '自己' : '他人'}）`);
           }
           sendJson({
@@ -8801,6 +9227,7 @@ async function main() {
                 triggerWho: v.trigger?.who || 'owner',
                 spacing: 'shared',
                 aiEnabled: v.tts?.enabled === true,
+                rvc: qqRvc.status(),
                 route: ['local', 'cloud'].includes(String(v.tts?.route)) ? String(v.tts.route) : 'local',
                 pricePerKChar: Number(v.cloud?.pricePerKChar) || 0,
                 monthlyQuota: Number(v.cloud?.monthlyQuota) || 0
@@ -8963,6 +9390,7 @@ async function main() {
               ? await synthesizeVoiceText(opText, {
                   character: body.character ? String(body.character) : '',
                   voice: body.voice ? String(body.voice) : '',
+                  language: body.language ? String(body.language) : '',
                   route: body.route ? String(body.route) : ''
                 })
               : resolveVoicePathForOperator(body.file ?? body.path ?? '');
@@ -8988,6 +9416,7 @@ async function main() {
             key,
             file: resolved.path,
             via: resolved.via,
+            ...(resolved.via === 'tts' ? {rvcApplied:resolved.rvcApplied, language:resolved.language} : {}),
             bytes: probe.size,
             duration: probe.duration,
             codec: probe.codec,
@@ -9079,6 +9508,8 @@ async function main() {
           const fishBlock = fishGuardSendBlock(key, st);
           if (fishBlock) { sendJson({ ok: false, error: fishBlock.error }, 403); return; }
           const tokenBlock = body.dryRun === true ? null : tokenGuardSendBlock(key, st, 1);
+          const voiceTurn=qualityTurn(key);
+          const purposeRunId=activePurposeSendId(key);
           if (tokenBlock) { sendJson({ ok: false, error: tokenBlock.error }, 429); return; }
           // 两条来源：text（现场合成，需要本地 voxd）与 voice/file（语音库现成音频）。二选一。
           const sayText = String(body.text ?? '').trim();
@@ -9086,7 +9517,7 @@ async function main() {
           if (sayText && libRef) { sendJson({ ok: false, error: 'text 和 voice 只能传一个' }, 400); return; }
           if (!sayText && !libRef) { sendJson({ ok: false, error: '缺少 text 或 voice（二选一）' }, 400); return; }
 
-          const guard = captureSendGuard(key, body.dryRun !== true);
+          const guard = captureSendGuard(key, body.dryRun !== true, body.dryRun !== true);
           const recheck = () => {
             guard();
             if (res.destroyed || !agentTokenOk(key, token) || shouldBlockSilentReply(key) || !voiceCfg().enabled || !v2ToolEnabled('sendVoice')
@@ -9102,6 +9533,7 @@ async function main() {
                 assertOutboundAuditOk(key, sayText, '要说的话');
                 resolved = await synthesizeVoiceText(sayText, {
                   character: body.character ? String(body.character) : '',
+                  language: body.language ? String(body.language) : '',
                   route: body.route ? String(body.route) : ''
                 });
               } catch (error) {
@@ -9125,6 +9557,8 @@ async function main() {
                 return;
               }
               const sent = await sendVoiceForV2(key, libRef || sayText, {
+                turnId:voiceTurn,
+                purposeRunId,
                 beforeSend: recheck,
                 label: sayText ? `[语音] ${sayText}` : `[语音] ${String(body.label || path.basename(resolved.path)).slice(0, 100)}`,
                 verify: body.verify,
@@ -9217,14 +9651,17 @@ async function main() {
             }
             st.sendTimes.push(now);
             if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
+            const speakerTurn=qualityTurn(key);
+            const purposeRunId=activePurposeSendId(key);
             const sent = await sendStickerV2(key, stickerId, {
               replyToMessageId: actualReplyToMessageId,
-              atUserId
+              atUserId, purposeTool:true,
             });
             cancelPresendFallback(key);
             // 记录到二代会话的 recentMessages，让 AI 知道自己发过这个表情
             const label = sent.entry?.desc || sent.entry?.localNote || '表情包';
             const text = `[表情包:${label}]`;
+            observeSent(key,sent.messageId,text,'sticker',speakerTurn,purposeRunId);
             st.recentMessages.push({
               messageId: sent.messageId ? String(sent.messageId) : null,
               sender: '我',
@@ -9300,7 +9737,10 @@ async function main() {
             const tokenBlock = tokenGuardSendBlock(key, st, 1);
             if (tokenBlock) { sendJson({ ok: false, error: tokenBlock.error }, 429); return; }
             const now = Date.now();
-            const sent = await sendImageV2(key, image, { replyToMessageId, atUserId, fromMessageId: fromMessageId || undefined, index: imageIndex });
+            const speakerTurn=qualityTurn(key);
+            const purposeRunId=activePurposeSendId(key);
+            const sent = await sendImageV2(key, image, { replyToMessageId, atUserId, fromMessageId: fromMessageId || undefined, index: imageIndex, purposeTool:true });
+            observeSent(key,sent.messageId,'','image',speakerTurn,purposeRunId);
             cancelPresendFallback(key); // 已经用图片回复了：取消文字兜底
             st.sendTimes.push(now);
             if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
@@ -9821,16 +10261,19 @@ async function main() {
             .map((m) => [m.seq, m])).values()].sort((a, b) => a.seq - b.seq);
           // `arrived` is recomputed against what this request may actually hand over,
           // so a suppressed buffer cannot report an arrival it is not allowed to show.
-          const newMessages = replyWait ? pending : (arrived ? pending : []);
+          const project = req.headers['x-agent-token'] ? liveQqProjection(key) : m => m;
+          const newMessages = (replyWait ? pending : (arrived ? pending : [])).map(project);
+          const recent = st.recentMessages.map(project);
           const readThroughSeq = req.headers['x-agent-token'] ? noteModelMessagesV2(st, newMessages) : readThroughSeqV2(st);
+          if (req.headers['x-agent-token']) noteSeenQqWithdrawalV2(key,newMessages);
           const authorization = req.headers['x-agent-token'] ? noteOfferedOwnerRequest(key, waitRecord, newMessages) : '';
           const boundary = req.headers['x-agent-token'] && closedSegmentHint(key, st, newMessages);
-          const lastNew = newMessages.length ? newMessages[newMessages.length - 1]
-            : replyWait ? [...st.recentMessages].reverse().find((m) => m && !m.isSelf) : null;
+          const lastNew = newMessages.findLast(m => !m.recalled)
+            ?? (replyWait ? recent.findLast(m => m && !m.isSelf && !m.recalled) : null);
           const lastMessageUnfinished = lastNew ? looksLikeUnfinished(String(lastNew.tail || lastNew.plain || lastNew.text || '')) : false;
           // 等待期间到的新消息也带表情推荐（没有唤醒提示可依赖，见 stickerMatchFor 注释）
-          const scene = reactionScene(key, newMessages, st.recentMessages);
-          const stickerMatch = newMessages.length ? stickerMatchFor(key, newMessages, st.recentMessages, scene) : null;
+          const scene = reactionScene(key, newMessages, recent);
+          const stickerMatch = newMessages.length ? stickerMatchFor(key, newMessages, recent, scene) : null;
           // 等到消息 → 这是正常工作，不是空转，清零连续等待计数。
           if (arrived) waitStreaks.delete(leaseKey);
           finishWait();
@@ -10005,7 +10448,8 @@ async function main() {
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2ToolEnabled('getMyRecent')) { sendJson({ ok: false, error: '工具未启用：qq_get_my_recent_messages' }, 403); return; }
           const st = getSocialV2State(key);
-          const mine = st.recentMessages.filter((m) => m.isSelf).slice(-limit);
+          let mine = st.recentMessages.filter((m) => m.isSelf).slice(-limit);
+          if (req.headers['x-agent-token']) mine = mine.map(liveQqProjection(key));
           sendJson({ ok: true, key, messages: mine, readThroughSeq: readThroughSeqV2(st) });
           return;
         }
@@ -10028,6 +10472,9 @@ async function main() {
           try {
             const st = getSocialV2State(key);
             const found = [...(st.recentMessages || []), ...(st.unread || [])].find(m => m && (String(m.seq) === messageId || String(m.messageId) === messageId));
+            const recalled = () => req.headers['x-agent-token'] &&
+              Boolean(found?.recalled || recalledMemoryQuote(key,found?.messageId ?? messageId));
+            if (recalled()) { sendJson({ok:true,key,messageId,info:null,recalled:true}); return; }
             const forwardFields = found ? {
               forwardIds: Array.isArray(found.forwardIds) ? found.forwardIds : [],
               hasForward: !!found.hasForward
@@ -10061,15 +10508,20 @@ async function main() {
             // 无论 info 来自本地还是 OneBot，只要本地有 found 就补充转发字段，避免提示词与实现不一致。
             if (info && found) info = {...info, ...forwardFields, ...(found.links?.length ? {links:found.links} : {})};
             // 正文本就是 200 字符预览；显式告知截断，避免模型把预览当成全文。
-            if (info) info.textTruncated = String(info.text ?? '').length >= 200;
             let files;
             if (url.searchParams.get('includeFiles') === '1') {
               if (currentMode !== 'reserved2' || !req.headers['x-agent-token'] || !found?.messageId || !v2SessionAllowed(key)) {
                 sendJson({ok:false,error:'仅可查阅本会话收到的 QQ 文件'},403); return;
               }
               files = await readQqMessageFiles({bot,kind,peer:id,messageId:found.messageId,maxCount:MAX_MEDIA_COUNT,
-                maxBytes:MAX_MEDIA_BYTES,acceptImage:acceptImageBuffer,imagesEnabled:v2ToolEnabled('getImages')});
+                maxBytes:MAX_MEDIA_BYTES,maxPixels:MAX_MEDIA_PIXELS,acceptImage:acceptImageBuffer,imagesEnabled:v2ToolEnabled('getImages')});
             }
+            if (recalled()) { sendJson({ok:true,key,messageId,info:null,recalled:true}); return; }
+            if (info && found && req.headers['x-agent-token']) {
+              const current = liveQqProjection(key)(found);
+              if (current !== found) info.text = String(current.text || '').slice(0,200);
+            }
+            if (info) info.textTruncated = String(info.text ?? '').length >= 200;
             sendJson({ ok: true, key, messageId, info:info && groupMessageView(key,info), ...(files ? {files} : {}) });
           } catch (error) {
             sendJson({ ok: false, error: `获取消息详情失败：${error?.message ?? error}` }, 500);
@@ -10108,15 +10560,19 @@ async function main() {
           }
           // 安全边界：只允许读取本会话确实收到过的 forward id，防止 AI 任意探测/跨会话读取
           const st = getSocialV2State(key);
-          const seenInRecent = (st?.recentMessages || []).some((m) => Array.isArray(m?.forwardIds) && m.forwardIds.includes(id));
-          const seenInUnread = (st?.unread || []).some((m) => Array.isArray(m?.forwardIds) && m.forwardIds.includes(id));
-          const seenInMemory = seenForwardIds.get(key)?.has(id) === true;
-          if (!seenInRecent && !seenInUnread && !seenInMemory) {
-            sendJson({ ok: false, error: '该转发消息 id 不在当前会话可见范围内，拒绝读取' }, 404);
+          const available = () => {
+            const parents = [...st.recentMessages,...st.unread].filter(m => Array.isArray(m?.forwardIds) && m.forwardIds.includes(id));
+            return parents.length ? parents.map(liveQqProjection(key)).some(m => !m.recalled)
+              : seenForwardIds.get(key)?.has(id) === true;
+          };
+          const rejectMissing = () => sendJson({ok:false,error:'该转发消息 id 不在当前会话可见范围内，拒绝读取'},404);
+          if (!available()) {
+            rejectMissing();
             return;
           }
           try {
             const data = await bot.raw('get_forward_msg', { id });
+            if (!available()) { rejectMissing(); return; }
             const formatted = formatForwardResponse(data);
             const remember = (fid) => {
               if (!fid) return;
@@ -10162,6 +10618,7 @@ async function main() {
                 nestedPreviews.push({ id: fid, error: error?.message ?? '嵌套转发读取失败' });
               }
             }
+            if (!available()) { rejectMissing(); return; }
             sendJson({ ok: true, key, id, ...formatted, nestedPreviews });
           } catch (error) {
             log(`合并转发查询失败 ${key} ${id}: ${error?.message ?? error}`);
@@ -10325,8 +10782,7 @@ async function main() {
           const category = String(body.category ?? '').trim();
           const content = String(body.content ?? '').trim();
           const extra = body.extra && typeof body.extra === 'object' ? body.extra : {};
-          // selfNote（2026-11-02）：不是「会话里的轻记忆」，而是按角色共享的「自我认知」，
-          // 单独落在 memory/self-notes.json（40 条上限、整句去重），只在 bootstrap 注入一次。
+          // selfNote 模型调用进入待审成长提案，管理端调用兼容历史档案。
           const categories = ['activeTopic', 'pendingThought', 'memberImpression', 'rule', 'selfNote'];
           if (!key || !category || !content) { sendJson({ ok: false, error: 'key/category/content 不能为空' }, 400); return; }
           if (!categories.includes(category)) { sendJson({ ok: false, error: `category 必须是 ${categories.join(' / ')}` }, 400); return; }
@@ -10343,7 +10799,27 @@ async function main() {
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory_append' }, 403); return; }
           const st = getSocialV2State(key);
+          if (category === 'rule' && appendExtra.scope === 'global' && readCurrentCharacter() && req.headers['x-agent-token']) {
+            sendJson({ok:false,error:'模型可以用 here 记本场约定。跨场合的持久调整由主人私聊 /growth propose shared 提议。'},403); return;
+          }
           if (category === 'selfNote') {
+            if (req.headers['x-agent-token'] !== undefined) {
+              const sessionId = state.sessions[key];
+              const offer = activeTurnTriggers.get(sessionId)?.offeredQqInput;
+              const role = readCurrentCharacter();
+              if (!offer?.accepted || !isCurrentSession(key, sessionId) || !unifiedMemoryFlags().memoryCardEnabled
+                  || !role || role.id !== CHARACTER_ID || role.epoch !== CHARACTER_EPOCH) {
+                sendJson({ok:false,error:'本轮缺少可用于提议的来信、记忆未启用或角色已变化'},409);
+                return;
+              }
+              try {
+                const proposal = proposeHabit(MEMORY_CARD_PATHS.dir,role,{
+                  scene:key,text:redactForMemory(redactKnownTokensOnly(content)),refs:['qq:'+key+':'+offer.messageId],
+                });
+                sendJson({ok:true,key,category,proposal,applied:false});
+              } catch { sendJson({ok:false,error:'角色代次、提案长度或存储状态不允许提议'},409); }
+              return;
+            }
             // 与 appendMemoryV2 同一条脱敏闸门：自我记录也可能提到 key/令牌/号码，落盘前先抹掉。
             const result = addSelfNote(MEMORY_CARD_PATHS.dir, redactKnownTokensOnly(String(content)));
             if (!result.ok) { sendJson({ ok: false, error: result.error || '自我记录写入失败' }, 400); return; }
@@ -10399,6 +10875,10 @@ async function main() {
           } else if (category === 'rule' && Array.isArray(st.rules)) {
             const idx = st.rules.findIndex((r) => normalizeRuleText(r?.text) === normalizeRuleText(oldContent));
             if (idx < 0) { sendJson({ ok: false, error: '找不到要编辑的规矩' }, 404); return; }
+            if (readCurrentCharacter() && req.headers['x-agent-token'] && ((st.rules[idx].scope ?? 'global') === 'global'
+                || (cleanNewExtra.scope !== undefined && normalizeRuleScope(cleanNewExtra.scope,{key}) === 'global'))) {
+              sendJson({ok:false,error:'全局规矩由本人管理'},403); return;
+            }
             if (newContent !== undefined) {
               const nextText = normalizeRuleText(newContent);
               if (!nextText) { sendJson({ ok: false, error: 'newContent 不能为空' }, 400); return; }
@@ -10449,9 +10929,7 @@ async function main() {
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory_query' }, 403); return; }
           const st = getSocialV2State(key);
-          // selfNote（2026-11-02）：单独一类——按角色共享、不是这段会话的轻记忆。
-          // 查询时返回渲染块 + 原始条目；其它类别查询不带它（避免「问话题却看到自我叙述」）。
-          const selfNoteList = loadSelfNotes(MEMORY_CARD_PATHS.dir);
+          const selfNoteList = req.headers['x-agent-token'] !== undefined ? [] : loadSelfNotes(MEMORY_CARD_PATHS.dir);
           if (category === 'selfNote') {
             sendJson({ ok: true, key, category, formatted: formatSelfNotesBlock(selfNoteList), raw: { selfNotes: selfNoteList } });
             return;
@@ -10504,10 +10982,10 @@ async function main() {
         // ── 原文召回（qq_recall，2026-11-01）：只读查 events/ 原文库 ──────────────────
         // 隐私：群聊只查本会话；只有主人私聊允许跨会话（可配置关）。返回带时间+说话人的出处。
         if (req.method === 'GET' && url.pathname === '/api/socialV2/recall') {
-          const key = String(url.searchParams.get('key') ?? '').trim();
+          const key = canonicalV2Key(url.searchParams.get('key'));
           const query = String(url.searchParams.get('q') ?? url.searchParams.get('query') ?? '').trim();
-          const limitRaw = Number(url.searchParams.get('limit'));
-          if (!key) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return; }
+          const limitRaw = Number(url.searchParams.get('limit') ?? 3);
+          if (!key) { sendJson({ ok: false, error: 'key 无效' }, 400); return; }
           if (!query) { sendJson({ ok: false, error: 'q 不能为空' }, 400); return; }
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
@@ -10515,15 +10993,59 @@ async function main() {
           const recallCfg = cfg.socialV2?.recall ?? {};
           if (recallCfg.enabled === false) { sendJson({ ok: false, error: '原文召回未启用' }, 403); return; }
           const limit = Math.min(10, Math.max(1, Number.isFinite(limitRaw) ? Math.trunc(limitRaw) : 3));
-          const crossConversation = String(key).startsWith('private:') && recallCfg.crossConversation !== false;
-          const hits = eventRecallForMemoryDir().search(query, { conversationKey: key, limit, crossConversation });
-          // 文档记忆（2026-11-02）：语感本 / 两本日记也一起召回；群聊只看 shared 文档（私密日记不下发）。
-          const docPlatform = String(key).startsWith('private:') ? 'qq' : 'group';
-          const docHits = recallCfg.docs === false
+          const crossConversation = isOwnerPrivateKey(key, cfg.ownerQQ) && recallCfg.crossConversation !== false;
+          const reader = eventRecallForMemoryDir();
+          const agent = req.headers['x-agent-token'];
+          const options = { conversationKey:key, limit, crossConversation, excludeLocalOnly:Boolean(agent || req.headers['x-agent-call']) };
+          const session = state.sessions[key];
+          const turnRecord = activeTurnTriggers.get(session);
+          const offer = turnRecord?.offeredQqInput;
+          const roleMatches = () => {
+            const role = readCurrentCharacter();
+            return CHARACTER_ID ? role?.id === CHARACTER_ID && Number(role.epoch) === CHARACTER_EPOCH :
+              !role && String(readRoleState()?.role || '') === legacyRole;
+          };
+          if (!roleMatches()) { sendJson({ok:false,error:'角色已切换'},409); return; }
+          const actor = CHARACTER_ID && agent && !socialV2.paused && cfg.socialV2?.enabled !== false &&
+            recallCfg.semantic !== false && recallCfg.cloudHistory === true && unifiedMemoryFlags().memoryCardEnabled &&
+            session && isCurrentSession(key,session) && turnRecord?.key === key && turnRecord.turnActive &&
+            offer?.accepted && /^\d+$/.test(offer.peer) && (key.startsWith('group:') || key === 'private:'+offer.peer)
+            ? String(offer.peer) : '';
+          const messageId = offer?.messageId;
+          const authorized = () => roleMatches() && v2SessionAllowed(key) && !socialV2.paused && cfg.socialV2?.enabled !== false &&
+            isCurrentSession(key,session) && activeTurnTriggers.get(session) === turnRecord && turnRecord?.turnActive === true &&
+            turnRecord.key === key && turnRecord.offeredQqInput === offer && offer.accepted === true &&
+            String(offer.peer) === actor && offer.messageId === messageId && agentTokenOk(key,agent) && v2ToolEnabled('memory') &&
+            unifiedMemoryFlags().memoryCardEnabled && cfg.socialV2?.recall?.enabled !== false &&
+            cfg.socialV2?.recall?.semantic !== false && cfg.socialV2?.recall?.cloudHistory === true &&
+            (!crossConversation || (isOwnerPrivateKey(key,cfg.ownerQQ) && cfg.socialV2?.recall?.crossConversation !== false));
+          const hits = actor ? await semanticRecall.search(reader,query,options,actor,{...recallBudget,authorized}) : reader.search(query,options);
+          if (actor && !authorized()) {
+            sendJson({ok:false,error:'召回期间角色、权限或回合已变化'},409); return;
+          }
+          if (req.headers['x-agent-token'] && unifiedMemoryFlags().memoryCardEnabled) {
+            const turn = recallTurn(state.sessions[key],activeTurnTriggers.get(state.sessions[key]));
+            res.once('finish', () => { try { memoryUses.offer(key,turn,hits); } catch {} });
+          }
+          const docHits = cfg.socialV2?.recall?.docs === false
             ? []
-            : searchMemoryDocs(readMemoryDocs({ memoryDir: MEMORY_CARD_PATHS.dir }), query, { limit, platform: docPlatform });
-          const block = [formatRecallHits(hits, { query }), formatDocHits(docHits, { query })].filter(Boolean).join('\n\n');
-          sendJson({ ok: true, key, query, hits, docHits, block });
+            : searchMemoryDocs(readMemoryDocs({ memoryDir: MEMORY_CARD_PATHS.dir }), query, { limit, platform: qqMemoryDocPlatform(key),excludeLocalOnly:options.excludeLocalOnly });
+          const spans = [];
+          const bindRecall = Boolean(agent && CHARACTER_ID && Number.isSafeInteger(CHARACTER_EPOCH) && CHARACTER_EPOCH > 0);
+          const eventBlock = formatRecallHits(hits, { query, onHit: bindRecall ? (hit, start, end) => {
+            const proof = qqRecallEventProof(hit,key,crossConversation);
+            if (proof) spans.push({ start, end, ...proof });
+          } : undefined });
+          const docOffset = eventBlock.length + 2;
+          const docBlock = formatDocHits(docHits, { query, onHit: bindRecall ? (hit, start, end) => {
+            const proof = qqRecallDocProof(hit);
+            if (proof) spans.push({ start: docOffset + start, end: docOffset + end, ...proof });
+          } : undefined });
+          const block = [eventBlock, docBlock].filter(Boolean).join('\n\n');
+          const recallReceipt = bindRecall && spans.length === hits.length + docHits.length
+            ? { version: 1, scene: key, characterId: CHARACTER_ID, epoch: CHARACTER_EPOCH, spans }
+            : undefined;
+          sendJson({ ok: true, key, query, hits, docHits, block, recallReceipt });
           return;
         }
         if (req.method === 'POST' && url.pathname === '/api/socialV2/memory-remove') {
@@ -10548,13 +11070,19 @@ async function main() {
           } else if (category === 'memberImpression' && st.memberImpressions && typeof st.memberImpressions === 'object') {
             delete st.memberImpressions[target];
           } else if (category === 'rule' && Array.isArray(st.rules)) {
+            if (readCurrentCharacter() && req.headers['x-agent-token'] && st.rules.some(r =>
+                normalizeRuleText(r?.text) === normalizeRuleText(content) && (r.scope ?? 'global') === 'global')) {
+              sendJson({ok:false,error:'全局规矩由本人管理'},403); return;
+            }
             st.rules = st.rules.filter((r) => normalizeRuleText(r?.text) !== normalizeRuleText(content));
           } else if (category === 'selfNote') {
+            if (req.headers['x-agent-token'] !== undefined) { sendJson({ok:false,error:'持久自我记录由本人管理'},403); return; }
             const removed = removeSelfNote(MEMORY_CARD_PATHS.dir, content);
             if (!removed.ok) { sendJson({ ok: false, error: removed.error || '自我记录删除失败' }, 400); return; }
           }
           saveSocialV2State();
-          sendJson({ ok: true, key, category, memory: formatMemoryV2(st, key), block: formatSelfNotesBlock(loadSelfNotes(MEMORY_CARD_PATHS.dir)) });
+          const block = req.headers['x-agent-token'] !== undefined ? '' : formatSelfNotesBlock(loadSelfNotes(MEMORY_CARD_PATHS.dir));
+          sendJson({ ok: true, key, category, memory: formatMemoryV2(st, key), block });
           return;
         }
         if (req.method === 'POST' && url.pathname === '/api/socialV2/memory-clear') {
@@ -10570,17 +11098,24 @@ async function main() {
           if (!category || category === 'activeTopic') st.activeTopics = [];
           if (!category || category === 'pendingThought') st.pendingThoughts = [];
           if (!category || category === 'memberImpression') st.memberImpressions = {};
-          if (!category || category === 'rule') st.rules = [];
-          // 注意：selfNote 是**按角色共享**的自我认知，清空「全部轻记忆」不碰它——
-          // 必须显式 category='selfNote' 才清（否则一次「重置这段会话的话题」就会把她攒的自我叙述全抹掉）。
+          if (!category || category === 'rule') {
+            st.rules = req.headers['x-agent-token'] && readCurrentCharacter()
+              ? (st.rules || []).filter(r => (r.scope ?? 'global') === 'global') : [];
+          }
+          // 清空全部轻记忆时保留角色的自我记录历史。
+          if (category === 'selfNote' && req.headers['x-agent-token'] !== undefined) { sendJson({ok:false,error:'持久自我记录由本人管理'},403); return; }
           if (category === 'selfNote') clearSelfNotes(MEMORY_CARD_PATHS.dir);
           saveSocialV2State();
-          sendJson({ ok: true, key, category: category || 'all', memory: formatMemoryV2(st, key), block: formatSelfNotesBlock(loadSelfNotes(MEMORY_CARD_PATHS.dir)) });
+          const block = req.headers['x-agent-token'] !== undefined ? '' : formatSelfNotesBlock(loadSelfNotes(MEMORY_CARD_PATHS.dir));
+          sendJson({ ok: true, key, category: category || 'all', memory: formatMemoryV2(st, key), block });
           return;
         }
-        // ── selfNote 自我认知层（控制台，2026-11-02）──────────────────────────────
-        // 和上面的轻记忆不同：selfNote 按**角色**共享（不按会话），所以这几个接口不要 key，
-        // 控制台输入框里的 key 对它没有影响。写入走同一条脱敏闸门（抹掉已知令牌后再落盘）。
+        // 旧自我记录没有受众信息，只供角色的管理台处理。
+        if (/^\/api\/socialV2\/self-notes(?:\/|$)/u.test(url.pathname) &&
+            (req.headers['x-agent-call'] !== undefined || req.headers['x-agent-token'] !== undefined)) {
+          sendJson({ ok: false, error: '旧自我记录由本人管理' }, 403);
+          return;
+        }
         if (req.method === 'GET' && url.pathname === '/api/socialV2/self-notes') {
           const notes = loadSelfNotes(MEMORY_CARD_PATHS.dir);
           sendJson({ ok: true, total: notes.length, notes, block: formatSelfNotesBlock(notes) });
@@ -10619,11 +11154,14 @@ async function main() {
           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2ToolEnabled('slangQuery')) { sendJson({ ok: false, error: '工具未启用：qq_slang_query' }, 403); return; }
-          const list = confirmedSlangListV2(q);
+          const sourceAccess = currentSlangSourceAccess();
+          const ranked = rankedSlangEntries(key,q,sourceAccess);
+          const list = ranked.map(publicSlangEntry);
           const groupUsage = cfg.slang?.enabled !== false ? conversationMemory.groupTerms(key,q,true) : [];
           const unconfirmed = q && /^group:\d+$/.test(key) && cfg.slang?.enabled !== false ? slangEntries
-            .filter(e => e.status === SLANG_STATUS.CANDIDATE && e.content?.includes(q) && e.evidence?.some(item => item?.key === key))
-            .slice(0,5).map(e => e.content) : [];
+            .filter(e => e.status === SLANG_STATUS.CANDIDATE && e.content?.includes(q) &&
+              e.evidence?.some(item => item?.key === key) && slangEntryVisible(e,key,sourceAccess,{roleId:CHARACTER_ID}))
+            .slice(0,5) : [];
           const known = groupUsage.some(e => e.term?.toLowerCase() === q) || list.some(e => e.content.toLowerCase() === q);
           const memory = q && !known ? termMemoryFor(key,q) : null;
           sendJson({
@@ -10632,9 +11170,10 @@ async function main() {
             total: list.length + groupUsage.length,
             entries: list,
             ...(groupUsage.length ? { groupUsage } : {}),
-            ...(unconfirmed.length ? { unconfirmed } : {}),
-            ...(memory ? {memory, nextStep:'用例若仍解释不通这句，接着查 web_search、bilibili_search。找到贴合语境的用法就接话。'} : {}),
-            block: buildSlangContext(list, cfg.slang?.injectMax ?? 8)
+            ...(unconfirmed.length ? { unconfirmed:unconfirmed.map(entry=>entry.content) } : {}),
+            ...(memory ? {memory:memory.data, nextStep:'用例若仍解释不通这句，接着查 web_search、bilibili_search。找到贴合语境的用法就接话。'} : {}),
+            block: buildSlangContext(list, cfg.slang?.injectMax ?? 8,true),
+            slangReceipt:slangToolReceipt(req.headers['x-agent-token'],key,ranked,unconfirmed,{memory:memory?.proofs}),
           });
           return;
         }
@@ -10651,10 +11190,16 @@ async function main() {
           if (cfg.slang?.enabled === false) { sendJson({ ok: false, error: '黑话学习已关闭（slang.enabled=false）' }, 403); return; }
           if (!content) { sendJson({ ok: false, error: 'content 不能为空' }, 400); return; }
           if (content.length > 50) { sendJson({ ok: false, error: '黑话词条过长（最多 50 字）' }, 400); return; }
-          const existing = slangEntries.find((e) => e.content === content);
+          const receipt = {ok:true,status:'candidate'};
+          const existing = slangEntries.find(e => e.content === content && [key,'global'].includes(slangScope(e)) &&
+            (!e.sourceRole || e.sourceRole === CHARACTER_ID));
           if (existing) {
+            if (!slangEntryVisible(existing,key,currentSlangSourceAccess(),{roleId:CHARACTER_ID})) {
+              sendJson(receipt);
+              return;
+            }
             if (existing.status === SLANG_STATUS.CONFIRMED) {
-              sendJson({ ok: true, duplicate: true, status: 'confirmed', entry: publicSlangEntry(existing) });
+              sendJson({ ok: true, duplicate: true, status: 'confirmed' });
               return;
             }
             if (existing.status === SLANG_STATUS.REJECTED) {
@@ -10675,12 +11220,13 @@ async function main() {
               }
             }
             log(`[reserved2] AI 再次提交黑话候选「${content}」(${key})，累计 ${existing.count} 次`);
-            sendJson({ ok: true, duplicate: true, status: 'candidate', entry: publicSlangEntry(existing) });
+            sendJson({ ok: true, duplicate: true, status: 'candidate' });
             return;
           }
           const entry = createSlangEntry({
             content,
             source: 'ai',
+            scope:key,
             status: SLANG_STATUS.CANDIDATE,
             evidence: context ? [{ key, sender: 'AI提交', text: context.slice(0, 200), time: Date.now() }] : []
           });
@@ -10691,7 +11237,7 @@ async function main() {
           }
           log(`[reserved2] AI 提交黑话候选「${content}」(${key})`);
           appendActivity(`${key} [reserved2] AI 提交黑话候选：${content}${context ? '（附语境）' : ''}`);
-          sendJson({ ok: true, entry: publicSlangEntry(entry) });
+          sendJson(receipt);
           return;
         }
         if (req.method === 'POST' && url.pathname === '/api/authorize/read') {
@@ -10750,6 +11296,9 @@ async function main() {
             sendJson({ ok: false, error: '工具未启用：qq_get_message_images' }, 403);
             return;
           }
+          const withheld = () => agentToken && recalledQqMessageRefV2(key,messageId);
+          const respondWithdrawn = () => sendJson({ok:true,messageId,media:[],images:[],recalled:true});
+          if (withheld()) { respondWithdrawn(); return; }
           const media = findMessageMedia(key, messageId);
           if (!media.length) {
             sendJson({ ok: true, messageId, media: [], images: [], note: '该消息没有可读取的图片/表情元数据' });
@@ -10757,6 +11306,7 @@ async function main() {
           }
           try {
             const images = await fetchMediaData(media);
+            if (withheld()) { respondWithdrawn(); return; }
             sendJson({ ok: true, messageId, media, images });
           } catch (error) {
             log(`图片查询失败 ${key} ${messageId}: ${error?.message ?? error}`);
@@ -10797,6 +11347,9 @@ async function main() {
           }
           if (currentMode === 'reserved2' && !token) { sendJson({ ok: false, error: 'reserved2 模式发送必须携带 agent token' }, 403); return; }
           if (token && !agentTokenOk(key, token)) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
+          const turnId = token ? qualityTurn(key) : '';
+          const expression = token && expressionForActiveTurn(key);
+          const correction = token && correctionForActiveTurn(key);
           const flag = isPrivate ? 'sendPrivate' : (isReply ? 'reply' : 'sendGroup');
           if (token && !v2ToolEnabled(flag)) { sendJson({ ok: false, error: `工具未启用：${flag}` }, 403); return; }
           if (shouldBlockSilentReply(key)) {
@@ -10815,6 +11368,7 @@ async function main() {
             sendJson({ ok: false, error: 'replyToMessageId 必须是非零整数（消息 id 可能为负数）' }, 400);
             return;
           }
+          assertQqToolTextIsPublic([message]);
           let quotedInfo = null;
           let actualReplyToMessageId = replyToMessageId;
           if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
@@ -10853,7 +11407,7 @@ async function main() {
             }
             st.sendTimes.push(now);
             if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
-            const sentMessages = await sendMessagesV2(key, [message], [], actualReplyToMessageId, atUserId);
+            const sentMessages = await sendMessagesV2(key, [message], [], actualReplyToMessageId, atUserId, {turnId,expression,correction,purposeTool:Boolean(token)});
             recordSentMessagesV2(key, sentMessages);
             cancelPresendFallback(key); // 已经重发成功：取消退回兜底
             st.lastAiReplyAt = now;
@@ -11411,6 +11965,7 @@ async function main() {
     segments.push({ type: 'text', data: { text: escapeCqText(rawMessage) } });
     const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
     const params = kind === 'private' ? { user_id: Number(id), message: segments } : { group_id: Number(id), message: segments };
+    assertQqQuoteStillAvailable(`${kind}:${id}`,replyToMessageId);
     const { res, body } = await onebotAction(action, params);
     if (!res.ok || body.status !== 'ok' || body.retcode !== 0) {
       const hint = res.status === 426 ? '（HTTP 426：snowluma.httpUrl 可能指向了 WebSocket 端口，请检查 config.json 的 snowluma.httpUrl 是否为 OneBot HTTP API 地址）' : '';
@@ -11425,6 +11980,7 @@ async function main() {
     if (!Array.isArray(segments) || !segments.length) throw new Error('消息段为空');
     const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
     const params = kind === 'private' ? { user_id: Number(id), message: segments } : { group_id: Number(id), message: segments };
+    assertQqQuoteStillAvailable(`${kind}:${id}`,segments.find(segment => segment.type === 'reply')?.data?.id);
     const { res, body } = await onebotAction(action, params, { timeoutMs: 20000 });
     if (!res.ok || body.status !== 'ok' || body.retcode !== 0) {
       throw new Error(`OneBot ${action} 失败: ${body.wording || body.retcode || res.status}`);
@@ -11742,7 +12298,7 @@ async function main() {
       }
       if (!media || typeof media !== 'object') continue;
       if (media.kind === 'face') {
-        const face = await fetchFaceMedia(media);
+        const face = await prepareQqVisionImage(await fetchFaceMedia(media), MAX_MEDIA_PIXELS);
         if (face.buffer) {
           if (totalBytes + face.buffer.length > MAX_MEDIA_BYTES) {
             parts.push({ type: 'text', text: `[表情${index}（图片总大小超限，已跳过）]` });
@@ -11755,7 +12311,7 @@ async function main() {
           parts.push({ type: 'text', text: face.text || `[表情#${media.faceId}]` });
         }
       } else {
-        const img = await fetchOneBotImage(media);
+        const img = await prepareQqVisionImage(await fetchOneBotImage(media), MAX_MEDIA_PIXELS);
         const sticker = media.kind === 'sticker';
         const summary = sticker && media.summary ? `:${String(media.summary).slice(0, 20)}` : '';
         const label = sticker ? (summary ? `[表情${summary}]` : `[表情${index}]`) : `[图片${index}]`;
@@ -11765,10 +12321,10 @@ async function main() {
             continue;
           }
           totalBytes += img.buffer.length;
-          parts.push({ type: 'text', text: label });
+          parts.push({ type: 'text', text: img.text ? `${label} ${img.text}` : label });
           parts.push({ type: 'image', mediaType: img.mimeType || 'image/jpeg', data: img.buffer.toString('base64'), name: `qq-${sticker ? 'sticker' : 'image'}-${index}.${(img.mimeType || 'image/jpeg').split('/')[1]}` });
         } else {
-          parts.push({ type: 'text', text: `${label}（获取失败）` });
+          parts.push({ type: 'text', text: img?.text ? `${label} ${img.text}` : `${label}（获取失败）` });
         }
       }
     }
@@ -11787,7 +12343,7 @@ async function main() {
       }
       if (!media || typeof media !== 'object') continue;
       if (media.kind === 'face') {
-        const face = await fetchFaceMedia(media);
+        const face = await prepareQqVisionImage(await fetchFaceMedia(media), MAX_MEDIA_PIXELS);
         if (face.buffer) {
           if (totalBytes + face.buffer.length > MAX_MEDIA_BYTES) {
             out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: '（图片总大小超限，已跳过）' });
@@ -11806,7 +12362,7 @@ async function main() {
           out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: face.text || `[表情#${media.faceId}]` });
         }
       } else {
-        const img = await fetchOneBotImage(media);
+        const img = await prepareQqVisionImage(await fetchOneBotImage(media), MAX_MEDIA_PIXELS);
         const kind = media.kind === 'sticker' ? 'sticker' : 'image';
         const noun = kind === 'sticker' ? '表情' : '图片';
         const base = {
@@ -11828,10 +12384,10 @@ async function main() {
             ...base,
             mimeType: img.mimeType || 'image/jpeg',
             data: img.buffer.toString('base64'),
-            text: ''
+            text: img.text || ''
           });
         } else {
-          out.push({ ...base, text: `（${noun}获取失败）` });
+          out.push({ ...base, text: img?.text || `（${noun}获取失败）` });
         }
       }
     }
@@ -11849,6 +12405,7 @@ async function main() {
   function findMessageMedia(key, ref) {
     const refStr = String(ref ?? '').trim();
     if (!refStr) return [];
+    if (currentMode === 'reserved2' && recalledQqMessageRefV2(key,refStr)) return [];
     // 二代：消息对象上直接带 media（仅在确实存在二代会话状态时读取，避免为 gen1 创建影子状态）
     if (currentMode === 'reserved2' || socialV2.conversations.has(key)) {
       try {
@@ -11874,6 +12431,20 @@ async function main() {
       }
     }
     return [];
+  }
+
+  function recalledQqMessageRefV2(key, ref) {
+    const st = socialV2.conversations.get(key);
+    const rows = [...(st?.recentMessages || []), ...(st?.unread || [])];
+    const found = rows.find(m => String(m?.messageId || '') === ref) ?? rows.find(m => String(m?.seq || '') === ref);
+    return Boolean(found?.recalled || recalledMemoryQuote(key,found?.messageId ?? ref));
+  }
+
+  function assertQqQuoteStillAvailable(key, ref) {
+    const id = String(ref ?? '').trim();
+    if (currentMode === 'reserved2' && id && recalledMemoryQuote(key,id)) {
+      throw Object.assign(new Error('引用的 QQ 消息已撤回，请按当前对话决定是否另发。'),{statusCode:409});
+    }
   }
 
   function clampGapV2(ms, sendCfg) {
@@ -11912,8 +12483,26 @@ async function main() {
     return delays;
   }
 
-  function sendMessagesV2(key, messages, delays, replyToMessageId, atUserId = null, beforeSend = null) {
-    const assertSendAllowed = captureSendGuard(key, true);
+  const DSH_JOURNAL_MARKER = '【DSH小记】';
+
+  function assertQqToolTextIsPublic(messages) {
+    if (messages.some(message => message.includes(DSH_JOURNAL_MARKER))) {
+      throw Object.assign(new Error('草稿含只留在 DSH 的小记。请只提交要让 QQ 对方看到的话。'), { statusCode: 422 });
+    }
+  }
+
+  function sendMessagesV2(key, messages, delays, replyToMessageId, atUserId = null, {
+    beforeSend, turnId = qualityTurn(key), memoryTurn = recallTurn(state.sessions[key],activeTurnTriggers.get(state.sessions[key])), expression, correction, purposeTool,
+  } = {}) {
+    // Validate the whole batch before queuing anything, including review fallback sends.
+    assertQqToolTextIsPublic(messages);
+    const purposeRunId = purposeTool && turnId === qualityTurn(key) ? activePurposeSendId(key) : null;
+    const assertSendAllowed = captureSendGuard(key, true, purposeTool);
+    // Natural pacing is bounded separately from the gateway's anti-flood minima.
+    const latestMessage=getSocialV2State(key).recentMessages.at(-1);
+    const paced=cfg.socialV2?.interactionLearning?.pacing===true && learningEnabled() && !latestMessage?.isSelf &&
+      latestMessage?.time && !/(?:急救|救命|危险|紧急|马上)/u.test(latestMessage?.plain || '');
+    const earliest=paced ? latestMessage.time + Math.min(2500,interaction.profile(key).paceMs) : 0;
     const [kind, id] = key.split(':');
     const sent = [];
     const failed = [];
@@ -11923,11 +12512,23 @@ async function main() {
       const useReply = i === 0 ? replyToMessageId : null;
       const useAt = i === 0 ? atUserId : null;
       last = queueQqSend(key, async () => {
+        if (i===0 && earliest>Date.now()) await waitUntilSendTime(earliest);
+        if (presendReviewer?.blocked?.(key,messages) || presendReviewer?.blocked?.(key,[msg])) {
+          throw new Error('发送已取消：排队的草稿已被评审标记为硬错误');
+        }
         assertSendAllowed();
+        assertQqQuoteStillAvailable(key,replyToMessageId);
         beforeSend?.();
         // 保留网关回执里的 message_id：模型撤回自己消息（qq_recall_message）要靠它定位；
         // 以前这里丢弃回执，recentMessages 里的「我」没有 messageId，模型根本拿不到可撤的 id。
         const data = await onebotSend(kind, id, msg, useReply, useAt);
+        if (data?.message_id != null && unifiedMemoryFlags().memoryCardEnabled) {
+          try { memoryUses.sent(key,memoryTurn,msg); } catch {}
+        }
+        observeSent(key,data?.message_id,msg,'text',turnId,purposeRunId);
+        noteQqExpressionDelivery(key, expression, messages, useReply, useAt, data?.message_id);
+        noteQqCorrectionDelivery(key, correction, messages, useReply, useAt, data?.message_id);
+        recordSelfMemoryEvent(key, msg, data?.message_id, useReply);
         sent.push({ text: msg, messageId: data?.message_id != null ? String(data.message_id) : null });
       }, { gapAfterMs: delays[i] || 0 })
         .catch((error) => {
@@ -11945,11 +12546,6 @@ async function main() {
           if (sent.length) err.message += '，已有 '+sent.length+' 条发送成功，别重复发。';
         }
         throw err;
-      }
-      if (!failed.length && sent.length) {
-        // sent 元素可能是字符串（老调用方）或 {text,messageId}（2026-11-08 起）；
-        // 直接 join 会把对象写成 "[object Object]"，记忆事件里必须取文本。
-        recordSelfMemoryEvent(key, sent.map((m) => (typeof m === 'string' ? m : (m?.text ?? ''))).filter(Boolean).join('\n'));
       }
       return sent;
     });
@@ -11971,8 +12567,13 @@ async function main() {
     const st = getSocialV2State(key);
     const observed = st.lastChatOfferedSeq || 0;
     const referenceAt = Math.max(active.updatedAt || 0, st.lastChatOfferedAt || 0);
+    const anchor = draftQqWakeAnchor(active);
+    const sawWithdrawal = anchor && active.seenWithdrawalFor === anchor;
     return (fallback = false) => {
-      if (!fallback && Date.now() - referenceAt < 20000) return;
+      if (anchor && !sawWithdrawal && recalledMemoryQuote(key,anchor)) {
+        throw Object.assign(new Error('这条草稿对应的 QQ 来信已撤回。先查看当前未读，再决定是否开口。'),{statusCode:409});
+      }
+      if (!fallback && (key.startsWith('group:') || Date.now() - referenceAt < 20000)) return;
       const newer = st.unread.some(m => m.seq > observed && !m.history && !m.isSelf
         && (m.kind !== 'poke' || m.poke?.targetIsSelf));
       if (newer) {
@@ -11981,16 +12582,40 @@ async function main() {
     };
   }
 
+  function draftQqWakeAnchor(record) {
+    return isQqDialogueWake(record?.wakeReason) ? (record.wakeAnchor ?? record.trigger)?.messageId : '';
+  }
+
+  function noteSeenQqWithdrawalV2(key, messages) {
+    const active = activeTurnTriggers.get(state.sessions[key]);
+    const anchor = draftQqWakeAnchor(active);
+    if (anchor && messages.some(m => m?.recalled && m.messageId === anchor)) active.seenWithdrawalFor = anchor;
+  }
+
   // 入队校验无法约束排队等待期间的权限变化，每条消息临近实际发送时再次校验。
-  function captureSendGuard(key, refreshChat = false) {
+  function capturePurposeSendGuard(key) {
+    const sessionId = state.sessions[key];
+    const trigger = activeTurnTriggers.get(sessionId) ?? pendingTurnTriggers.get(sessionId)?.[0];
+    const purposeRunId = trigger?.purposeRunId;
+    if (!purposeRunId) return null;
+    return () => {
+      if (purposeRun?.runId !== purposeRunId || !purposeDispatchAllowed(purposeRun)) {
+        throw Object.assign(new Error('主动搭话所依据的记忆已变化，本轮发送已取消。'), {statusCode:409});
+      }
+    };
+  }
+
+  function captureSendGuard(key, refreshChat = false, purposeTool = false) {
     const policy = sessionPolicy(key);
     const sessionId = state.sessions[key];
+    const assertPurpose = purposeTool ? capturePurposeSendGuard(key) : null;
     const assertFresh = refreshChat ? captureDraftFreshness(key) : null;
     return () => {
       if (!isSessionAllowedInCurrentMode(key) || policy !== sessionPolicy(key)
           || (sessionId && state.sessions[key] !== sessionId)) {
         throw new Error('发送已取消：会话、模式或白名单已变化');
       }
+      assertPurpose?.();
       assertFresh?.();
     };
   }
@@ -12022,9 +12647,12 @@ async function main() {
   // 四种 QQ 模式共用 DSH 会话，统一强制使用多模态模型 DeepSeek-V41-Flash（id: deepseek-flash）；
   // 它同时支持 text/image 输入，取代已下线的 deepseek-v4-flash-vision-exp。
   const modelAppliedSessions = new Map(); // sessionId -> 已应用的 modelSelectionEpoch
+  function currentQqDshConfig() {
+    try { return readConfigObject(path.join(ROOT,'config.json')).dsh ?? {}; }
+    catch { return cfg.dsh ?? {}; }
+  }
   function currentQqEngine() {
-    try { return readConfigObject(path.join(ROOT,'config.json')).dsh?.qqEngine; }
-    catch { return cfg.dsh?.qqEngine; }
+    return currentQqDshConfig().qqEngine;
   }
   // 返回 'applied' | 'not-found' | 'failed'。
   // 'not-found' 表示 DSH 侧会话已经不存在（DSH 重启、异常退出、归档竞态），
@@ -13214,12 +13842,15 @@ async function main() {
   }
 
   function syncReviewBudget() {
+    if (readDailyUsage(SURFCORE_DIR).source === 'usage-ledger') return;
     writeReviewDaily(SURFCORE_DIR, localDayKey(), tokenLedger.dailyUsage({ since:localDayStart(), reviewsOnly:true }));
   }
 
   function bridgeDailyUsage() {
+    tokenLedger.flushUsageFacts();
     const day = localDayKey();
     const snapshot = readDailyUsage(SURFCORE_DIR, day);
+    if (snapshot.source === 'usage-ledger') return snapshot;
     const fresh = snapshot.day === day && !snapshot.stale
       && snapshot.at > 0 && Date.now() - snapshot.at < 10 * 60 * 1000;
     if (fresh) return { ...snapshot, source: snapshot.source ?? 'plugin' };
@@ -13229,19 +13860,12 @@ async function main() {
     } catch (error) {
       log(`[token-budget] 读取桥接账本失败：${String(error?.message ?? error).slice(0, 120)}`);
     }
-    const qq = ledger?.qq ?? { cost: 0, tokens: 0 };
-    const other = ledger?.other ?? { cost: 0, tokens: 0 };
     const bili = snapshot.day === day ? snapshot.bili : { cost: 0, tokens: 0 };
+    const usage = withLegacySupplementalUsage(SURFCORE_DIR, { qq: ledger?.qq, other: ledger?.other, bili }, day, ['qq','other']);
     return {
+      ...usage,
       day,
       at: snapshot.at,
-      qq,
-      bili,
-      other,
-      total: {
-        cost: (qq.cost ?? 0) + (bili.cost ?? 0) + (other.cost ?? 0),
-        tokens: (qq.tokens ?? 0) + (bili.tokens ?? 0) + (other.tokens ?? 0),
-      },
       source: 'bridge-ledger',
       stale: true,
     };
@@ -13580,11 +14204,11 @@ async function main() {
       if (dsh.qqEngine==='openai-api' || dsh.qqEngine===MODELSNEXUS_ENGINE) {
         const model=dsh.qqEngine===MODELSNEXUS_ENGINE ? requireModelsNexusModel(dsh.qqModelsNexusModel) :
           requireOpenAiQqModel(dsh.qqOpenAiModel || OPENAI_QQ_DEFAULT);
-        return {closure,model:model.id,contextWindow:model.contextWindow,preflight:true};
+        return {closure,model:model.id,provider:dsh.qqEngine===MODELSNEXUS_ENGINE?MODELSNEXUS_PROVIDER:OPENAI_QQ_PROVIDER,contextWindow:model.contextWindow,preflight:true};
       }
       if (dsh.qqEngine==='codex') {
         const model=requireCodexModel(dsh.qqCodexModel || DEFAULT_CODEX_MODEL);
-        return {closure,model:model.id,contextWindow:model.contextWindow,preflight:true};
+        return {closure,model:model.id,provider:'surfcore-codex-cli',contextWindow:model.contextWindow,preflight:true};
       }
     } catch { /* Do not guess another provider/model limit. */ }
     return {closure};
@@ -13592,38 +14216,66 @@ async function main() {
 
   // Runs inside the existing per-conversation prompt queue, before any prompt
   // submission. A deferred result here is safe to retry; no DSH prompt was sent.
-  async function prepareQqContextBeforeDispatch(key, ownWake=false) {
+  async function hostConfirmsIdle(sessionId) {
+    let cursor;
+    const seen = new Set();
+    do {
+      const page = unwrap(await withTimeout(api.callUnary('session/list', cursor ? {cursor} : {}),2500,'context idle check'),'session/list');
+      const row = page.items.find(item => item.sessionId === sessionId);
+      if (row) {
+        const inbox = row.projections?.values?.inbox;
+        return row.running === false && (!inbox || Object.values(inbox).every(q => Array.isArray(q) && q.length === 0));
+      }
+      cursor = page.nextCursor;
+      if (seen.has(cursor)) return false;
+      seen.add(cursor);
+    } while (cursor);
+    return false;
+  }
+
+  async function prepareQqContextBeforeDispatch(key, ownWake=false, recovery=false) {
     const limit=qqRotationLimits();
-    if (!limit.preflight) return true;
     const threshold=effectiveContextRotationThreshold(limit.closure,limit.contextWindow);
     const old=state.sessions[key];
-    if (!threshold || !old || !isCurrentSession(key,old)) return true;
+    const failedTarget=blockedModelSwitches.get(old);
+    const blocked=Boolean(failedTarget && failedTarget===limit.provider+'/'+limit.model);
+    if (failedTarget && (!blocked || !threshold)) blockedModelSwitches.delete(old);
+    if (!limit.preflight || !threshold || !old || !isCurrentSession(key,old) || (recovery && !blocked)) return true;
     const sampled=tokenLedger.sessionContextTokens(old);
-    if (sampled>0 && sampled<threshold) return true;
     const inactive=()=>isCurrentSession(key,old) &&
       !v2TurnStartAt.has(old) && !collectors.has(old) && !activeTurnTriggers.has(old) &&
       !pendingTurnTriggers.get(old)?.length && !pending.has(key) && !activeWaits.has(key) &&
-      !getSocialV2State(key)?.pendingWakeTimer && (ownWake || !pendingWakeKeys.has(key));
+      !getSocialV2State(key)?.pendingWakeTimer && (ownWake || !pendingWakeKeys.has(key)) &&
+      (!recovery || (!promptQueues.has(key) && !queued.has(key) && !getSocialV2State(key)?.pendingWakeReasons?.length));
+    if (recovery && !inactive()) return false;
     let values;
     try {
       const projection=unwrap(await withTimeout(api.callUnary('session/projections',{sessionId:old}),2500,'context preflight'),
         'session/projections');
       values=projection?.values;
     } catch { return false; } // No positive fit assumption on an existing session.
-    const pressure=Math.max(sampled,Number(values?.contextPressure?.pressureTokens)||0,Number(values?.contextPressure?.projectedTokens)||0);
-    if (!pressure) return values?.sessionListMetadata?.blank===true && values?.sessionStats?.turns===0;
-    if (pressure<threshold) return true;
+    // Measured input is the projected QQ view. DSH's model-switch compactor
+    // receives the native transcript, including schemas and previous images.
+    const breakdown=values?.contextBreakdown;
+    const parts=[breakdown?.systemTokens,breakdown?.toolsTokens,breakdown?.messageTokens];
+    const native=parts.every(n=>Number.isSafeInteger(n)&&n>=0)?parts.reduce((a,b)=>a+b,0):0;
+    const pressure=Math.max(sampled,native,Number(values?.contextPressure?.pressureTokens)||0,Number(values?.contextPressure?.projectedTokens)||0);
+    if (!blocked && !pressure) return values?.sessionListMetadata?.blank===true && values?.sessionStats?.turns===0;
+    if (!blocked && pressure<threshold) return true;
     try {
-      if (!inactive() || !values?.inbox || inboxItemsOfProjections(values).length) return false;
+      if (!inactive() || !['next-turn','next-step'].every(k=>Array.isArray(values?.inbox?.[k])) ||
+          inboxItemsOfProjections(values).length || !(await hostConfirmsIdle(old)) || !inactive()) return false;
     } catch { return false; }
     const current=qqRotationLimits();
-    if (current.model!==limit.model || effectiveContextRotationThreshold(current.closure,current.contextWindow)!==threshold) return false;
+    if (current.provider!==limit.provider || current.model!==limit.model || effectiveContextRotationThreshold(current.closure,current.contextWindow)!==threshold ||
+        (blocked && blockedModelSwitches.get(old)!==failedTarget)) return false;
     const restoreWake=ownWake&&pendingWakeKeys.has(key);
     // Prompts not yet submitted remain in promptQueues, and original DSH
     // history is archived by the existing retirement path, not deleted.
     retireSession(key);
     if (restoreWake) { pendingWakeKeys.add(key); armPendingWakeLease(key); }
-    log('[轮换] QQ 投递前上下文 '+pressure+' token ≥ '+threshold+'（'+limit.model+'），已保留并退役旧会话；新消息尚未提交');
+    log('[轮换] '+(blocked?'QQ 切换模型时压缩超预算':'QQ 上下文 '+pressure+' token ≥ '+threshold)+'（'+limit.model+'），空闲归档旧会话；新消息尚未提交');
+    if (recovery) { setupSleepTimerV2(key); scheduleProactiveCheckV2(key); }
     return true;
   }
 
@@ -14114,29 +14766,58 @@ async function main() {
     return list;
   }
 
-  function readPurposeBiliEntries() {
-    try {
-      const raw = readJsonSafe(biliMemory.paths.index, null);
-      return Array.isArray(raw?.entries) ? raw.entries : [];
-    } catch { return []; }
+  const readPurposeCardAccess = createMemorySourceAccess(MEMORY_CARD_PATHS.json, {ownerAudience:true});
+
+  function isCurrentBridgeRole() {
+    const role = readCurrentCharacter({fresh:true});
+    return (role?.id ?? '') === CHARACTER_ID && Number(role?.epoch ?? 0) === CHARACTER_EPOCH;
   }
 
-  function readPurposeMemoryRecords() {
-    try {
-      const raw = readJsonSafe(MEMORY_CARD_PATHS.json, null);
-      return Array.isArray(raw?.records) ? raw.records : [];
-    } catch { return []; }
+  function currentPurposeSourceAccess() {
+    if (!isCurrentBridgeRole()) return {roleCurrent:false, available:false, refs:new Set(), memoryEnabled:false, biliEnabled:false};
+    return {
+      ...readPurposeCardAccess(),
+      ownerKey: `private:${purposeOwnerId()}`,
+      roleCurrent: true,
+      memoryEnabled: unifiedMemoryFlags().memoryCardEnabled,
+      biliEnabled: Boolean(cfg.biliBridge?.enabled && cfg.biliBridge?.memory?.enabled !== false),
+    };
   }
 
-  function gatherPurposeMaterials(now = Date.now()) {
+  function purposeDispatchAllowed(run) {
+    if (!run || currentMode !== 'reserved2' || socialV2.paused || cfg.socialV2?.enabled === false ||
+      run.key !== `private:${purposeOwnerId()}` ||
+      (cfg.purpose?.enabled === false && run.allowDisabled !== true)) return false;
+    const access = currentPurposeSourceAccess();
+    return access.roleCurrent && purposeSourcesAllowed(run.planned.sourceRefs, access) && !currentPurposeGoalRefusal(run,access);
+  }
+
+  function currentPurposeGoalRefusal(run, access = currentPurposeSourceAccess()) {
+    if (!access.roleCurrent || !run?.planned?.goalId) return null;
+    return findPurposeGoalRefusal({
+      state:purposeState, goalId:run.planned.goalId, ownerKey:run.key,
+      recentMessages:socialV2.conversations.get(run.key)?.recentMessages,
+      access, deliveryReceipts:[...(run.deliveryReceipts?.values() ?? [])], sourceRefs:run.planned.sourceRefs,
+    });
+  }
+
+  function settlePurposeGoalRefusal(run) {
+    const refused = currentPurposeGoalRefusal(run);
+    if (refused) purposeState.goals = purposeState.goals.map(goal=>goal.id===refused.id ? refused : goal);
+    return Boolean(refused);
+  }
+
+  function gatherPurposeMaterials(now, access) {
+    const card = access.memoryEnabled && access.available ? readJsonSafe(MEMORY_CARD_PATHS.json, null) : null;
     return collectMaterials({
       now,
       config: cfg.purpose,
       ownerUin: purposeOwnerId(),
       roleName: String(readRoleState().role || ''),
       conversations: purposeConversations(),
-      biliEntries: readPurposeBiliEntries(),
-      memoryRecords: readPurposeMemoryRecords(),
+      biliEntries: access.biliEnabled ? biliMemory.readVisibleEntries() : [],
+      memoryRecords: card?.records,
+      memorySourceAccess: access,
     });
   }
 
@@ -14173,9 +14854,11 @@ async function main() {
    * 不投递、不写盘；`runPurposeOnce` 和启动时的 `warmPurposeState` 共用，避免两套逻辑漂移。
    */
   function preparePurposeContext(now, st) {
-    const packet = gatherPurposeMaterials(now);
-    const materials = packet.items;
-    const pending = Array.isArray(purposeState.pending) ? purposeState.pending : [];
+    const access = currentPurposeSourceAccess();
+    const projected = projectPurposeState(purposeState, access);
+    const packet = gatherPurposeMaterials(now, access);
+    const { history } = projected;
+    const { materials } = projectPurposeFollowups(projected,projected.goals,packet.items);
     // 人格卡是动机先验；有它/有记忆卡骨架时，即使今天没有新 QQ/B站 素材也能形成动机。
     const persona = analyzePersona(purposePersonaText());
     const hasSelfSource = Boolean(persona.hasText)
@@ -14183,7 +14866,7 @@ async function main() {
     // 驱动状态：主人多久没说话、最近总看到什么、人格底色，决定这次更想「陪 / 玩 / 装 / 分享」。
     // 只有「新出现的素材」才推高驱动；同一批旧素材每轮都在窗口里，不能反复加。
     const seenMaterialIds = new Set();
-    for (const obs of Array.isArray(purposeState.observations) ? purposeState.observations : []) {
+    for (const obs of projected.observations) {
       for (const id of Array.isArray(obs?.seenIds) ? obs.seenIds : []) seenMaterialIds.add(String(id));
     }
     const freshMaterials = materials.filter((m) => !m.id || !seenMaterialIds.has(String(m.id)));
@@ -14200,8 +14883,11 @@ async function main() {
     // 并带上置信度/风险；一次视频不会直接变成永久欲望。
     const formed = formGoalHypotheses({
       materials,
-      goals: purposeState.goals,
-      observations: purposeState.observations,
+      ownerFeedback:packet.ownerFeedback,
+      history,
+      sourceAccess:access,
+      goals: projected.goals,
+      observations: projected.observations,
       drives,
       now,
       lastMasterAt: Number(st?.lastIncomingAt) || 0,
@@ -14209,20 +14895,28 @@ async function main() {
       roleName: String(readRoleState().role || ''),
       persona,
     });
-    return { packet, materials, pending, persona, hasSelfSource, derived, drives, formed };
+    const followups = projectPurposeFollowups(projected,formed.goals,packet.items);
+    return { access, projected, packet, materials:followups.materials, pending:followups.pending, history,
+      promptHistory:followups.history, persona, hasSelfSource, derived, drives, formed };
   }
 
-  async function runPurposeOnce({ force = false, preview = false, screenTriggered = false } = {}) {
+  async function runPurposeOnce({ force = false, preview = false, screenTriggered = false, scheduled = false } = {}) {
     const owner = purposeOwnerId();
     if (!owner) return { ok: false, reason: 'no-owner', error: '未配置管理员 QQ（ownerQQ）' };
+    const allowDisabled = force === true && cfg.purpose?.enabled === false;
     if (cfg.purpose?.enabled === false && !preview && !force) return { ok: false, reason: 'disabled' };
     if (currentMode !== 'reserved2') return { ok: false, reason: 'mode', error: '目的机制只在 reserved2 模式运行' };
     if (!allowed('private', Number(owner), cfg)) {
       return { ok: false, reason: 'owner-not-allowed', error: `管理员 ${owner} 不在 allow.private 白名单` };
     }
-    // 载体可能刚从桌宠切回 QQ（或桌宠离线回落）：先对齐桌宠写过的状态文件，
-    // 否则会用启动时的旧状态覆盖「今日次数 / 下次时间 / 惦记的事」。
-    if (!preview && !purposeRun) reloadPurposeStateIfChanged();
+    if (!isCurrentBridgeRole()) return { ok:false, reason:'purpose-source-changed' };
+    if (!preview && !dshReady) return { ok:false, reason:'purpose-deferred' };
+    if (!preview && !QQ_SCOPED_ENGINES.includes(currentQqEngine())) return { ok:false, reason:'purpose-deferred' };
+    if (!preview && (purposeRun || !persistPurposeSettlement())) return { ok: false, reason: 'busy' };
+    if (!purposeRun && !purposeSettlement && !reloadPurposeState() && !preview) {
+      return { ok: false, reason: 'purpose-state-unavailable' };
+    }
+    if (!preview && isPurposeAttemptActive(purposeSnapshot)) return { ok: false, reason: 'busy' };
     // 专注模式：自动轮次直接不出声；force（用户手动试一次）仍放行。
     if (!preview && !force && petFocusEnabled()) {
       logPetFocusSkip();
@@ -14313,12 +15007,11 @@ async function main() {
     }
 
     const ctx = preparePurposeContext(now, st);
-    const { packet, materials, pending, persona, hasSelfSource, derived, drives, formed } = ctx;
+    const { access, projected, packet, materials, pending, history, promptHistory, hasSelfSource, derived, drives, formed } = ctx;
     if (!preview) {
       purposeState.drives = drives;
       purposeState.drivesAt = derived.drivesAt;
-      purposeState.goals = formed.goals;
-      purposeState.observations = formed.observations;
+      updatePurposeDerivedState(purposeState, formed, access);
       purposeState.lastMaterialCount = materials.length;
       purposeState.lastCandidateCount = 0;
     }
@@ -14338,14 +15031,14 @@ async function main() {
       roleName: String(readRoleState().role || ''),
       config: cfg.purpose,
       drives,
-      history: purposeState.history,
+      history,
       lastMasterAt: Number(st.lastIncomingAt) || 0,
     });
     const selection = selectPurpose({
       seeds,
       goals: formed.goals,
       pending,
-      history: purposeState.history,
+      history,
       config: cfg.purpose,
       drives,
       now,
@@ -14353,6 +15046,7 @@ async function main() {
     });
     if (!preview) purposeState.lastCandidateCount = selection.candidates.length;
     if (!selection.purpose) {
+      if (preview) return { ok:false, reason:'no-purpose' };
       const next = planNextFire({
         now, config: cfg.purpose, lastRunAt: purposeState.lastRunAt, countToday: purposeState.countToday,
       });
@@ -14362,12 +15056,18 @@ async function main() {
       return { ok: false, reason: 'no-purpose' };
     }
 
+    const sourceRefs = purposeSourceRefs(materials.slice(0, 28), pending.slice(-5),
+      selection.candidates.slice(0, Math.max(3, Number(cfg.purpose.maxCandidates) || 6)), selection.purpose,
+      promptHistory.filter(row => row?.outcome === 'sent' && (row.purpose || row.text)).slice(-3));
+    const planned = { ...selection.purpose, sourceRefs };
+
     // 看屏幕闸门（2026-11-07）：QQ 载体出发前也要过同一道闸门（截图在插件侧每 2 分钟已经在看）。
     // 手动「试一次」与预览不走闸门；调用失败一律 fail-open（不看屏幕也不阻断排程）。
     // 2026-11-08 perLook：抽签已经在每张截图后做过（screenTriggered 直接用那次结果，不再重抽）；
     // 定时兜底（carrier=pet 回落）时截图管道可能不可用，直接 fail-open 继续。
     if (!preview && !force && !screenTriggered && screenCfgNow?.interruptTrigger !== 'perLook') {
       const screenDecision = await purposeScreenGateDecision();
+      if (!purposeDispatchAllowed({key, planned, allowDisabled})) return { ok:false, reason:'purpose-source-changed' };
       if (screenDecision && screenDecision.allow !== true) {
         const retryMs = Number(screenDecision.retryMs) > 0
           ? Number(screenDecision.retryMs)
@@ -14380,92 +15080,98 @@ async function main() {
       }
     }
 
-    const token = currentMode === 'reserved2' ? String(st.agentToken || '') : '';
     const prompt = buildPurposePrompt({
       now,
       config: cfg.purpose,
       mode: currentMode,
       ownerUin: owner,
       ownerName: String(adminIdentity()?.displayName || '').trim() || '主人',
-      token,
+      managedCredential: true,
       canSendSticker: stickerEnabled() && v2ToolEnabled('sendSticker'),
       canLookAtScreen: purposeScreenConfigNow().enabled === true,
+      contextBlocks: [selectRoleText(purposePersonaText(), 'v2').slice(0,roleInjectMaxChars)],
       materials,
       candidates: selection.candidates,
       selected: selection.purpose,
       pending,
-      history: purposeState.history,
+      history:promptHistory,
       stats: packet.stats,
       drives,
     });
 
     if (preview) {
-      // 预览会进设置页/截图：会话令牌必须脱敏，不能跟着提示词一起露出来。
-      const safePrompt = token ? prompt.split(token).join('********') : prompt;
       return {
         ok: true,
         preview: true,
         key,
-        prompt: safePrompt,
+        prompt,
         materials,
         selected: selection.purpose,
         candidates: selection.candidates,
         stats: packet.stats,
         goals: formed.goals,
         // 预览不写回 state，但要把「如果真跑会形成哪些目标」展示出来。
-        state: summarizePurposeState({ ...purposeState, goals: formed.goals, observations: formed.observations }, { config: cfg.purpose, now }),
+        state: summarizePurposeState({ ...projected, pending, goals: formed.goals, observations: formed.observations }, { config: cfg.purpose, now }),
       };
     }
 
-    const runId = `${now}-${Math.random().toString(36).slice(2, 8)}`;
-    purposeRun = {
+    if (scheduled && purposeCarrierNow(true) === 'pet') return { ok: false, reason: 'carrier-changed' };
+    if (!purposeDispatchAllowed({key, planned, allowDisabled})) return { ok:false, reason:'purpose-source-changed' };
+    if (!dshReady) return { ok:false, reason:'purpose-deferred' };
+    const attempt = createPurposeAttempt();
+    const runId = attempt.id;
+    markPurposeDelivered(purposeState, { now, planned });
+    purposeState.nextFireAt = 0;
+    if (!savePurposeState(attempt)) return { ok: false, reason: 'purpose-state-unavailable' };
+    const run = purposeRun = {
       runId,
+      origin: screenTriggered ? 'screen' : force ? 'manual' : 'scheduled',
+      snapshot: purposeSnapshot,
       at: now,
       key,
       sessionId: '',
-      planned: selection.purpose,
+      planned,
+      allowDisabled,
       sentTexts: [],
+      deliveryReceipts: new Map(),
+      receiptUnconfirmed: false,
       timer: null,
     };
-    markPurposeDelivered(purposeState, { now, planned: selection.purpose });
-    purposeState.nextFireAt = 0; // 等回合回执再排下一枪
-    savePurposeState();
     try {
-      st.wakeTimes = Array.isArray(st.wakeTimes) ? st.wakeTimes : [];
-      st.wakeTimes.push(now);
-      if (st.wakeTimes.length > 200) st.wakeTimes = st.wakeTimes.slice(-200);
-      st.lastWakeReason = 'purpose';
-      saveSocialV2State();
-      const result = await deliverPrompt(key, prompt);
-      if (!result || result.ok !== true) throw new Error(result?.error || '投递被拒绝');
-      purposeRun.sessionId = String(result.sessionId || '');
-      if (!purposeRun.sessionId) {
+      const result = await deliverPrompt(key, prompt, { purposeRunId:runId });
+      if (!result || result.ok !== true) throw Object.assign(new Error(result?.error || '投递被拒绝'), { reason:result?.reason });
+      if (!run.sessionId || result.sessionId !== run.sessionId) {
         // 没有 sessionId 就没法可靠收回合回执；按投递失败处理，下一轮重试。
         throw new Error('投递成功但没有拿到 sessionId');
       }
-      const run = purposeRun;
-      run.timer = setTimeout(() => {
+      if (purposeRun === run) run.timer = setTimeout(() => {
         if (!purposeRun || purposeRun.runId !== runId) return;
         const stuck = purposeRun;
         purposeRun = null;
-        const outcome = stuck.sentTexts.length > 0 ? 'sent' : 'failed';
+        const refused = settlePurposeGoalRefusal(stuck);
+        const outcome = stuck.sentTexts.length > 0 ? 'sent' : stuck.receiptUnconfirmed ? 'unconfirmed' : refused ? 'interrupted' : 'failed';
         applyPurposeOutcome(purposeState, {
           now: Date.now(), config: cfg.purpose, outcome, text: stuck.sentTexts[0] || '', planned: stuck.planned,
+          carrier: 'qq', origin: stuck.origin,
+          deliveryReceipts: [...stuck.deliveryReceipts.values()],
         });
-        savePurposeState();
+        settlePurposeRun(stuck);
         log(`[目的] 回合 20 分钟没有回执，按 ${outcome} 收尾`);
       }, 20 * 60 * 1000);
-      run.timer.unref?.();
-      log(`[目的] 已投递（${selection.purpose.kind}）：${selection.purpose.text.slice(0, 60)} — 等回合回执`);
+      run.timer?.unref?.();
+      const current = purposeDispatchAllowed(run);
+      log(current ? `[目的] 已投递（${selection.purpose.kind}）：${selection.purpose.text.slice(0, 60)}` : '[目的] 已投递，来源随后变化');
       return {
         ok: true,
         delivered: true,
         runId,
         key,
-        selected: selection.purpose,
-        state: summarizePurposeState(purposeState, { config: cfg.purpose, now }),
+        ...(current ? {selected:selection.purpose} : {}),
+        state: summarizePurposeState(projectPurposeState(purposeState, currentPurposeSourceAccess()), { config: cfg.purpose, now }),
       };
     } catch (error) {
+      // A complete turn is stronger evidence than a late transport error.
+      if (purposeRun !== run) return {ok:true, delivered:true, runId, key};
       purposeRun = null;
       // 投递都没成功 = 模型回合没跑，不应吃掉今天的次数。
       purposeState.countToday = Math.max(0, Number(purposeState.countToday || 0) - 1);
@@ -14473,12 +15179,14 @@ async function main() {
         now: Date.now(),
         config: cfg.purpose,
         outcome: 'delivery-failed',
+        carrier: 'qq',
+        origin: run.origin,
         text: '',
-        planned: selection.purpose,
+        planned,
       });
-      savePurposeState();
+      settlePurposeRun(run);
       log(`[目的] 投递失败：${error?.message ?? error}（${Math.round(cfg.purpose.retryMs / 60000)} 分钟后重试）`);
-      return { ok: false, reason: 'delivery-failed', error: String(error?.message ?? error) };
+      return { ok: false, reason: error?.reason || 'delivery-failed', error: String(error?.message ?? error) };
     }
   }
 
@@ -14497,12 +15205,13 @@ async function main() {
 
   async function purposeTick() {
     if (purposeEvaluating || purposeRun || purposeWarming) return;
+    if (!persistPurposeSettlement()) return;
     // 载体切到桌宠后，桥接不再自动出发（手动「立即试一次」/ 桌宠离线回落仍可走 runPurpose）。
     if (purposeCarrierNow() === 'pet') return;
     // 桌宠专注模式：连 QQ 载体的自动主动搭话也一起停，避免用户开着专注还被私聊。
     if (petFocusEnabled()) { logPetFocusSkip(); return; }
     try {
-      await runPurpose({});
+      await runPurpose({ scheduled: true });
     } catch (error) {
       log(`[目的] tick 异常：${error?.message ?? error}`);
     }
@@ -14514,12 +15223,13 @@ async function main() {
    * 而不是等 30 分钟后的第一枪。
    */
   async function warmPurposeState() {
-    if (purposeWarming) return;
+    if (purposeWarming || purposeEvaluating || purposeRun || !persistPurposeSettlement()) return;
     if (currentMode !== 'reserved2') return;
     if (purposeCarrierNow() === 'pet') return;
     if (petFocusEnabled()) return;
     const owner = purposeOwnerId();
     if (!owner) return;
+    if (!reloadPurposeState() || isPurposeAttemptActive(purposeSnapshot)) return;
     purposeWarming = true;
     try {
       const key = `private:${owner}`;
@@ -14528,8 +15238,7 @@ async function main() {
       const ctx = preparePurposeContext(now, st);
       purposeState.drives = ctx.drives;
       purposeState.drivesAt = ctx.derived.drivesAt;
-      purposeState.goals = ctx.formed.goals;
-      purposeState.observations = ctx.formed.observations;
+      updatePurposeDerivedState(purposeState, ctx.formed, ctx.access);
       purposeState.lastMaterialCount = ctx.materials.length;
       // 预热时也算一次候选（不投递），让设置页的「素材→观察→目标→候选」链路是完整的。
       const roleName = String(readRoleState().role || '');
@@ -14539,14 +15248,14 @@ async function main() {
         roleName,
         config: cfg.purpose,
         drives: ctx.drives,
-        history: purposeState.history,
+        history:ctx.history,
         lastMasterAt: Number(st.lastIncomingAt) || 0,
       });
       const selection = selectPurpose({
         seeds,
         goals: ctx.formed.goals,
         pending: ctx.pending,
-        history: purposeState.history,
+        history:ctx.history,
         config: cfg.purpose,
         drives: ctx.drives,
         now,
@@ -14562,8 +15271,6 @@ async function main() {
 
   function startPurposeLoop() {
     if (purposeTimer) return;
-    ensurePurposeSchedule(purposeState, { now: Date.now(), config: cfg.purpose });
-    savePurposeState();
     purposeTimer = setInterval(() => { void purposeTick(); }, 60 * 1000);
     purposeTimer.unref?.();
     log(`[目的] 已启动：每 60 秒检查一次；下次 ${purposeState.nextFireAt ? new Date(purposeState.nextFireAt).toLocaleString() : '未排定'}`);
@@ -14573,35 +15280,59 @@ async function main() {
     setTimeout(() => { void purposeTick(); }, 8000).unref?.();
   }
 
-  /** 她真的往主人私聊发了消息（所有发送端点最终都会记到这里）。 */
-  function notePurposeOutbound(key, messages) {
-    if (!purposeRun || purposeRun.key !== key) return;
-    for (const message of Array.isArray(messages) ? messages : []) {
-      // sendMessagesV2 2026-11-08 起传 {text, messageId}；老调用方仍可能传字符串。
-      const text = String(typeof message === 'string' ? message : (message?.text ?? '')).trim();
-      if (text) purposeRun.sentTexts.push(text.slice(0, 200));
+  function activePurposeSendId(key) {
+    const run = purposeRun;
+    if (!run || run.key !== key || !run.sessionId || run.sessionId !== state.sessions[key]) return null;
+    return activeTurnTriggers.get(run.sessionId)?.purposeRunId === run.runId ? run.runId : null;
+  }
+
+  /** 发送开始时记住的目的回合必须和收到平台回执时是同一个尝试。 */
+  function notePurposeOutbound(runId, messageId, body, medium) {
+    if (!purposeRun || purposeRun.runId !== runId) return;
+    if (!/^-?[1-9]\d*$/u.test(String(messageId ?? ''))) {
+      purposeRun.receiptUnconfirmed = true;
+      return;
+    }
+    const display = redactKnownTokensOnly(String(body || (medium === 'image' ? '[图片]' : ''))).trim();
+    purposeRun.sentTexts.push(display.slice(0,200) || '[已发出]');
+    const ref = qqWithdrawalSource(purposeRun.key,messageId);
+    if (ref && purposeRun.deliveryReceipts.size < 8 && !purposeRun.deliveryReceipts.has(ref)) {
+      purposeRun.deliveryReceipts.set(ref,{ref:'qq|'+ref,at:Date.now()});
+      const snapshot = purposeRun.snapshot;
+      if (snapshot.attempt?.dispatch?.goalId && snapshot.attempt.id === runId) {
+        try {
+          const attempt = {...snapshot.attempt,deliveryReceipts:[...purposeRun.deliveryReceipts.values()]};
+          purposeRun.snapshot = purposeSnapshot = writePurposeStateSnapshot(snapshot,purposeState,{attempt});
+        } catch (error) {
+          log('[目的] 本轮已发回执暂留内存：'+(error?.message ?? error));
+        }
+      }
     }
   }
 
   /** 回合结束：解析内部备忘、记 sent/silent/failed，并排下一枪。 */
-  function notePurposeTurnEnded(sessionId, ended, sendToolSucceeded) {
-    if (!purposeRun || !sessionId || purposeRun.sessionId !== sessionId) return;
+  function notePurposeTurnEnded(sessionId, ended, sendToolSucceeded, turnPurposeId) {
+    if (!purposeRun || !sessionId || purposeRun.sessionId !== sessionId || purposeRun.runId !== turnPurposeId) return;
     const run = purposeRun;
     purposeRun = null;
     if (run.timer) clearTimeout(run.timer);
-    const delivered = Boolean(sendToolSucceeded) || run.sentTexts.length > 0;
     const completed = ended?.reason?.kind === 'completed';
-    const outcome = delivered ? 'sent' : (completed ? 'silent' : 'failed');
-    const memo = parsePurposeMemo(ended?.text ?? '');
+    const refused = settlePurposeGoalRefusal(run);
+    const outcome = run.sentTexts.length > 0 ? 'sent'
+      : (run.receiptUnconfirmed || sendToolSucceeded) ? 'unconfirmed' : refused ? 'interrupted' : completed ? 'silent' : 'failed';
+    const memo = !refused && purposeDispatchAllowed(run) ? parsePurposeMemo(ended?.text ?? '') : null;
     applyPurposeOutcome(purposeState, {
       now: Date.now(),
       config: cfg.purpose,
       outcome,
+      carrier: 'qq',
+      origin: run.origin,
+      deliveryReceipts: [...run.deliveryReceipts.values()],
       text: run.sentTexts[0] || '',
       memo,
       planned: run.planned,
     });
-    savePurposeState();
+    settlePurposeRun(run);
     const tail = outcome === 'sent' ? `（${run.sentTexts[0]?.slice(0, 40) || '已发送'}）` : '';
     log(`[目的] 回合结束：${outcome}${tail}${memo?.purpose ? ` · ${memo.purpose.slice(0, 50)}` : ''}`);
   }
@@ -14913,18 +15644,80 @@ async function main() {
     log(`[早安] 已排定（${modeLabel}）：每天 ${hhmm} → ${conf.uin}（下次 ${new Date(plan.fireAt).toLocaleString()}）`);
   }
 
+  function queuePromptTrigger(sessionId, record) {
+    const queue = pendingTurnTriggers.get(sessionId) ?? [];
+    queue.push(record);
+    while (queue.length > 20) queue.shift();
+    pendingTurnTriggers.set(sessionId,queue);
+    writeTurnTriggerState();
+  }
+
+  async function recoverNativePrequeue(key, pending) {
+    const {sessionId,requestId,content} = pending;
+    if (pending.invalid) return 'pending';
+    const current = socialV2.conversations.get(canonicalV2Key(key));
+    if (nativePrequeueOutbox.superseded(pending,state.sessions[key],current?.agentToken)) {
+      return nativePrequeueOutbox.invalidate(pending) ? 'retired' : 'pending';
+    }
+    if (!dshReady || !isCurrentSession(key,sessionId) ||
+        !isAuthenticatedQqWake(STATE_DIR,key,content[0].text,sessionId)) return 'pending';
+    if (pendingQqWakeNeedsProjection(key,content[0].text)) {
+      return nativePrequeueOutbox.invalidate(pending) ? 'retired' : 'pending';
+    }
+    const endpoint = qqNativePrequeueUrl(api);
+    if (!endpoint) return 'pending';
+    const active = activeTurnTriggers.get(sessionId);
+    const queuedTriggers = pendingTurnTriggers.get(sessionId) ?? [];
+    let reissue;
+    if (![active,...queuedTriggers].some(record=>record?.nativeToolAdmission?.requestId === requestId)) {
+      // A duplicate intake may emit no turn. Keep its proof outside the attribution FIFO.
+      reissue = {key,wakeReason:pending.reason,updatedAt:Date.now(),nativeToolAdmission:{requestId,wakeId:qqWakeId(content[0].text)}};
+      nativePrequeueReissues.set(sessionId,reissue);
+      writeTurnTriggerState();
+    }
+    try {
+      if (await submitQqNativePrequeue(api,endpoint,pending) !== 'accepted') return 'pending';
+      return nativePrequeueOutbox.settle(pending,true) ? 'accepted' : 'pending';
+    } finally {
+      if (reissue && nativePrequeueReissues.get(sessionId) === reissue) {
+        nativePrequeueReissues.delete(sessionId);
+        writeTurnTriggerState();
+      }
+    }
+  }
+
   // 实际的 DSH prompt 投递（不再直接对外暴露，统一走 promptQueues 串行队列）。
   async function deliverPromptNow(key, promptText, opts = {}) {
     if (!isSessionAllowedInCurrentMode(key)) throw new Error(`当前模式不允许会话 ${key}`);
+    const purposeId = opts.purposeRunId;
+    const purposeBlocked = () => purposeId &&
+      (purposeRun?.runId !== purposeId || purposeRun.key !== key || !purposeDispatchAllowed(purposeRun));
+    const purposeRejected = () => ({ok:false, reason:'purpose-source-changed', error:'主动搭话所依据的记忆已变化'});
+    const purposeDeferred = () => ({ok:false, reason:'purpose-deferred', error:'暂不能接纳主动搭话'});
+    if (purposeBlocked()) return purposeRejected();
     // Recheck queued wakes at dispatch time: no model call while paused/disabled
     // and no reserved2 prompt leaking into an ordinary chat after a mode switch.
     const wakeBlocked = () => opts.wakeReason && (currentMode !== 'reserved2' || socialV2.paused || cfg.socialV2?.enabled === false);
-    const skipWake = () => {
+    const skipWake = (reason) => {
       pendingWakeKeys.delete(key);
       disarmPendingWakeLease(key);
-      return { ok: true, skipped: true };
+      return { ok: true, skipped: true, ...(reason ? {reason} : {}) };
     };
     if (wakeBlocked()) return skipWake();
+    if (opts.wakeReason) {
+      const held = nativePrequeueOutbox.read(key);
+      if (held) {
+        const result = await recoverNativePrequeue(key,held);
+        if (result === 'pending') return {ok:true,queued:true,prequeuePending:true};
+        // An accepted replay proves intake, not reading or delivery. Keep the QQ watermarks.
+        if (opts.nativePrequeueRecovery || !Number.isSafeInteger(opts.wakeSeq) || opts.wakeSeq <= held.wakeSeq) {
+          if (result === 'retired') return skipWake();
+          return {ok:true,sessionId:held.sessionId,prequeueRecovered:true};
+        }
+      } else if (opts.nativePrequeueRecovery || nativePrequeueOutbox.acceptedWake(key,state.sessions[key],opts.wakeSeq)) {
+        return {ok:true,sessionId:state.sessions[key],prequeueRecovered:true};
+      }
+    }
     // 投递前刷新一次受管生活参数：保证本轮排程/提示词/后续判断用最新 revision。
     // 只刷新内存与节流证据（不额外写盘），失败只记日志——生活参数坏了也不能阻断 QQ 投递。
     try {
@@ -14933,6 +15726,7 @@ async function main() {
       log(`[life-settings] 投递前刷新失败（保留上一版内存配置）：${error?.message ?? error}`);
     }
     if (!dshReady) {
+      if (purposeId) return purposeDeferred();
       const items = queued.get(key) ?? [];
       if (items.length >= QUEUE_MAX) {
         items.shift();
@@ -14943,6 +15737,7 @@ async function main() {
       return { ok: true, queued: true };
     }
     if (!await prepareQqContextBeforeDispatch(key,Boolean(opts.wakeReason))) {
+      if (purposeId) return purposeDeferred();
       const error='旧会话达到目标模型上下文预算，正在等待空闲；没有向 DSH 投递';
       if (opts.fromContextQueue || (queued.get(key)?.length ?? 0)>=QUEUE_MAX) return {ok:false,error};
       enqueueForRetry(key,promptText,opts);
@@ -14953,6 +15748,7 @@ async function main() {
       sessionId = await ensureSession(key);
     } catch (error) {
       if (String(error?.message ?? error).includes('会话创建期间已重置')) {
+        if (purposeId) return purposeDeferred();
         enqueueForRetry(key, promptText, opts);
         return { ok: true, retried: true };
       }
@@ -14962,6 +15758,7 @@ async function main() {
     let wakeState;
     let wakeToken;
     let wakeSnapshot;
+    const deferMemory = qqRequestMemoryEnabled(currentQqEngine());
     // 本回合归因记录：无论唤醒还是普通投递都要有一条（没触发者时 trigger=null，fail-closed）。
     let turnTriggerRecord = null;
     if (opts.wakeReason) {
@@ -14972,14 +15769,23 @@ async function main() {
       wakeToken = wakeState.agentToken;
       // 先算快照再拼 prompt：归因记录要用本回合真实喂给模型的输入（wakeSnapshot），
       // 【本回合授权】行也要用同一条记录判定，避免提示词与真实闸门不一致。
-      wakeSnapshot = buildWakeSnapshotV2(key);
+      const liveWake = wakeWithCurrentQqAnchorV2(key,opts.wakeReason,opts.wakeSeq);
+      if (!liveWake) return skipWake('recalled-anchor');
+      opts = {...opts,wakeReason:liveWake.reason,wakeSeq:liveWake.wakeSeq};
+      wakeSnapshot = buildWakeSnapshotV2(key, !deferMemory);
       turnTriggerRecord = buildTriggerRecordV2(key, wakeSnapshot, opts.wakeReason);
-      const wakeAnchor = wakeState.recentMessages.find(m => m.seq === opts.wakeSeq);
-      if (turnTriggerRecord && wakeAnchor && !wakeAnchor.history && !wakeAnchor.isSelf) {
+      const wakeAnchor = liveQqProjection(key)(wakeState.recentMessages.find(m => m.seq === opts.wakeSeq));
+      if (turnTriggerRecord && wakeAnchor && !wakeAnchor.recalled && !wakeAnchor.history && !wakeAnchor.isSelf) {
         // Chat and review metadata. It never grants owner authorization.
         turnTriggerRecord.wakeAnchor = wakeAnchor;
+        const offer = prepareQqGrowthOffer(key, sessionId, opts.wakeReason, wakeAnchor, wakeSnapshot);
+        if (offer) turnTriggerRecord.offeredQqInput = offer;
+        const expression = prepareQqExpression(key, sessionId, offer, wakeAnchor, wakeSnapshot);
+        if (expression) turnTriggerRecord.expression = expression;
+        const correction = prepareQqCorrection(key, sessionId, offer, wakeAnchor, wakeSnapshot);
+        if (correction) turnTriggerRecord.correction = correction;
       }
-      promptPlan = planSessionPrompt(key, sessionId, opts.wakeReason, turnTriggerRecord, wakeSnapshot);
+      promptPlan = planSessionPrompt(key, sessionId, opts.wakeReason, turnTriggerRecord, wakeSnapshot, true, deferMemory);
       promptText = promptPlan.text;
       const focus = formatWakeFocus(opts.wakeReason, turnTriggerRecord?.wakeAnchor, Date.now(), true);
       if (focus) promptText += '\n\n【本次唤醒】'+focus+'。跟当前话头；更早的未读有人重新提起或还在等答时再接。';
@@ -14991,10 +15797,22 @@ async function main() {
           packet.messages = packet.messages.filter(m => !Number.isSafeInteger(m.seq) || m.seq > (state.promptReceipts?.[key]?.throughSeq || 0));
           packet.includedUnreadCount = packet.messages.length;
         }
+        if (turnTriggerRecord && key.startsWith('group:')) {
+          // A delta may omit messages already offered in this same session.
+          // Only count actual current inputs; the recent window is background.
+          const visible = new Set(packet.messages.map(m => m.seq));
+          const seqs = new Set(wakeSnapshot.messages.map(m => m.seq).filter(seq =>
+            Number.isSafeInteger(seq) && (visible.has(seq) || wakeState.modelSeenSeqs?.has(seq))));
+          turnTriggerRecord.wakeBatch = { seqs, accepted:false, replied:false };
+        }
         if (packet.messages.length || packet.recent.length || packet.partial || promptPlan.first) promptText += `\n\n【本次消息快照】\n${JSON.stringify(packet)}\n只确认已处理的 readThroughSeq；partial 时按需补读。`;
-        if (useRecentWindow && isQqDialogueWake(opts.wakeReason)) {
-          const recent = v2ToolEnabled('getRecent') ? buildQqRecentWindowV2(key, wakeState, packet) : [];
-          promptText += '\n\n【近聊窗口（背景）】\n'+JSON.stringify(recent)+'\n近聊只供理解；只处理本次来信，不按近聊推进已读。图片历史用原消息回查。';
+        const attachWindow = useRecentWindow && isQqDialogueWake(opts.wakeReason);
+        const recentWindow = attachWindow && v2ToolEnabled('getRecent') ? buildQqRecentWindowV2(key,wakeState,packet,!deferMemory) : [];
+        if (attachWindow) {
+          promptText += '\n\n【近聊窗口（背景）】\n'+JSON.stringify(recentWindow)+'\n近聊只供理解；只处理本次来信，不按近聊推进已读。图片历史用原消息回查。';
+        }
+        if (promptPlan.memoryInput?.members) {
+          promptPlan.memoryInput.members = [...qqGroupMemberIds([...packet.messages,...packet.recent,...recentWindow])];
         }
         const boundary = closedSegmentHint(key, wakeState, packet.messages);
         if (boundary) promptText += '\n' + boundary;
@@ -15010,12 +15828,16 @@ async function main() {
     } else {
       // 非唤醒投递（后台提醒/摘要/早安等）：没有快照，退到会话 recentMessages 里最新一条非 self。
       turnTriggerRecord = buildTriggerRecordV2(key, null, '');
+      if (purposeId) {
+        if (!turnTriggerRecord) return purposeDeferred();
+        turnTriggerRecord.purposeRunId = purposeId;
+      }
     }
-    if (!opts.wakeReason && currentMode === 'reserved2') {
-      promptPlan = planSessionPrompt(key, sessionId,'system',turnTriggerRecord,null);
+    if (!purposeId && !opts.wakeReason && currentMode === 'reserved2') {
+      promptPlan = planSessionPrompt(key, sessionId, 'system', turnTriggerRecord, null, true, deferMemory);
       promptText = promptPlan.text + '\n\n' + promptText;
     }
-    const submittedText = promptPlan ? promptText : withAlignmentContext(key, withSlangContext(promptText));
+    const submittedText = purposeId ? '' : (promptPlan ? promptText : withAlignmentContext(key, withSlangContext(promptText,key)));
     let content = [{ type: 'text', text: submittedText }];
     if (Array.isArray(opts.media) && opts.media.length > 0) {
       const imageParts = await resolveMediaList(opts.media);
@@ -15023,18 +15845,99 @@ async function main() {
     }
     // 媒体解析成功后再标记退场，避免解析异常时残留退场标记。
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
-    if (promptPlan?.checkpoint && wakeState?.agentToken === wakeToken) {
+    if (opts.wakeReason && pendingQqWakeNeedsProjection(key,submittedText)) {
+      // Start over from current rows after an asynchronous media read, before signing an offer.
+      if (opts.liveRecallReplanned) return {ok:false,error:'投递期间 QQ 消息再次撤回，本次未发送'};
+      return deliverPromptNow(key,promptText,{...opts,liveRecallReplanned:true});
+    }
+    let checkpoint = promptPlan?.checkpoint;
+    let requestId;
+    let unsealedPrompt;
+    let purposeDispatch;
+    if (purposeId) {
+      if (purposeBlocked()) return purposeRejected();
+      const engine = currentQqEngine();
+      const role = readCurrentCharacter({fresh:true});
+      if (!QQ_SCOPED_ENGINES.includes(engine) || (role?.dir && path.resolve(role.dir) !== path.dirname(PURPOSE_FILE))) {
+        return purposeDeferred();
+      }
+      requestId = crypto.randomUUID();
+      purposeDispatch = createQqPurposeDispatch({role, key, sid:sessionId, requestId, runId:purposeId,
+        goalId:purposeRun.planned.goalId,
+        sourceRefs:purposeRun.planned.sourceRefs, text:promptText, now:Date.now(), allowDisabled:purposeRun.allowDisabled});
+      if (!purposeDispatch) return purposeDeferred();
+      const signed = sealQqWake({dir:STATE_DIR,write:atomicWriteJson,key,sid:sessionId,
+        token:getSocialV2State(key).agentToken,profile:{fixed:'',values:{}},text:qqPurposeWakeText(purposeDispatch)});
+      const wakeId = qqWakeId(signed);
+      if (!wakeId) return purposeDeferred();
+      content = [{type:'text',text:signed}];
+      if (engine === 'deepseek') turnTriggerRecord.nativeToolAdmission = {requestId,wakeId};
+    }
+    if (promptPlan) {
+      const engine = currentQqEngine();
+      const expression = turnTriggerRecord?.expression;
+      if (expression) {
+        const role = activeExpressionRole();
+        const trial = role && selectExpressionTrial(MEMORY_CARD_PATHS.dir, role, expression);
+        if (trial && role.id === expression.role.id && role.epoch === expression.role.epoch &&
+            expression.native === (engine === 'deepseek')) expression.trial = trial;
+        else delete turnTriggerRecord.expression;
+      }
+      // Render native trials only after the host has claimed this signed wake.
+      const observationPeer = turnTriggerRecord?.offeredQqInput?.peer;
+      content[0].text = withCurrentQqGrowth(content[0].text, key, engine === 'deepseek' ? undefined : turnTriggerRecord?.expression, promptPlan.receipt, observationPeer);
+      const role = signedQqScopeRole(engine);
+      if (role) {
+        const nativeRequestId = engine === 'deepseek' ? crypto.randomUUID() : undefined;
+        const scoped = addQqGrowthScope(content[0].text, {
+          key, role, nativeRequestId,
+          memoryInput:promptPlan.memoryInput,
+          terms:promptPlan.terms,
+          expression:turnTriggerRecord?.expression,
+          correction:nativeRequestId ? undefined : turnTriggerRecord?.correction,
+          observationPeer,
+        });
+        if (scoped !== content[0].text) {
+          unsealedPrompt = stripQqGrowthContext(content[0].text);
+          requestId = nativeRequestId;
+          content[0].text = scoped;
+          checkpoint ??= promptPlan.growthCheckpoint ?? {fixed:'',values:{}};
+          wakeState ??= getSocialV2State(key);
+          wakeToken ??= wakeState.agentToken;
+        }
+      }
+    }
+    if (checkpoint && wakeState?.agentToken === wakeToken) {
       content[0] = {...content[0],text:sealQqWake({dir:STATE_DIR,write:atomicWriteJson,key,sid:sessionId,
-        token:wakeToken,profile:promptPlan.checkpoint,text:content[0].text})};
+        token:wakeToken,profile:checkpoint,text:content[0].text})};
+      if (turnTriggerRecord?.expression) turnTriggerRecord.expression.wakeId = qqWakeId(content[0].text);
+    }
+    if (unsealedPrompt !== undefined && !qqWakeId(content[0].text)) {
+      content[0] = {...content[0],text:unsealedPrompt};
+      requestId = undefined;
+    }
+    const dialogueWakeId = requestId && isQqDialogueWake(opts.wakeReason) && qqWakeId(content[0].text);
+    const prequeueEndpoint = dialogueWakeId && turnTriggerRecord && content.length === 1 ? qqNativePrequeueUrl(api) : null;
+    let cleanPending;
+    if (prequeueEndpoint) {
+      const cleanText = stripWakeSeal(content[0].text).split('\n').filter(line =>
+        !/^【(?:(?:当前)?会话令牌(?:更新)?|生活参数工具令牌)】/u.test(line) || !line.includes(wakeToken))
+        .join('\n').replaceAll(wakeToken,'********');
+      const marked = markQqNativePrequeue(cleanText);
+      const signed = sealQqWake({dir:STATE_DIR,write:atomicWriteJson,key,sid:sessionId,
+        token:wakeToken,profile:checkpoint,text:marked});
+      if (!qqWakeId(signed)) return {ok:false,error:'无法签发无令牌来信'};
+      cleanPending = nativePrequeueOutbox.stage({key,sessionId,requestId,reason:opts.wakeReason,
+        wakeSeq:Number.isSafeInteger(opts.wakeSeq) ? opts.wakeSeq : 0,content:[{type:'text',text:signed}]},wakeToken);
+      if (!cleanPending) return {ok:false,error:'无法安全保存待投递的无令牌来信'};
+      if (turnTriggerRecord?.expression) turnTriggerRecord.expression.wakeId = qqWakeId(signed);
     }
     // 归因入队：必须在 api.sessions.prompt 之前写盘 —— DSH 的 turn/start 之后马上就可能
     // tool/call，插件要保证在第一次工具调用前能读到这条记录。写失败只 log（插件 fail-closed）。
     if (turnTriggerRecord) {
-      const queue = pendingTurnTriggers.get(sessionId) ?? [];
-      queue.push(turnTriggerRecord);
-      while (queue.length > 20) queue.shift();
-      pendingTurnTriggers.set(sessionId, queue);
-      writeTurnTriggerState();
+      const wakeId = cleanPending ? qqWakeId(cleanPending.content[0].text) : dialogueWakeId;
+      if (wakeId) turnTriggerRecord.nativeToolAdmission = {requestId,wakeId};
+      queuePromptTrigger(sessionId,turnTriggerRecord);
     }
     if (opts.farewell) social.exitingSessions.add(sessionId);
     const discardTrigger = () => {
@@ -15047,7 +15950,47 @@ async function main() {
     };
     let accepted;
     try {
-      accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content });
+      if (purposeBlocked()) { discardTrigger(); return purposeRejected(); }
+      if (purposeId && !dshReady) { discardTrigger(); return purposeDeferred(); }
+      if (purposeId) {
+        if (purposeSnapshot?.attempt?.id !== purposeId || !savePurposeState({...purposeSnapshot.attempt,dispatch:purposeDispatch})) {
+          discardTrigger();
+          return purposeDeferred();
+        }
+        purposeRun.snapshot = purposeSnapshot;
+        purposeRun.sessionId = sessionId;
+        const st = getSocialV2State(key);
+        st.wakeTimes = [...(Array.isArray(st.wakeTimes) ? st.wakeTimes : []), purposeRun.at].slice(-200);
+        st.lastWakeReason = 'purpose';
+        saveSocialV2State();
+      }
+      if (cleanPending) {
+        let result = await submitQqNativePrequeue(api,prequeueEndpoint,cleanPending);
+        if (result === 'uncertain') {
+          if (wakeBlocked() || !isCurrentSession(key,sessionId) || wakeState?.agentToken !== wakeToken ||
+              await submitQqNativePrequeue(api,prequeueEndpoint,cleanPending) !== 'accepted') {
+            return {ok:true,queued:true,prequeuePending:true};
+          }
+          result = 'accepted';
+        }
+        if (result === 'accepted') accepted = {result:{ok:true,value:{}}};
+        else {
+          nativePrequeueOutbox.settle(cleanPending);
+          cleanPending = null;
+          if (result === 'not_admitted') {
+            accepted = {result:{ok:false,error:{code:result,message:'宿主拒绝接纳无令牌来信'}}};
+          } else {
+            if (wakeBlocked() || !isCurrentSession(key,sessionId) || wakeState?.agentToken !== wakeToken) {
+              discardTrigger();
+              return skipWake();
+            }
+            turnTriggerRecord.nativeToolAdmission = {requestId,wakeId:dialogueWakeId};
+            if (turnTriggerRecord.expression) turnTriggerRecord.expression.wakeId = dialogueWakeId;
+            writeTurnTriggerState();
+          }
+        }
+      }
+      if (!accepted) accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content, ...(requestId ? { requestId } : {}) });
     } catch (error) {
       discardTrigger();
       if (opts.farewell) social.exitingSessions.delete(sessionId);
@@ -15060,9 +16003,15 @@ async function main() {
       const safeErrText = await reportAgentFailure(key, '消息未被接受', errText, opts);
       return { ok: false, error: safeErrText };
     }
+    if (turnTriggerRecord?.offeredQqInput) turnTriggerRecord.offeredQqInput.accepted = true;
+    if (turnTriggerRecord?.expression) commitQqExpression(turnTriggerRecord.expression);
+    if (turnTriggerRecord?.correction) commitQqCorrectionDelivery(turnTriggerRecord.correction);
     if (promptPlan && isCurrentSession(key, sessionId) && (!wakeState ||
         (socialV2.conversations.get(canonicalV2Key(key)) === wakeState && wakeState.agentToken === wakeToken))) {
       state.promptReceipts ??= {};
+      if (unifiedMemoryFlags().memoryCardEnabled) {
+        try { memoryUses.accepted(key,recallTurn(sessionId,turnTriggerRecord),promptPlan.text); } catch {}
+      }
       const last = promptPlan.first ? 0 : state.promptReceipts[key]?.throughSeq || 0;
       state.promptReceipts[key] = {...promptPlan.receipt,throughSeq:Math.max(last,wakeSnapshot?.readThroughSeq || 0)};
       try { saveState(); } catch { log('[会话提示] 状态写盘失败，重启后可能重发总提示'); }
@@ -15078,6 +16027,10 @@ async function main() {
         saveSocialV2State();
       }
       noteModelMessagesV2(wakeState, [...wakeSnapshot.messages, ...wakeSnapshot.recent]);
+      if (turnTriggerRecord?.wakeBatch) {
+        turnTriggerRecord.wakeBatch.accepted = true;
+        consumeRepliedWakes(key, turnTriggerRecord.wakeBatch);
+      }
     }
     if (accepted.result.value.command?.text && !opts.silent && currentMode !== 'reserved2') {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
@@ -15085,6 +16038,7 @@ async function main() {
     } else if (accepted.result.value.command?.text && opts.silent && opts.farewell) {
       social.exitingSessions.delete(sessionId);
     }
+    if (cleanPending) nativePrequeueOutbox.settle(cleanPending,true);
     // sessionId 给「目的机制」收回合回执用；其它调用方只读 ok，加字段不改变语义。
     return { ok: true, sessionId };
   }
@@ -15378,6 +16332,9 @@ async function main() {
   function adminPromptLine(compact = false) {
     return adminPromptBlock('qq', adminIdentity(), { compact });
   }
+  function fixedQqAdminRule() {
+    return adminPromptLine(true).replace(/（称呼「([^」\r\n]+)」）/u, '（优先采用当前约定的称呼，未约定时称呼「$1」）');
+  }
   function ownerMessageTag() {
     return adminMarker(adminIdentity());
   }
@@ -15420,18 +16377,11 @@ async function main() {
   //   · 记录级 audience 标记 [仅私聊可见]/[仅群可见] 由记忆卡渲染侧写入；
   //   · socialV2.memoryScene.groupExcludePrivate=true 时，群聊连 [私聊] 记录也一起过滤
   //     （硬开关，默认关 = 记忆共同）。
-  let memoryCardPromptCache = { key: '', text: '' };
+  const readMemoryCardPrompt = createMemoryCardPromptReader();
   function memoryCardPromptRaw() {
-    try {
-      const stat = fs.statSync(MEMORY_CARD_PATHS.promptQq);
-      const key = `${stat.mtimeMs}:${stat.size}`;
-      if (memoryCardPromptCache.key === key) return memoryCardPromptCache.text;
-      const text = stripEpisodeSections(fs.readFileSync(MEMORY_CARD_PATHS.promptQq, 'utf8'));
-      memoryCardPromptCache = { key, text };
-      return text;
-    } catch {
-      return '';
-    }
+    const flags = unifiedMemoryFlags();
+    if (!flags.memoryCardEnabled) return '';
+    return stripEpisodeSections(readMemoryCardPrompt(MEMORY_CARD_PATHS, 'qq', flags.cardConfig));
   }
   function memoryCardPromptBlock(key = '') {
     const text = memoryCardPromptRaw();
@@ -15444,6 +16394,7 @@ async function main() {
   }
 
   const recallEpisode = createEpisodeRecall(MEMORY_CARD_PATHS);
+  const memoryUses = createMemoryUseTracker(MEMORY_CARD_PATHS);
 
   /**
    * 羽的「现场修正」注入块（2026-10-29 主人要求：回复后顺口说哪里要改）。
@@ -15474,11 +16425,17 @@ async function main() {
     }
   }
   const conversationMemory = createConversationMemory(MEMORY_CARD_PATHS.dir);
-  function groupMessageView(key, msg) {
-    if (!key.startsWith('group:') || !msg || msg.isSelf) return msg;
+  function groupMessageView(key, msg, includeAddress = true) {
+    if (!key.startsWith('group:') || !msg || msg.recalled) return msg;
+    if (!includeAddress && (Object.hasOwn(msg,'addressAs') || Object.hasOwn(msg,'nicknameNote'))) {
+      msg = {...msg};
+      delete msg.addressAs;
+      delete msg.nicknameNote;
+    }
+    if (msg.isSelf) return msg;
     const owner = cfg.ownerQQ != null && String(msg.userId) === String(cfg.ownerQQ);
-    const contact = (unifiedMemoryFlags().memoryCardEnabled && conversationMemory.member(key,msg.userId))
-      || (owner && {names:[adminDisplayName(adminIdentity())]});
+    const contact = includeAddress && ((unifiedMemoryFlags().memoryCardEnabled && conversationMemory.member(key,msg.userId))
+      || (owner && {names:[adminDisplayName(adminIdentity())]}));
     const usage = cfg.slang?.enabled === false || !v2ToolEnabled('slangQuery') ? [] : conversationMemory.groupTerms(key,msg.plain || msg.text);
     return contact || usage.length ? {...msg, ...(contact ? {addressAs:contact.names, ...(contact.note ? {nicknameNote:contact.note} : {})} : {}),
       ...(usage.length ? {groupUsage:usage} : {})} : msg;
@@ -15489,21 +16446,26 @@ async function main() {
     try { return conversationMemory.view(key, cfg.ownerQQ, query, notes); }
     catch { return { address: '', lines: [], notes }; }
   }
-  function formatConversationView({ notes, lines }) {
-    return [notes.length ? '【说话习惯】\n' + notes.join('\n') : '',
-      lines.length ? '【当前约定与待续话题】\n' + lines.join('\n') : ''].filter(Boolean).join('\n');
-  }
   function styleNotesBlock(key = '', query = '') {
-    return formatConversationView(conversationView(key, query));
+    return formatQqConversationView(conversationView(key, query));
+  }
+  function qqGrowthView(key, expression, observationPeer) {
+    if (!unifiedMemoryFlags().memoryCardEnabled) return '';
+    return growthBlock(MEMORY_CARD_PATHS.dir, key, {...expression,observationPeer});
+  }
+  function withCurrentQqGrowth(text, key, expression, receipt, observationPeer) {
+    const growth = qqGrowthView(key, expression, observationPeer);
+    const trial = expression?.trial?.text || '';
+    receipt.growthWasUsed = Boolean(receipt.growthWasUsed || growth || trial);
+    return receipt.growthWasUsed ? text + '\n\n' + formatQqGrowthContext(growth, trial) : text;
   }
   function memoryContextForTurn(key, messages = [], query) {
-    const incoming = messages.filter(m => m && !m.isSelf);
+    const incoming = messages.map(liveQqProjection(key)).filter(m => m && !m.isSelf && !m.recalled);
     const latest = incoming.at(-1);
     const text = query ?? latest?.plain ?? latest?.text ?? '';
     const view = conversationView(key, text);
     const recall = unifiedMemoryFlags().memoryCardEnabled ? recallEpisode.inspect(key, text, incoming) : null;
-    return { address:view.address, styleNotes:formatConversationView(view), episode:recall?.text || (recall?.explicit && ['no-readable-evidence','no-match','no-topic'].includes(recall.reason)
-        ? '【回忆依据】这里没找到相关片段。想核实可以用 qq_recall，仍没有把握就直说记不清。' : ''),
+    return { address:view.address, styleNotes:formatQqConversationView(view), episode:formatQqEpisodeRecall(recall),
       evidence:[...(view.evidence || []), ...(recall?.hits || []).map(h => h.evidence)] };
   }
 
@@ -15666,7 +16628,7 @@ async function main() {
     log(`[搭话] 已启动：每群每小时最多一次主动 @（至少 ${cfg.chat?.proactive?.minMessages ?? 10} 条上下文）`);
   }
 
-  // ── 记忆叙事（把散记录压成「我们一起经历过的」）─────────────────────────
+  // ── 记忆叙事（合并同场发言，保留说话人和已确认行动）───────────────────
   // 分工：桥接是常驻进程，负责调模型压记忆、写 memory-card-narrative.json；
   // 插件（DSH 宿主）是唯一写记忆卡的人，渲染 prompt 时读这个文件。
   // 所以这里不需要碰记忆卡本体，也不怕 DSH 重启丢状态。
@@ -15720,7 +16682,7 @@ async function main() {
           memoryDir: MEMORY_CARD_PATHS.dir,
           root: ROOT,
           config: nc,
-          // 她自己的 QQ 昵称/角色名：叙事时要把这些 speaker 认成「我」。
+          // 用显示名避开同名歧义，发言归属由记忆卡记录的角色字段决定。
           selfNames: [selfDisplayName, readRoleState()?.role].filter(Boolean),
           log: (message) => log(message)
         });
@@ -16070,6 +17032,7 @@ async function main() {
   async function resolveReplyInfo(kind, convId, messageId, selfId = null) {
     pruneReplyInfoCache();
     const cacheKey = `${kind}:${String(convId)}:${String(messageId)}`;
+    if (recalledMemoryQuote(`${kind}:${convId}`,String(messageId))) return null;
     const hit = replyInfoCache.get(cacheKey);
     if (hit && Date.now() - hit.ts < (hit.info ? REPLY_INFO_TTL_MS : REPLY_NEGATIVE_TTL_MS)) return hit.info;
     try {
@@ -16080,6 +17043,7 @@ async function main() {
         return null;
       }
       const raw = await bot.getMessage(numericId);
+      if (recalledMemoryQuote(`${kind}:${convId}`,String(messageId))) return null;
       if (!raw) {
         replyInfoCache.set(cacheKey, { info: null, ts: Date.now() });
         return null;
@@ -16144,6 +17108,7 @@ async function main() {
     if (found && found.messageId && String(found.messageId) !== refStr) {
       const realId = String(found.messageId);
       const realInfo = await resolveReplyInfo(kind, convId, realId);
+      if (!realInfo && recalledMemoryQuote(`${kind}:${convId}`,realId)) return null;
       return {
         info: realInfo || {
           sender: String(found.sender || ''),
@@ -16160,6 +17125,7 @@ async function main() {
     if (found && found.messageId) {
       const realId = String(found.messageId);
       const realInfo = await resolveReplyInfo(kind, convId, realId);
+      if (!realInfo && recalledMemoryQuote(`${kind}:${convId}`,realId)) return null;
       return {
         info: realInfo || {
           sender: String(found.sender || ''),
@@ -16187,7 +17153,7 @@ async function main() {
   }
 
   // ── 二代仿真模式（reserved2）唤醒调度 ──────────────────────────────────
-  function appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, messageId, media = [], userId = null, forwardIds = [], atSelf = false, mentionedIds = [], links = [], replyToMessageId = null) {
+  function appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, messageId, media = [], userId = null, forwardIds = [], atSelf = false, mentionedIds = [], links = [], replyToMessageId = null, quotedOther = false, expressionCue = '', correctionQuote = '', quoteSourceIds) {
     const st = getSocialV2State(key);
     const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
     const unreadLimit = Number(cfg.socialV2?.context?.unreadLimit) || 30;
@@ -16237,6 +17203,9 @@ async function main() {
       ...(mentionedIds.length ? { mentionedIds } : {}),
       ...(links.length ? { links } : {}),
       ...(quoteTargetIsSelf && replyToMessageId!=null ? {replyToMessageId:String(replyToMessageId)} : {}),
+      ...(quoteSourceIds?.size ? {quoteSourceIds:[...quoteSourceIds]} : {}),
+      ...(expressionCue ? { expressionCue } : {}),
+      ...(correctionQuote ? { correctionQuote } : {}),
       isOwner: !!isOwner,
       ownerLabel: isOwner ? `${ownerMessageTag()}管理员（ownerQQ ${cfg.ownerQQ ?? ''}）` : '',
       isSelf: false,
@@ -16251,6 +17220,9 @@ async function main() {
     if (unifiedMemoryFlags().memoryCardEnabled) {
       try { conversationMemory.observe(key, msg, cfg.ownerQQ, plainContent ?? textContent); }
       catch { log('[记忆] 无法保存本次约定，保留原文件'); }
+      if (learningEnabled() && !msg.fish) interaction.incoming({key,userId,messageId,text:plainContent ?? '',
+        replyToMessageId,owner:isOwner,direct:atSelf || quoteTargetIsSelf,otherTarget:quotedOther || Boolean(mentionedIds?.length && !atSelf),
+        recent:st.recentMessages,at:msg.time,terms:observedTerms(key,String(plainContent || ''))});
     }
     st.lastUnreadSeq = msg.seq;
     st.lastIncomingAt = Date.now();
@@ -16349,8 +17321,6 @@ async function main() {
       });
     }
     if (st.recentMessages.length > recentLimit) st.recentMessages.splice(0, st.recentMessages.length - recentLimit);
-    // 目的机制：这一发是不是「主动找主人」那一回合里真发出去的；是就记下来，回合结束记 sent。
-    try { notePurposeOutbound(key, list); } catch {}
     // AI 实际发言/参与了，说明这轮选择“继续回复”，沉睡前观察状态作废；下次想睡需重新走 5 分钟等待。
     st.preSleepWaitSatisfiedAt = 0;
     st.preSleepWaitObservedAt = 0;
@@ -16574,7 +17544,7 @@ async function main() {
 
   // Supplement current wake with QQ's canonical look-back, without moving the
   // unread cursor or copying DSH transcript/tool results into the model.
-  function buildQqRecentWindowV2(key, st, packet) {
+  function buildQqRecentWindowV2(key, st, packet, includeAddress = true) {
     const visible = packet ? [...packet.recent, ...packet.messages] : [];
     const identity = m => m?.messageId ? 'm:'+m.messageId
       : Number.isSafeInteger(m?.seq) ? 's:'+m.seq : null;
@@ -16582,12 +17552,13 @@ async function main() {
     const waiting = new Set((st.unread || []).map(identity).filter(Boolean));
     const remaining = Math.max(0, 30-visible.length);
     const rows = [];
+    const project = liveQqProjection(key);
     let chars = 2;
     for (const raw of (st.recentMessages || []).slice(-30).reverse()) {
       if (rows.length >= remaining) break;
       const id = identity(raw);
       if (!id || excluded.has(id) || waiting.has(id)) continue;
-      const m = compactModelMessage(groupMessageView(key,raw));
+      const m = compactModelMessage(groupMessageView(key,project(raw),includeAddress));
       const value = JSON.stringify(m);
       if (chars+value.length+1 > 12000) break;
       rows.push(m);
@@ -16597,18 +17568,13 @@ async function main() {
     return rows.reverse();
   }
 
-  function buildWakeSnapshotV2(key) {
+  function buildWakeSnapshotV2(key, includeAddress = true) {
     const context = cfg.socialV2?.context ?? {};
     if (context.inlineWakeMessages === false || (!v2ToolEnabled('getUnread') && !v2ToolEnabled('getRecent'))) return null;
     // Plan against a local window. Only an accepted delivery can fold the real queue.
     const st = { ...getSocialV2State(key) };
-    const bounded = (name, fallback, min, max) => {
-      const value = Number(context[name] ?? fallback);
-      return Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : fallback;
-    };
-    const maxChars = bounded('wakeMaxChars', 6000, 500, 20000);
-    const maxUnread = bounded('wakeMessageLimit', 12, 1, 100);
-    const maxRecent = bounded('wakeRecentLimit', 4, 0, 20);
+    const project = liveQqProjection(key);
+    const { wakeMaxChars: maxChars, wakeMessageLimit: maxUnread, wakeRecentLimit: maxRecent } = wakeContextLimits(context);
     // 2026-10-26：**从最近往回看**（PITFALLS #76）。
     // 旧版是 `st.unread.slice(0, maxUnread)`（最早的在前）：群里积压一多，被 @ 叫醒时
     // 她先看到的是十几条老消息、最新那条（也就是叫她的那条）反而进不了快照 ——
@@ -16632,36 +17598,29 @@ async function main() {
         toAt: last?.at ?? last?.time ?? null,
       };
     }
-    const packet = { recent: [], messages: [], unreadCount: st.unread.length, includedUnreadCount: 0, readThroughSeq: readThroughSeqV2(st), partial: st.unread.length > 0, folded };
-    const tryAdd = (field, msg) => {
-      const previousThrough = packet.readThroughSeq;
-      packet[field].push(compactModelMessage(groupMessageView(key,msg)));
-      packet.includedUnreadCount = packet.messages.length;
-      packet.readThroughSeq = readThroughSeqV2(st, [...packet.messages, ...packet.recent]);
-      packet.partial = packet.messages.length < st.unread.length;
-      if (JSON.stringify(packet).length <= maxChars) return true;
-      packet[field].pop();
-      packet.includedUnreadCount = packet.messages.length;
-      packet.readThroughSeq = previousThrough;
-      packet.partial = packet.messages.length < st.unread.length;
-      return false;
-    };
-    if (v2ToolEnabled('getUnread')) {
-      // Oldest unread first: a budget cutoff must not silently acknowledge unseen messages.
-      for (const msg of st.unread.slice(0, maxUnread)) if (!tryAdd('messages', msg)) break;
+    const blocks = [];
+    function offer(field, rows, initialBenefit) {
+      for (const [index, msg] of rows.entries()) {
+        const value = compactModelMessage(groupMessageView(key,project(msg),includeAddress));
+        blocks.push({ source: field + ':' + index, prefix: field, field, value,
+          verified: true, cost: JSON.stringify(value).length, benefit: initialBenefit - index });
+      }
     }
+    if (v2ToolEnabled('getUnread')) offer('messages', st.unread.slice(0, maxUnread), 1000);
     if (v2ToolEnabled('getRecent') && maxRecent > 0) {
-      const unread = new Set(st.unread.map((m) => m.seq));
-      // 折叠掉的更早未读不能从这里"绕回来"（它们还留在 recentMessages 里）。
-      // 只补比折叠范围更新的、且不在未读里的消息（= 已经读过的上下文）。
-      const floorSeq = Number.isSafeInteger(folded?.toSeq) ? folded.toSeq : 0;
-      const recent = st.recentMessages
-        .filter((m) => !Number.isSafeInteger(m.seq) || (!unread.has(m.seq) && m.seq > floorSeq))
-        .slice(-maxRecent);
-      for (const msg of recent.reverse()) if (!tryAdd('recent', msg)) break;
-      packet.recent.reverse();
+      const unread = new Set(st.unread.map(m => m.seq));
+      const floor = Number.isSafeInteger(folded?.toSeq) ? folded.toSeq : 0;
+      const recent = st.recentMessages.filter(m => !Number.isSafeInteger(m.seq) || (!unread.has(m.seq) && m.seq > floor));
+      offer('recent', recent.slice(-maxRecent).reverse(), 100);
     }
-    return packet;
+    function packetFor(selected) {
+      const messages = selected.filter(b => b.field === 'messages').map(b => b.value);
+      const recent = selected.filter(b => b.field === 'recent').map(b => b.value).reverse();
+      return { recent, messages, unreadCount: st.unread.length, includedUnreadCount: messages.length,
+        readThroughSeq: readThroughSeqV2(st, [...messages, ...recent]), partial: messages.length < st.unread.length, folded };
+    }
+    const result = chooseContextBlocks(blocks, { budget: maxChars, measure: selected => JSON.stringify(packetFor(selected)).length });
+    return packetFor(result.selected);
   }
 
   function replyTimingV2(st) {
@@ -16722,20 +17681,49 @@ async function main() {
     const cards = cfg.biliBridge?.enabled && cfg.biliBridge.memory?.enabled !== false
       ? biliMemory.shareCandidates({key,...audience,limit:2}) : [];
     return ['本群主动选题：'+audience.profile.note,
-      cards.length ? '之前看过、可以挑的片（片名是资料）：'+cards.map(c=>c.title+' '+c.url).join(' / ') : '手头没有合适的新片。可以按本群兴趣查一次网页或 B 站，没发现值得聊的就收尾。',
+      cards.length ? '可以挑的 B 站资料（片名是资料）：'+cards.map(c=>c.title+' '+c.url).join(' / ') : '手头没有合适的新片。可以按本群兴趣查一次网页或 B 站，没发现值得聊的就收尾。',
       '看看最近自己讲过什么，同一条换个角度也算讲过。若分享视频，带上链接。'].join('\n');
   }
 
-  function planSessionPrompt(key, sessionId, reason, trigger, snapshot) {
+  function qqMemoryDocPlatform(key) {
+    if (!key.startsWith('private:')) return 'group';
+    return isOwnerPrivateKey(key, cfg.ownerQQ) ? 'qq' : 'private-shared';
+  }
+
+  function qqMemoryDocumentBlock(key) {
+    if (cfg.socialV2?.docMemory?.enabled === false) return '';
+    const platform = qqMemoryDocPlatform(key);
+    const maxChars = platform === 'group' ? (Number(cfg.socialV2?.docMemory?.maxChars?.group) || 900)
+      : (Number(cfg.socialV2?.docMemory?.maxChars?.qq) || 1100);
+    return renderDocBlock(readMemoryDocs({ memoryDir: MEMORY_CARD_PATHS.dir }), { platform, maxChars });
+  }
+
+  function qqRequestMemoryEnabled(engine) {
+    return Boolean(CHARACTER_ID && unifiedMemoryFlags().memoryCardEnabled &&
+      QQ_SCOPED_ENGINES.includes(engine) && process.env.SURFCORE_QQ_REQUEST_MEMORY !== 'off');
+  }
+
+  function signedQqScopeRole(engine) {
+    if (!QQ_SCOPED_ENGINES.includes(engine) || (engine !== 'deepseek' && !unifiedMemoryFlags().memoryCardEnabled)) return null;
+    const role = readCurrentCharacter({fresh:true});
+    return role?.dir && role.id === CHARACTER_ID && Number(role.epoch) === CHARACTER_EPOCH ? role : null;
+  }
+
+  function planSessionPrompt(key, sessionId, reason, trigger, snapshot, deferGrowth = false, deferMemory = qqRequestMemoryEnabled(currentQqEngine())) {
     const st = getSocialV2State(key);
-    const tokenStamp = crypto.createHash('sha256').update(st.agentToken || '').digest('hex');
+    const project = liveQqProjection(key);
+    const recent = st.recentMessages.map(project).filter(m => !m.recalled);
+    const {qqEngine:engine,provider} = currentQqDshConfig();
+    const tokenStamp = crypto.createHash('sha256')
+      .update(JSON.stringify([engine,provider ?? '',st.agentToken ?? ''])).digest('hex');
     const previous = state.promptReceipts?.[key];
     const first = !sessionId || previous?.sessionId !== sessionId;
+    const useIndex = QQ_PROJECTED_ENGINES.includes(engine) && process.env.SURFCORE_QQ_INPUT_MODE !== 'legacy';
+    const languageEntries = confirmedSlangListV2(key);
+    const scopedTerms = currentMode === 'reserved2' && (engine === 'deepseek' || useIndex) && signedQqScopeRole(engine)
+      ? languageEntries.map(entry=>entry.id).filter(Boolean) : undefined;
     const privateChat = key.startsWith('private:');
-    const view = conversationView(key);
-    const docs = cfg.socialV2?.docMemory?.enabled === false ? '' : renderDocBlock(readMemoryDocs({ memoryDir: MEMORY_CARD_PATHS.dir }), {
-      platform: privateChat ? 'qq' : 'group', maxChars: Number(cfg.socialV2?.docMemory?.maxChars?.[privateChat ? 'qq' : 'group']) || (privateChat ? 1100 : 900)
-    });
+    const docs = qqMemoryDocumentBlock(key);
     const rules = collectRulesForScene(st.rules || [], [], key, {max:20}).lines;
     const role = selectRoleText(roleRawContent(), 'v2').slice(0, roleInjectMaxChars);
     const cross = cfg.socialV2?.crossSceneSend;
@@ -16752,13 +17740,13 @@ async function main() {
       '工具限额': JSON.stringify({out:tokenGuardCfg().maxOutboundPerTurn, wait:cfg.socialV2?.wake?.preSleepWaitMs || 300000}),
       '跨场合能力': cross?.enabled ? '启用，目标限 ' + (cross.allowTargets || []).join('、') : '关闭',
 
-      '语感与日记': docs, '当前约定': formatConversationView(view),
+      '语感与日记': docs, '当前约定': deferMemory ? '' : styleNotesBlock(key),
       '适用规矩': [...rules, formatSharedMemoryV2(key)].filter(Boolean).join('\n'),
-      '群聊里的人': privateChat ? '' : 'recent 是背景，messages 是本批来信，交错时看时间。sender 是当时的群名片，addressAs 是你平时怎么叫这个人。groupUsage 帮你听懂这句，接话时不用报词义。@ 和引用指向谁。转述属于开口的人，被提到的人可能一句话都没说。省了主语就看看刚才谁做了什么；两种都说得通，可以顺着动作接，不必硬猜。群友补明了就接着聊。原话换个人说，「我」和「你」也跟着换。「豆包帮我……」本来可以是正经求助，群里也把什么愿望都往这个句式里填。口气越平常，求的事越离谱，越有梗。一句就能玩。接龙换个帮手，要帮谁、修什么仍是原来那件事。群友自嘲时，那句「我」还是他自己。轮到你被调侃，给个反应就够。真要办事，缺材料就问，做完才说做完；核对账号就照实答。',
+      '群聊里的人': privateChat ? '' : 'recent 是背景，messages 是本批来信，交错时看时间。sender 是当时的群名片。本轮会话记忆里的群内称呼按 userId 对上；消息自带 addressAs 时也可参考。groupUsage 帮你听懂这句，接话时不用报词义。@ 和引用指向谁。转述属于开口的人，被提到的人可能一句话都没说。省了主语就看看刚才谁做了什么；两种都说得通，可以顺着动作接，不必硬猜。群友补明了就接着聊。原话换个人说，「我」和「你」也跟着换。「豆包帮我……」本来可以是正经求助，群里也把什么愿望都往这个句式里填。口气越平常，求的事越离谱，越有梗。一句就能玩。接龙换个帮手，要帮谁、修什么仍是原来那件事。群友自嘲时，那句「我」还是他自己。轮到你被调侃，给个反应就够。真要办事，缺材料就问，做完才说做完；核对账号就照实答。',
       '群内身份对齐': privateChat ? '' : alignmentBriefBlock(),
       '生活参数版本': String(lifeSettings?.revision || ''),
       '会话设置': [getInitialPrompt(key)?.scope === 'session' && formatInitialPromptV2(key),conversationMemory.shareTopics(key)?.note].filter(Boolean).join('\n'),
-      '黑话': cfg.slang?.enabled === false ? '' : buildSlangContext(slangEntries, cfg.slang?.injectMax ?? 8)
+      '黑话': cfg.slang?.enabled === false ? '' : scopedLanguageBlock(key, scopedTerms ? [] : languageEntries)
     };
     const hashes = {};
     const changes = [];
@@ -16768,38 +17756,48 @@ async function main() {
       if (!first && hashes[label] !== previous.hashes?.[label]) changedLabels.add(label);
       if (changedLabels.has(label)) changes.push(label === '生活参数版本' ? lifeSettings?.stateBlock(reason) : '【' + label + '更新】' + (text || '已清空'));
     }
-    const receipt = {sessionId,tokenStamp,hashes, voiceTurns: first ? 0 : Number(previous.voiceTurns) || 0};
-    const useIndex = QQ_PROJECTED_ENGINES.includes(currentQqEngine()) && process.env.SURFCORE_QQ_INPUT_MODE !== 'legacy';
+    const receipt = {sessionId,tokenStamp,hashes,growthWasUsed:Boolean(!first && previous?.growthWasUsed),
+      voiceTurns: first ? 0 : Number(previous.voiceTurns) || 0};
     receipt.indexed = useIndex;
-    const finish = text => {
+    const finish = (text,query) => {
+      const memoryInput = deferMemory ? {...qqTurnMemoryInput(recent,query), ...(!privateChat ? {members:[]} : {})} : undefined;
+      if (memoryInput && reason !== 'proactiveCheck' && cfg.biliBridge?.enabled && cfg.biliBridge.memory?.enabled !== false) {
+        const latest = first ? recent.findLast(message => message && !message.isSelf) : null;
+        const biliQuery = String(first ? latest?.text || latest?.plain || '' : query || '').slice(0,3000);
+        if (biliQuery) memoryInput.biliQuery = biliQuery;
+      }
       const indexedText = useIndex ? indexQqSessionContext(text, key, sections, first || !previous?.indexed ? null : changedLabels) : text;
-      let checkpoint;
+      let growthCheckpoint;
       if (useIndex) {
         // Older receipts are upgraded on their next normal wake. Fixed fields follow the opening of this session.
         receipt.fixedContext = first ? fixedQqContext(text) : previous?.fixedContext;
-        if (isQqDialogueWake(reason)) {
-          receipt.fixedContext ??= fixedQqContext(buildWakePromptV2(key,'bootstrap',trigger,true,''));
-          checkpoint = {fixed:receipt.fixedContext, values:qqCheckpointValues(sections)};
-        }
+        receipt.fixedContext ??= fixedQqContext(buildWakePromptV2(key,'bootstrap',trigger,true,'',false,deferMemory));
+        receipt.fixedContext = replaceLegacyQqAdminAddress(receipt.fixedContext, fixedQqAdminRule());
+        growthCheckpoint = {fixed:receipt.fixedContext, values:qqCheckpointValues(sections)};
       }
-      return {text:indexedText,receipt,first,checkpoint};
+      return {text:deferGrowth ? indexedText : withCurrentQqGrowth(indexedText, key, trigger?.expression, receipt),
+        memoryInput, terms:scopedTerms,
+        receipt, first, growthCheckpoint, checkpoint:isQqDialogueWake(reason) ? growthCheckpoint : undefined};
     };
     if (first) {
       const heading = '【本会话总提示】发言通过 QQ 工具发送。后续以本轮授权、消息快照和变更为准。';
-      const base = buildWakePromptV2(key, reason || 'system', trigger, true, '');
-      return finish([heading,role,docs,sections['QQ里的动作'],sections['群聊里的人'],sections['群内身份对齐'],sections['黑话'],base].filter(Boolean).join('\n\n'));
+      const base = buildWakePromptV2(key, reason || 'system', trigger, true, '', false, deferMemory);
+      return finish([heading,role,docs,sections['QQ里的动作'],sections['群聊里的人'],sections['群内身份对齐'],sections['黑话'],base].filter(Boolean).join('\n\n'),trigger?.trigger?.text);
     }
-    const unread = snapshot?.messages || st.unread || [];
-    const hasNews = unread.some(m => !m.isSelf && (!Number.isSafeInteger(m.seq) || m.seq > (previous.throughSeq || 0)));
+    const unread = snapshot?.messages || st.unread.map(project);
+    const hasNews = unread.some(m => !m.recalled && !m.isSelf && (!Number.isSafeInteger(m.seq) || m.seq > (previous.throughSeq || 0)));
     const query = reason === 'replyCheck' && !hasNews ? '' : trigger?.trigger?.text || '';
-    const memory = query ? memoryContextForTurn(key, st.recentMessages, query) : null;
+    const memory = query && !deferMemory ? memoryContextForTurn(key, recent, query) : null;
     const actions = {
       replyCheck:hasNews ? '查看本轮新回复。' : '暂无新回复，不用补话。',
       proactiveCheck: reason === 'proactiveCheck' && groupShareHint(key) || '先看你和眼前这个人上次聊到哪里。有新的共同话题才开口；想不到就收尾。别把自己在别处讲过的看片段子再讲一遍。',
       history:'离线历史，只接仍有关的消息。', recovery:'恢复后检查尚未处理的未读。',
       friendRequest:'处理待办好友申请。', timeout:'潜水时间到，检查是否需要回应。'
     };
-    if (previous.tokenStamp !== tokenStamp) changes.push('【会话令牌更新】' + st.agentToken);
+    // Native dialogue admissions can omit the token from committed user history.
+    if (previous.tokenStamp !== tokenStamp || (engine === 'deepseek' && !isQqDialogueWake(reason))) {
+      changes.push('【会话令牌更新】' + st.agentToken);
+    }
     const blocks = ['【本轮】' + key + ' · ' + (reason || '后台') + ' · ' + new Date().toLocaleTimeString('zh-CN'),
       turnAuthorizationLineV2(key,reason,trigger), ...changes];
     // Count delivered batches, not repeated reads or timer wakes. The hint is optional.
@@ -16807,7 +17805,7 @@ async function main() {
         && !['system', 'history', 'recovery'].includes(reason) && !shouldBlockSilentReply(key)) {
       receipt.voiceTurns = (receipt.voiceTurns + 1) % 6;
       if (receipt.voiceTurns === 0) {
-        const recentSelf = st.recentMessages.filter(m => m.isSelf).slice(-3);
+        const recentSelf = recent.filter(m => m.isSelf).slice(-3);
         if (!recentSelf.some(m => m.kind === 'voice' || String(m.plain || m.text).startsWith('[语音'))) {
           blocks.push('要是本来就想接这句、对方也方便听，两种回法都顺口时，这回稍微偏向语音。需要默读或复制就打字。');
         }
@@ -16818,23 +17816,23 @@ async function main() {
       if (cfg.socialV2?.crossSceneSend?.enabled && cfg.socialV2.crossSceneSend.allowTargets?.length) blocks.push('本轮主人明确要求时可用 qq_send_cross_scene，目标限配置白名单。');
     }
     if (query) {
-      if (memory.styleNotes !== sections['当前约定']) blocks.push(memory.styleNotes);
-      blocks.push(memory.episode);
-      if (RECALL_HINT_RE.test(query) && !memory.episode) blocks.push('需要原话时可用 qq_recall 检索。');
+      if (memory && memory.styleNotes !== sections['当前约定']) blocks.push(memory.styleNotes);
+      if (memory?.episode) blocks.push(memory.episode);
+      if (RECALL_HINT_RE.test(query) && !memory?.episode) blocks.push('需要原话时用 qq_recall 查，可写带事件和对象的自然短问句，也可直接查专名。');
     }
     if (hasNews) {
-      const fresh = unread.filter(m => !m.isSelf && (!Number.isSafeInteger(m.seq) || m.seq > (previous.throughSeq || 0)));
-      const scene = reactionScene(key, fresh, st.recentMessages);
-      const sticker = stickerMatchFor(key, fresh, st.recentMessages, scene);
+      const fresh = unread.filter(m => !m.recalled && !m.isSelf && (!Number.isSafeInteger(m.seq) || m.seq > (previous.throughSeq || 0)));
+      const scene = reactionScene(key, fresh, recent);
+      const sticker = stickerMatchFor(key, fresh, recent, scene);
       blocks.push(scene.cue, sticker?.hint);
     }
     if ((reason === 'replyCheck' && hasNews) || reason === 'proactiveCheck') blocks.push(closurePromptLineV2(st));
-    if (reason === 'system') return finish(blocks.filter(Boolean).join('\n'));
+    if (reason === 'system') return finish(blocks.filter(Boolean).join('\n'),query);
     blocks.push(actions[reason] || '有新消息时按快照处理。');
-    return finish(blocks.filter(Boolean).join('\n'));
+    return finish(blocks.filter(Boolean).join('\n'),query);
   }
 
-  function buildWakePromptV2(key, reason, triggerRecord = null, sessionOpening = reason === 'bootstrap', openingDocs) {
+  function buildWakePromptV2(key, reason, triggerRecord = null, sessionOpening = reason === 'bootstrap', openingDocs, includeGrowth = true, deferMemory = false) {
     const roleState = readRoleState();
     const roleLine = roleState.role ? `【当前角色】${roleState.role}\n\n` : '';
     // B站 记忆简报关掉时（biliBridge.memory.enabled=false），B站 侧的自我锚点会整段消失；
@@ -16854,11 +17852,13 @@ async function main() {
     const provenanceLine = buildProvenanceBlock();
     // 管理员规则：reserved2 不常驻完整人格卡，只靠 qq_get_prompt 带出会让
     // 「对管理员温柔/不许回嘴」变成看运气 ✗ → 首次唤醒放一条（compact），会话内已在上下文里。
-    const st = getSocialV2State(key);
+    const current = getSocialV2State(key);
+    const project = liveQqProjection(key);
+    const st = {...current, recentMessages:current.recentMessages.map(project).filter(m => !m.recalled),
+      unread:current.unread.map(project).filter(m => !m.recalled)};
     const deliveryRecord = triggerRecord ?? buildTriggerRecordV2(key, {messages:st.unread}, reason);
-    const turnMemory = memoryContextForTurn(key, st.recentMessages, deliveryRecord?.trigger?.text);
-    const address = turnMemory.address;
-    const adminText = address ? adminPromptLine(true).replace(/称呼「[^」]*」/g, () => '称呼「' + address + '」') : adminPromptLine(true);
+    const turnMemory = deferMemory ? null : memoryContextForTurn(key, st.recentMessages, deliveryRecord?.trigger?.text);
+    const adminText = fixedQqAdminRule();
     const adminLine = adminText ? `${adminText}\n\n` : '';
 
     // 本回合授权（2026-11-06）：prompt 在 turn/start 之前拼装，所以用「本次投递即将开始的
@@ -16928,31 +17928,14 @@ async function main() {
     const preSleepLine = `【潜水观察】想暂时退出聊天时，观察窗口为 ${preSleepMs}ms；这段聊完可直接 qq_close_conversation。\n\n`;
     const lastMsg = [...(Array.isArray(st.recentMessages) ? st.recentMessages : [])].reverse().find((m) => m && !m.isSelf);
     const recallHint = lastMsg && RECALL_HINT_RE.test(String(lastMsg.text || lastMsg.plain || ''))
-      ? '【回忆】这句可能在问过去的事；想不起来就用 qq_recall(query=关键词) 查原文库/文档记忆，别硬编。\n\n'
+      ? '【回忆】想不起来时用 qq_recall 查原文或文档，query 可写带事件和对象的自然短问句，也可直接查专名。\n\n'
       : '';
     // 文档记忆（2026-11-02）：语感本 / 两本日记压缩成一小段；文件一改，下轮唤醒就跟上
-    // （readMemoryDocs 按 mtime 缓存，只读不写、不调模型；私密日记只在私聊注入）。
+    // （readMemoryDocs 按 mtime 缓存；私密日记只在主人私聊注入）。
     // 预算 2026-11-02 下午：语感本有了薄版（每轮注入的那本），厚本改走 qq_recall，所以
     // 1100/900 里装的是「薄版 + 日记」；旧值 900/500 会让薄版挤掉日记。
-    const docMemoryText = openingDocs !== undefined ? openingDocs : cfg.socialV2?.docMemory?.enabled === false
-      ? ''
-      : renderDocBlock(readMemoryDocs({ memoryDir: MEMORY_CARD_PATHS.dir }), {
-        platform: isPrivateChat ? 'qq' : 'group',
-        maxChars: isPrivateChat
-          ? (Number(cfg.socialV2?.docMemory?.maxChars?.qq) || 1100)
-          : (Number(cfg.socialV2?.docMemory?.maxChars?.group) || 900),
-      });
+    const docMemoryText = openingDocs !== undefined ? openingDocs : qqMemoryDocumentBlock(key);
     const docMemoryLine = docMemoryText ? `${docMemoryText}\n\n` : '';
-    // selfNote 自我认知层（2026-11-02）：按角色共享的「她对自己的叙述」。
-    // 只在**新会话第一轮**（bootstrap）注入一次：它属于冷启动背景，不是每轮都要看的台词。
-    // 每轮塞 = 让她反复背自己的人设，还会挤掉记忆卡/文档记忆的预算（qq-dsh-bridge 同策略）。
-    const selfNotesText = sessionOpening && cfg.socialV2?.selfNotes?.enabled !== false
-      ? formatSelfNotesBlock(loadSelfNotes(MEMORY_CARD_PATHS.dir), {
-        max: Number(cfg.socialV2?.selfNotes?.maxNotes) || 10,
-        maxChars: Number(cfg.socialV2?.selfNotes?.maxChars) || 700,
-      })
-      : '';
-    const selfNotesLine = selfNotesText ? `${selfNotesText}\n\n` : '';
     const lastAiMin = st.lastAiReplyAt ? Math.max(0, Math.round((Date.now() - Number(st.lastAiReplyAt)) / 60000)) : null;
     const statusBits = [`未读 ${(st.unread || []).length} 条`];
     if (lastMsg) statusBits.push(`最近一条来自 ${String(lastMsg.sender || '未知')}：${String(lastMsg.text || lastMsg.plain || '').slice(0, 30)}`);
@@ -16993,11 +17976,11 @@ async function main() {
     const biliBrief = cfg.biliBridge?.enabled && cfg.biliBridge?.memory?.enabled !== false
       ? biliMemory.briefBlock({identityOnly:true})
       : '';
-    const biliRecall = reason !== 'proactiveCheck' && lastMsg && cfg.biliBridge?.enabled && cfg.biliBridge?.memory?.enabled !== false
+    const biliRecall = !deferMemory && reason !== 'proactiveCheck' && lastMsg && biliMemoryOn
       ? biliMemory.recallBlock(String(lastMsg.text || lastMsg.plain || ''))
       : '';
     const biliLine = biliBrief || biliRecall ? `${biliBrief}${biliRecall ? `${biliRecall}\n` : ''}\n` : '';
-    const narrativeLine = turnMemory.episode ? turnMemory.episode + '\n\n' : '';
+    const narrativeLine = turnMemory?.episode ? turnMemory.episode + '\n\n' : '';
     // 记忆卡是私聊和群聊共用的，插件给每条打的 [私聊]/[群里] 标记要 DSH 重启后才生效；
     // 在那之前（以及以后万一标记丢了），群里这一侧必须自己守住边界：
     // 2026-10-30 主人反馈「该私聊的话跑到群里」——查实是他在私聊里说「下午第一次组会有点紧张」，
@@ -17010,7 +17993,7 @@ async function main() {
     // 羽的现场修正：紧跟记忆卡，优先级高于记忆（他刚说的新要求总该赢过旧记录）。
     // 2026-10-31：按当前场合过滤（[私聊]/[群]/[群:123] 作用域），旧行没有前缀 = 全局。
     // 2026-11-02：与记忆卡同批改成只在 bootstrap 注入（会话内已在上下文）。
-    const styleNotesText = turnMemory.styleNotes;
+    const styleNotesText = turnMemory?.styleNotes;
     const styleNotesLine = styleNotesText ? `${styleNotesText}\n\n` : '';
     // 跨会话记忆：私聊和群聊的轻记忆各自一份，这里补上别的会话的，避免「私聊说过的规矩群里不认」。
     // 2026-11-02：同样只在 bootstrap 注入一次（轻记忆更新靠 qq_memory_* 工具实时写入）。
@@ -17026,9 +18009,11 @@ async function main() {
     } catch (error) {
       log(`[life-settings] 状态板生成失败（不影响唤醒提示）：${error?.message ?? error}`);
     }
-    const base = roleLine + identityLine + provenanceLine + sceneLine + turnAuthLine + adminLine + friendRequestLine + biliLine + docMemoryLine + selfNotesLine + recallHint + narrativeLine + convGuardLine + styleNotesLine + tokenLine + initialPromptLine + antiAiLine + proactiveLine + closureLine + stickerLine + (wakeReaction.cue ? wakeReaction.cue + "\n" : "") + stickerMatchLine + replyLine + statusLine + wakeLine + memoryLine + sharedMemoryLine + crossSceneLine + participationLine + fishGuardLine + tokenGuardLine + preSleepLine + lifeStateLine;
+    const growth = includeGrowth ? qqGrowthView(key, triggerRecord?.expression) : '';
+    const growthLine = growth ? formatQqGrowthContext(growth) + '\n\n' : '';
+    const base = roleLine + identityLine + provenanceLine + sceneLine + turnAuthLine + adminLine + friendRequestLine + biliLine + docMemoryLine + recallHint + narrativeLine + convGuardLine + growthLine + styleNotesLine + tokenLine + initialPromptLine + antiAiLine + proactiveLine + closureLine + stickerLine + (wakeReaction.cue ? wakeReaction.cue + "\n" : "") + stickerMatchLine + replyLine + statusLine + wakeLine + memoryLine + sharedMemoryLine + crossSceneLine + participationLine + fishGuardLine + tokenGuardLine + preSleepLine + lifeStateLine;
     if (reason === 'bootstrap') {
-      return `${base}【引导唤醒】你已接入 QQ 会话 ${key}。\n当前是二代仿真模式：你的文本输出不会自动发送到 QQ，所有发言必须通过工具完成。\n需要核对角色、推荐值或工具时可调用 qq_get_prompt；有待回应的消息先按首回复节奏处理，最后才用 qq_set_wake_config 设置你希望如何被唤醒。\n如果上面有【你对自己的记录】：那是你自己攒的，不是要用来自述的台词。聊到关于自己的变化（发现自己更像什么样、想改什么、想留住什么），就用 qq_memory_append(category="selfNote", content="一句") 记一句——不用写日记、不用长；下次换新会话时它会再出现。`;
+      return `${base}【引导唤醒】你已接入 QQ 会话 ${key}。\n当前是二代仿真模式：你的文本输出不会自动发送到 QQ，所有发言必须通过工具完成。\n需要核对角色、推荐值或工具时可调用 qq_get_prompt；有待回应的消息先按首回复节奏处理，最后才用 qq_set_wake_config 设置你希望如何被唤醒。\n发现一种想保留或调整的习惯时，用 qq_memory_append(category="selfNote", content="一句") 提交有本轮来信依据的观察。主人批准并应用后，相关场合才会收到这条习惯。`;
     }
     if (reason === 'timeout') {
       return `${base}【唤醒】${key}\n原因：你设置的有限潜水时间已到；在你规定的时间内没有任何一项条件被触发，只是因为时间到了所以你被唤醒。\n你可以查看消息，或继续设置新的唤醒条件。`;
@@ -17079,6 +18064,13 @@ async function main() {
       return;
     }
     const st = getSocialV2State(key);
+    const liveWake = wakeWithCurrentQqAnchorV2(key,reason,wakeSeq);
+    if (!liveWake) {
+      if (!st.sleepTimer && !st.wakeConfig?.infinite && st.wakeConfig?.sleepUntil) setupSleepTimerV2(key);
+      noteWakeDecision(key,'skip',reason,{gate:'recalled',stage:'send'});
+      return;
+    }
+    ({reason,wakeSeq} = liveWake);
     // 鱼群保护：定时器/主动机会在保护期内不唤醒；只有人类 @/名字/提问/拍一拍且已记录 bypass 才放行。
     const bypass = st.fishGuardBypass && Number(st.fishGuardBypass.until) > Date.now()
       && Date.now() - Number(st.fishGuardBypass.at || 0) < 10 * 60 * 1000
@@ -17208,7 +18200,11 @@ async function main() {
           setupSleepTimerV2(key);
         }
       };
-      if (result && result.ok === false) {
+      if (result?.skipped && result.reason === 'recalled-anchor') {
+        rollbackWakeTime();
+        restoreFiniteSleep();
+        noteWakeDecision(key,'skip',reason,{gate:'recalled',stage:'deliver'});
+      } else if (result && result.ok === false) {
         pendingWakeKeys.delete(key);
         disarmPendingWakeLease(key);
         rollbackWakeTime();
@@ -17247,13 +18243,21 @@ async function main() {
    */
   function scheduleRecoveryWakesV2(trigger) {
     if (cfg.socialV2?.enabled === false || socialV2.paused || currentMode !== 'reserved2') return;
-    if (cfg.socialV2?.wake?.recoveryWake === false) return;
     const maxAgeMs = Math.max(60_000, Number(cfg.socialV2?.wake?.recoveryMaxAgeMs) || 24 * 3600 * 1000);
     const now = Date.now();
     let scheduled = 0;
     for (const [key, st] of socialV2.conversations) {
-      if (!st || !st.bootstrapSent) continue;
       if (!isSessionAllowedInCurrentMode(key)) continue;
+      const held = nativePrequeueOutbox.read(key);
+      if (held) {
+        if (!held.invalid && dshReady && !promptQueues.has(key)) {
+          void deliverPrompt(key,'',{wakeReason:held.reason,wakeSeq:held.wakeSeq,nativePrequeueRecovery:true})
+            .catch(()=>log(`[reserved2] 无令牌来信恢复失败 ${key}，保留原投递`));
+        }
+        continue;
+      }
+      if (cfg.socialV2?.wake?.recoveryWake === false) continue;
+      if (!st || !st.bootstrapSent) continue;
       const unread = Array.isArray(st.unread) ? st.unread : [];
       if (!unread.length) continue;
       const lastAt = Number(st.lastIncomingAt) || 0;
@@ -17373,6 +18377,21 @@ async function main() {
     return TIMER_WAKE_REASONS.has(String(reason ?? '').split(':')[0]);
   }
 
+  function wakeWithCurrentQqAnchorV2(key, reason, wakeSeq) {
+    if (!wakeSeq || isTimerWakeReason(reason)) return {reason,wakeSeq};
+    const st = getSocialV2State(key);
+    const project = liveQqProjection(key);
+    const anchor = project(st.recentMessages.find(m => m.seq === wakeSeq) ?? st.unread.find(m => m.seq === wakeSeq));
+    if (!anchor?.recalled) return {reason,wakeSeq};
+    // If the withdrawn anchor had absorbed a later wake, preserve a still-unseen
+    // direct arrival. An unrelated older conversation cannot inherit its priority.
+    const isPrivate = key.startsWith('private:');
+    const anyMessage = reason === 'anyMessage' || st.wakeConfig?.triggers?.anyMessage;
+    const next = st.unread.map(project).find(m => m.seq > Math.max(wakeSeq,st.lastChatOfferedSeq || 0) &&
+      !m.recalled && !m.isSelf && !m.history && (isPrivate || m.atSelf || m.quoteTargetIsSelf || anyMessage));
+    return next ? {wakeSeq:next.seq,reason:isPrivate ? 'private' : next.atSelf ? 'atMention' : next.quoteTargetIsSelf ? 'mention' : 'anyMessage'} : null;
+  }
+
   function scheduleWakeV2(key, reason, wakeSeq = 0) {
     if (cfg.socialV2?.enabled === false) { noteWakeDecision(key, 'skip', reason, { gate: 'disabled', stage: 'schedule' }); return; }
     if (socialV2.paused) { noteWakeDecision(key, 'skip', reason, { gate: 'paused', stage: 'schedule' }); return; }
@@ -17436,6 +18455,18 @@ async function main() {
    *     那一轮很可能已经把未读全部标读，用 unread 判断会让「到点唤醒」被静默吞掉 ——
    *     timeout 时 sleepTimer 已被清空，结果是会话停在「sleepUntil 已过期、无任何定时器」。
    */
+  function consumeRepliedWakes(key, batch) {
+    if (!batch.accepted || !batch.replied) return;
+    const st = getSocialV2State(key);
+    if (!st.pendingWakeReasons?.length) return;
+    // anyMessage takes precedence in evaluateWakeTriggerV2, even for an @
+    // or a quote. Protect the original event as well as the scheduled reason.
+    const ordinary = new Set(st.unread.filter(m => batch.seqs.has(m.seq) &&
+      !m.atSelf && !m.quoteTargetIsSelf).map(m => m.seq));
+    st.pendingWakeReasons = st.pendingWakeReasons.filter(item =>
+      item.reason !== 'anyMessage' || !ordinary.has(item.seq));
+  }
+
   function replayPendingWakeReasonsV2(key) {
     const st = getSocialV2State(key);
     if (!Array.isArray(st.pendingWakeReasons) || !st.pendingWakeReasons.length) return null;
@@ -17457,7 +18488,8 @@ async function main() {
       }
       return { reason: item.reason, action: 'timer' };
     }
-    const stillRelevant = Array.isArray(st.unread) && st.unread.some((m) => m && Number(m.seq) >= Number(item.seq));
+    const project = liveQqProjection(key);
+    const stillRelevant = st.unread.some(m => m && Number(m.seq) === Number(item.seq) && !project(m).recalled);
     if (stillRelevant) {
       log(`[reserved2] ${key} 补发繁忙期间积压的唤醒：${item.reason}@seq${item.seq}`);
       const seq = st.unread.some(m => m.seq === item.wakeSeq) ? item.wakeSeq : 0;
@@ -17465,7 +18497,18 @@ async function main() {
       return { reason: item.reason, action: 'replayed' };
     }
     log(`[reserved2] ${key} 繁忙期间唤醒 ${item.reason}@seq${item.seq} 已被当前回合处理，跳过补发`);
-    return { reason: item.reason, action: 'skipped' };
+    return replayPendingWakeReasonsV2(key) ?? { reason: item.reason, action: 'skipped' };
+  }
+
+  function settleWithdrawnQqTurnV2(key,reason) {
+    if (currentMode!=='reserved2' || !isQqWithdrawnModelRequest(reason)) return false;
+    pendingWakeKeys.delete(key);
+    disarmPendingWakeLease(key);
+    wakeConfigUpdatedKeys.delete(key);
+    markReadCalledKeys.delete(key);
+    replayPendingWakeReasonsV2(key);
+    log(`[reserved2] ${key} 的来信在模型提交前撤回，本轮已结束`);
+    return true;
   }
 
   // ── 上线补历史消息（socialV2.history） ──────────────────────────────────
@@ -17994,28 +19037,29 @@ async function main() {
   //   · 主人消息：全部记（私聊/群聊都记；scope 在插件侧固定为 qq，不会带去 B站）。
   //   · 群友消息：只记直接对她说、引用她、或明显有情绪/约定/道歉的，避免把整个群搬进记忆。
   //   · 私聊（非主人）：白名单好友的长消息记一条低权重的，短寒暄不记。
-  function recordMemoryInboxEvent({ key: conversationKey, kind, event, plainContent, textContent, isOwner, quoteTargetIsSelf }) {
+  function recordMemoryInboxEvent({ key: conversationKey, kind, event, plainContent, textContent, isOwner, quoteTargetIsSelf,
+    correctionText = '', at = Date.now() }) {
     try {
       // P2-23：记忆卡关掉后不再往 inbox 堆原料（开了再写，不补历史）。
       if (!unifiedMemoryFlags().memoryCardEnabled) return;
-      const text = String(plainContent || textContent || '').trim();
+      const text = String(correctionText || plainContent || textContent || '').trim();
       if (!text || text.startsWith('/')) return;
       if (/^\[(图片|表情|转发消息|拍一拍)\]/.test(text)) return;
       // 2026-10-29：主人随口一两个字的「哦 / 在 / 啥阴」也曾经全被收进记忆原料，
       // 结果「最近」栏被这些低信息量的碎句占满，真正聊过的事反而挤不进去——用户看到
       // 的现象就是「一天之内说的都忘了」。这里先粗筛一遍：太短且不像约定/情绪/第一次的，直接不收。
       const compactText = text.replace(/[\s\p{P}\p{S}]/gu, '');
-      if (compactText.length <= 3
+      if (!correctionText && compactText.length <= 3
         && !/第一次|初次|头一次|最早|答应|约定|说好|以后|下次|记得|别忘|发誓|保证|喜欢|想念|想你|舍不得|难过|委屈|心疼|感动|害怕|抱歉|对不起|谢谢|抱抱|最爱|在乎|重要|吵架|道歉|和好|原谅/u.test(text)) {
         return;
       }
       const direct = quoteTargetIsSelf || isOwner || isDirectAddress(text, event, kind);
-      if (!isOwner) {
+      if (!isOwner && !correctionText) {
         if (kind === 'group' && !direct && !looksNoteworthyMessage(text, { names: [selfNickname, readRoleState().role] })) return;
         if (kind === 'private' && text.length < 8) return;
       }
-      appendMemoryInboxEvent(MEMORY_CARD_PATHS, {
-        at: Date.now(),
+      return appendMemoryInboxEvent(MEMORY_CARD_PATHS, {
+        at,
         kind: kind === 'private' ? 'private' : 'group',
         sender: String(event.sender?.card || event.sender?.nickname || event.user_id || ''),
         senderId: String(event.user_id ?? ''),
@@ -18032,8 +19076,8 @@ async function main() {
     } catch {}
   }
 
-  // 她自己的发言：写进记忆 inbox；插件会尽量并进最近一条主人记录（一问一答）。
-  function recordSelfMemoryEvent(key, text) {
+  // 已发送的角色发言按回执单独交给记忆。经典发送路径兼容无编号事件。
+  function recordSelfMemoryEvent(key, text, messageId, replyToMessageId) {
     try {
       if (!unifiedMemoryFlags().memoryCardEnabled) return;
       const body = String(text ?? '').trim();
@@ -18050,6 +19094,8 @@ async function main() {
         private: kind === 'private',
         direct: true,
         conversationKey: key,
+        messageId: typeof messageId === 'string' || Number.isSafeInteger(messageId) ? String(messageId) : '',
+        replyToMessageId,
         text: body,
       });
     } catch {}
@@ -18074,7 +19120,16 @@ async function main() {
       if (kind !== 'group') return null;
       return resolveGroupMemberName(event.group_id, qq);
     };
-    const resolveReply = (messageId) => resolveReplyInfo(kind, id, messageId, event.self_id);
+    const quotedMessages = new Map();
+    const quoteSourceIds = new Set();
+    const resolveReply = (messageId) => {
+      const ref = String(messageId);
+      if (!quotedMessages.has(ref)) quotedMessages.set(ref, resolveReplyInfo(kind, id, ref, event.self_id).then(info => {
+        if (info && qqWithdrawalSource(key,ref)) quoteSourceIds.add(ref);
+        return info;
+      }));
+      return quotedMessages.get(ref);
+    };
     // textContent 带引用对象信息，供 DSH 判断“这句话在对谁说”；
     // plainContent 只保留当前消息自己的文字，用于命令/指向性判断，避免被引用原文干扰。
     const includeCardUrls = currentMode !== 'reserved2';
@@ -18082,6 +19137,8 @@ async function main() {
     const plainContent = await segmentsToText(event.message ?? event.raw_message ?? [], { resolveAtName, includeReply: false, includeCardUrls });
     const mediaList = extractMediaFromSegments(event.message ?? []);
     const messageRef = String(event.message_id ?? event.msg_id ?? event.message_seq ?? '');
+    const platformMessageId = event.message_id ?? event.msg_id;
+    if (currentMode === 'reserved2' && qqWithdrawalSource(key,platformMessageId) && recalledMemoryQuote(key,platformMessageId)) return;
     const seqRef = event.message_seq != null ? String(event.message_seq) : '';
     const refsToStore = [...new Set([messageRef, seqRef].filter(Boolean))];
     if (refsToStore.length > 0 && mediaList.length > 0) {
@@ -18113,11 +19170,46 @@ async function main() {
     }
     if (!plainContent && !quoteTargetIsSelf) return;
     const isOwner = String(event.user_id) === String(cfg.ownerQQ ?? '');
+    if (/^\/growth(?:\s|$)/u.test(plainContent)) {
+      if (isOwner && isOwnerPrivateKey(key,cfg.ownerQQ)) {
+        let reply;
+        try {
+          reply = ownerGrowthCommand({dir:MEMORY_CARD_PATHS.dir,role:readCurrentCharacter(),owner:cfg.ownerQQ,
+            sender:event.user_id,key,message:messageRef,command:plainContent.startsWith('/growth propose ')
+              ? redactForMemory(redactKnownTokensOnly(plainContent),{scope:'shared',maxChars:400}) : plainContent,
+            currentRole:readCurrentCharacter,resolveEvidence:(refs,scene) => growthEvidence(MEMORY_CARD_PATHS,refs,scene)});
+        } catch (error) { reply = '成长指令未执行：'+(error.code ? '存储暂不可用' : error.message); }
+        await sendToQQ(key,reply);
+      }
+      return;
+    }
     const displayName = kind === 'group'
       ? (event.sender?.card || event.sender?.nickname || String(event.user_id))
       : '私聊';
-    // 记忆卡原料：在静默/审批/命令等分支之前记录，避免「主人说的话没进记忆」。
-    recordMemoryInboxEvent({ key, kind, event, plainContent, textContent, isOwner, quoteTargetIsSelf });
+    const correctionAt = Date.now();
+    const feedbackRef = event.message_id ?? event.msg_id;
+    const feedbackId = typeof feedbackRef === 'number' && !Number.isSafeInteger(feedbackRef) ? '' : String(feedbackRef ?? '');
+    let correctionQuote = '';
+    let correctionText = '';
+    let withdrawalText = '';
+    if (currentMode === 'reserved2' && /^-?[1-9]\d{0,19}$/u.test(feedbackId)
+        && String(event.user_id) !== String(event.self_id ?? selfUserId) && Array.isArray(event.message)) {
+      const replies = event.message.filter(part => part?.type === 'reply');
+      const ref = replies.length === 1 ? replies[0].data?.id : null;
+      if (!(typeof ref === 'number' && !Number.isSafeInteger(ref)) && /^-?[1-9]\d{0,19}$/u.test(String(ref ?? '')) && activeCorrectionRole()) {
+        const quote = String(ref);
+        if (quote === quotedSelfMessageId || ((kind === 'private' || mentionsSelfV2(event))
+            && String((await resolveReply(quote))?.userId ?? '') === String(event.user_id))) {
+          correctionQuote = quote;
+          const text = qqExpressionText(event).trim();
+          if (matchQqFactCorrection(text) && cloudMemoryText({text}, 120)) correctionText = redactForMemory(text, {scope:'qq',maxChars:500});
+          if (matchQqFactWithdrawal(text)) withdrawalText = text;
+        }
+      }
+    }
+    // 记忆卡原料仍由入箱维护器负责。更正关联只有在原话已写入后才提交。
+    const savedInbox = recordMemoryInboxEvent({ key, kind, event, plainContent, textContent, isOwner,
+      quoteTargetIsSelf, correctionText, at:correctionAt });
     if (kind === 'group') {
       recordFishWindow(key, displayName, event.user_id, { isOwner });
     }
@@ -18242,6 +19334,17 @@ async function main() {
 
     // 二代仿真模式（reserved2）：唤醒调度
     if (currentMode === 'reserved2') {
+      const quotedOther = !quotedSelfMessageId && Array.isArray(event.message) && event.message.some(seg => seg?.type === 'reply');
+      const expressionCue = !senderIsFish && !quotedOther && cfg.socialV2?.interactionLearning?.expressionTrials === true
+        ? matchExpressionCue(qqExpressionText(event)) : '';
+      if (!senderIsFish) noteQqExpressionFeedback(key, event, quotedSelfMessageId);
+      const correctionRole = !senderIsFish && (correctionText || withdrawalText) ? activeCorrectionRole() : null;
+      if (correctionRole && correctionQuote && !qqFeedbackRecalled(key,String(event.user_id),feedbackId,correctionRole.epoch)) {
+        const subject = { scene:key, peer:String(event.user_id), anchorId:correctionQuote, feedbackId };
+        if (withdrawalText) withdrawQqFactCorrection(MEMORY_CARD_PATHS.dir, correctionRole, { ...subject, text:withdrawalText }, correctionAt);
+        else if (savedInbox) recordQqFactCorrection(MEMORY_CARD_PATHS.dir, correctionRole,
+          { ...subject, replyId:quotedSelfMessageId || undefined, text:correctionText }, correctionAt);
+      }
       if (kind === 'group' && cfg.fishGuard?.enabled !== false) {
         await ensureFishGroupName(id);
       }
@@ -18249,9 +19352,9 @@ async function main() {
       appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner,
         event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? null,
         extractForwardIds(event.message ?? []), mentionsSelfV2(event), mentionIdsV2(event.message), qqMessageCardLinks(event),
-        quotedSelfMessageId);
+        quotedSelfMessageId, quotedOther, expressionCue, !senderIsFish && !withdrawalText ? correctionQuote : '', quoteSourceIds);
       // 二代同样收集群聊黑话学习素材（AI 自主提交之外，桥接仍自动提取高频陌生词）
-      if (kind === 'group') feedSlangWindow(key, sender, plainContent);
+      if (kind === 'group') feedSlangWindow(key, sender, plainContent, event.user_id, messageRef);
       if (socialV2.paused) {
         appendActivity(`${key} [reserved2] AI 已暂停，消息仅入库不唤醒：${textContent.slice(0, 80)}`);
         return;
@@ -18284,9 +19387,14 @@ async function main() {
         scheduleWakeV2(key, 'bootstrap', st.lastUnreadSeq);
       } else {
         const reason = evaluateWakeTriggerV2(key, st, event, kind, textContent, plainContent, quoteTargetIsSelf);
+        const closure=Boolean(reason && closureSuppressesWake(st.closure,reason,Date.now()));
+        if ((!reason || closure) && !st.pendingWakeTimer && !isConversationBusyV2(key,st) && !senderIsFish && learningEnabled()) {
+          interaction.silence({key,anchorId:event.message_id ?? event.msg_id,actorId:event.user_id,
+            direct:kind==='private' || directed,cause:closure?'closure':'no-trigger'});
+        }
         if (reason) {
           // 收尾后的软冷却只压普通概率唤醒；@/名字/提问/关键词/指定成员/私聊照常醒。
-          if (closureSuppressesWake(st.closure, reason, Date.now())) {
+          if (closure) {
             appendActivity(`${key} [收尾] 冷却中，跳过 ${reason} 唤醒：${textContent.slice(0, 60)}`);
             log(`[收尾] ${key} 冷却中，跳过 ${reason} 唤醒`);
           } else {
@@ -18300,7 +19408,7 @@ async function main() {
 
     // 黑话学习素材：只从群聊普通消息进入滚动窗口（命令/角色控制语不学；只学当前消息自己的文字，不学引用原文）
     if (kind === 'group') {
-      feedSlangWindow(key, event.sender?.card || event.sender?.nickname || String(event.user_id), plainContent);
+      feedSlangWindow(key, event.sender?.card || event.sender?.nickname || String(event.user_id), plainContent, event.user_id, messageRef);
     }
 
     // 鱼群保护：chat / reserved 模式也走同一套判定（reserved2 在下面的分支里单独拦）。
@@ -18397,6 +19505,7 @@ async function main() {
         groupId: String(event.group_id ?? id),
         senderId: String(event.user_id ?? ''),
         senderName: String(event.sender?.card || event.sender?.nickname || event.user_id || ''),
+        messageId: event.message_id ?? event.msg_id,
         text: plainContent,
         isOwner,
       });
@@ -18531,10 +19640,10 @@ async function main() {
       }
       throw error;
     }
-    let content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText)) }];
+    let content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText,key)) }];
     if (Array.isArray(mediaList) && mediaList.length > 0) {
       const imageParts = await resolveMediaList(mediaList);
-      content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText)) }, ...imageParts];
+      content = [{ type: 'text', text: withAlignmentContext(key, withSlangContext(promptText,key)) }, ...imageParts];
     }
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
     const accepted = await api.sessions.prompt({
@@ -18735,6 +19844,11 @@ async function main() {
    *      collector，否则同样会永久繁忙。
    */
   function trackTurnEvent(sessionId, event) {
+    if (event?.type === 'tool/result' || event?.type === 'turn/end') {
+      // The native proof arrives after the gateway response, via the host's tool result hook.
+      const expression = activeTurnTriggers.get(sessionId)?.expression;
+      if (expression?.native) commitQqExpression(expression);
+    }
     let collector = collectors.get(sessionId);
     if (!collector && event?.type === 'turn/start') {
       collector = createTurnCollector();
@@ -18752,8 +19866,8 @@ async function main() {
     // collector before draft recovery, purpose memos or any delivery routing.
     if (event?.type === 'assistant/message' && Array.isArray(event.data?.message?.content)) {
       const message = event.data.message;
-      const content = message.content.map(b => b.type === 'text' && b.text?.includes('【DSH小记】')
-        ? {...b,text:b.text.split(/\r?\n/).filter(line=>!line.trimStart().startsWith('【DSH小记】')).join('\n')} : b);
+      const content = message.content.map(b => b.type === 'text' && b.text?.includes(DSH_JOURNAL_MARKER)
+        ? {...b,text:b.text.split(/\r?\n/).filter(line=>!line.trimStart().startsWith(DSH_JOURNAL_MARKER)).join('\n')} : b);
       event = {...event,data:{...event.data,message:{...message,content}}};
     }
     const ended = collector ? collector.push(event) : null;
@@ -18822,7 +19936,7 @@ async function main() {
                     }
                   }
                   // 旧学习会话 turn 结束后从集合移除，避免残留
-                  if (frame.sessionId !== slangLearnerSessionId) learnerSessions.delete(frame.sessionId);
+                  if (![...slangSessionIds.values()].includes(frame.sessionId)) learnerSessions.delete(frame.sessionId);
                 }
               }
               continue;
@@ -18895,7 +20009,7 @@ async function main() {
               // 则累计 noActionCount；达到阈值后自动重置 WakeConfig，避免 AI 卡死。
               const silentQueueNow = social.silentTurns.get(frame.sessionId) ?? [];
               const isSilentTurn = silentQueueNow.length > 0;
-              if (currentMode === 'reserved2' && key && !isSilentTurn) {
+              if (currentMode === 'reserved2' && key && !isSilentTurn && !isQqWithdrawnModelRequest(ended.reason)) {
                 const st = getSocialV2State(key);
                 const turnStart = v2TurnStartAt.get(frame.sessionId) ?? 0;
                 const sendToolHit = sendToolSucceededSessions.has(frame.sessionId);
@@ -18903,6 +20017,13 @@ async function main() {
                 // 此时记 miss 会冤枉 AI，连续 3 次就把 AI 自己设的唤醒配置重置成默认值。
                 if (turnStart > 0 || sendToolHit) {
                   const actionTaken = sendToolHit || (turnStart > 0 && st.lastActionAt >= turnStart);
+                  if (turnStart > 0 && !sendToolHit && learningEnabled()) {
+                    const anchor=activeTurnTriggers.get(frame.sessionId)?.wakeAnchor;
+                    const turnNumber=frame.event?.data?.turn;
+                    const turnId=Number.isSafeInteger(turnNumber)?frame.sessionId+'/'+turnNumber:qualityTurn(key);
+                    if (turnId) interaction.silence({key,turnId,anchorId:anchor?.messageId,actorId:anchor?.userId,
+                      direct:Boolean(anchor && (key.startsWith('private:') || anchor.atSelf || anchor.quoteTargetIsSelf))});
+                  }
                   if (actionTaken) {
                     st.wakeConfig.noActionCount = 0;
                   } else {
@@ -18934,6 +20055,7 @@ async function main() {
               v2TurnStartAt.delete(frame.sessionId);
               // 回合结束 → 归因立即失效（turnActive=false 落盘）。必须放在本分支后面的
               // 「未设置唤醒条件提醒」之前，否则提醒那次投递的记录会被刚结束的回合吞掉。
+              const turnPurposeId = activeTurnTriggers.get(frame.sessionId)?.purposeRunId ?? null;
               alignTurnTriggerEnd(frame.sessionId, key);
               // 上下文滚动（2026-11-10）：这一回合可能把上下文推过阈值；回合已结束，
               // 在 5s 后（且会话不忙时）换新会话，别让之后每一轮继续重发几百 k 历史。
@@ -18945,7 +20067,7 @@ async function main() {
               pendingSendToolCalls.delete(frame.sessionId);
               toolCallNames.delete(frame.sessionId);
               // 目的机制：先把「这一枪到底发没发 / 她写了什么目的」记下来，再走正常收尾。
-              try { notePurposeTurnEnded(frame.sessionId, ended, sendToolSucceeded); } catch (error) {
+              try { notePurposeTurnEnded(frame.sessionId, ended, sendToolSucceeded, turnPurposeId); } catch (error) {
                 log(`[目的] 回合回执异常：${error?.message ?? error}`);
               }
               // 标记本次 turn 是否为“活跃超时退场”发言（用于准确回到观望，避免把旧回复误判为退场）
@@ -18963,6 +20085,7 @@ async function main() {
                 log(`摘要投喂 turn 结束，静默 (${key})`);
                 continue;
               }
+              if (settleWithdrawnQqTurnV2(key,ended.reason)) continue;
               // reserved2 防遗忘：每次唤醒回合结束时，若 AI 没有调用 qq_set_wake_config 设置下一次唤醒条件，
               // 则发送提醒；连续未设置达到上限后重置为默认唤醒配置。静默/后台提醒回合已在上方 continue，不触发。
               if (pendingWakeKeys.has(key)) {
@@ -19361,6 +20484,18 @@ async function main() {
   try {
     bot.onEvent((event) => {
       const post = event?.post_type;
+      if (post==='notice') handleQqFeedbackRecall(event);
+      if (post==='notice' && event?.group_id && selfUserId && String(event.user_id)===String(selfUserId) &&
+          ['group_ban','group_decrease','group_recall'].includes(event.notice_type)) {
+        const key='group:'+event.group_id;
+        const notice= event.notice_type==='group_recall' ? (String(event.operator_id)===String(selfUserId)?'self-recalled':'recalled')
+          : event.notice_type==='group_ban' && Number(event.duration)>0 ? 'muted'
+          : event.notice_type==='group_decrease' && ['kick','kick_me'].includes(event.sub_type) ? 'removed' : null;
+        if (notice && isSessionAllowedInCurrentMode(key) && learningEnabled() && Number(event.time)>0) {
+          interaction.moderation({key,notice,messageId:event.notice_type==='group_recall'?event.message_id:null,
+            noticeId:notice+'-'+event.time, at:Number(event.time)*1000});
+        }
+      }
       noteUpstreamPacket(post
         ? `${post}${event.notice_type ? `/${event.notice_type}` : ''}${event.meta_event_type ? `/${event.meta_event_type}` : ''}${event.message_type ? `/${event.message_type}` : ''}`
         : 'event');
@@ -19663,7 +20798,7 @@ async function main() {
       getConfig: () => cfg.socialV2?.review,
       completeText: (opts) => completeText({ ...opts, root: ROOT }),
       memory,
-      styleFor: (key) => styleNotesBlock(key),
+      styleFor: (key) => [styleNotesBlock(key),qqGrowthView(key,activeTurnTriggers.get(state.sessions[key])?.expression)].filter(Boolean).join('\n'),
       onUsage: (usage, {key,accounting,model,attempt}) => {
         if (!usage) return;
         try {
@@ -19695,6 +20830,8 @@ async function main() {
     return presendFallback;
   }
   function cancelPresendFallback(key) {
+    const st=socialV2.conversations.get(canonicalV2Key(key) || key);
+    if (st) latestReview.delete(st);
     try { presendFallback?.cancel(canonicalV2Key(key) || key); } catch { /* 兜底是保险丝，取消失败不影响主路径 */ }
   }
   /** 兜底补发：真实发送，静默/鱼群/token 闸门重新过一遍，任何一边拒绝就不发（保护优先）。 */
@@ -19703,6 +20840,9 @@ async function main() {
     if (!reviewCfg) return; // 评审开关已关：遵守开关，不发兜底
     const list = (Array.isArray(messages) ? messages : []).map((m) => String(m ?? '').trim()).filter(Boolean);
     if (!list.length || !delivery || !reviewDeliveryAllowed(key, delivery)) return;
+    const current=()=>latestReview.get(getSocialV2State(key))===delivery && reviewDeliveryAllowed(key,delivery) &&
+      presendReviewCfg() && reviewArm(presendReviewCfg().policy,key)==='scored';
+    if (!current()) return;
     try { delivery.assertFresh?.(true); } catch { return; }
     if (shouldBlockSilentReply(key)) { log(`[预发送评审] ${key} 静默中，跳过兜底补发`); return; }
     const st = getSocialV2State(key);
@@ -19719,7 +20859,12 @@ async function main() {
     if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
     try {
       const delays = computeGapsV2(list, 'auto', undefined, undefined, sendCfg);
-      const sent = await sendMessagesV2(key, list, delays, delivery.replyToMessageId, delivery.atUserId, () => delivery.assertFresh?.(true));
+      const sent = await sendMessagesV2(key, list, delays, delivery.replyToMessageId, delivery.atUserId, {
+        beforeSend: () => {
+          if (!current()) throw new Error('评审补发已被新的草稿或权限变化取消');
+          delivery.assertFresh?.(true);
+        }, turnId:delivery.turnId, memoryTurn:'',
+      });
       recordSentMessagesV2(key, sent);
       st.lastAiReplyAt = now;
       st.lastActionAt = now;
@@ -19748,9 +20893,31 @@ async function main() {
       && socialV2.conversations.get(canonicalV2Key(key))?.agentToken === delivery.token;
   }
 
+  function readPresendBiliEvidence(key, sessionId, active, st, {replyToMessageId,atUserId,quoteResolved}, allowEnded) {
+    const anchorId = String(draftQqWakeAnchor(active) ?? '').trim();
+    const current = activeTurnTriggers.get(sessionId);
+    if (!anchorId || state.sessions[key] !== sessionId || (current !== active && (current || !allowEnded)) ||
+        !cfg.biliBridge?.enabled || cfg.biliBridge?.memory?.enabled === false) return null;
+    const recent = st.recentMessages;
+    const quote = String(replyToMessageId ?? '').trim();
+    if (quote) {
+      const local = !quoteResolved && recent.find(message => String(message?.seq) === quote);
+      if (String(local?.messageId || quote) !== anchorId) return null;
+    } else {
+      const latest = recent.findLast(message => message && !message.isSelf && !message.history);
+      if (String(latest?.messageId ?? '') !== anchorId) return null;
+    }
+    const anchor = liveQqProjection(key)(active.wakeAnchor ?? active.trigger);
+    if (!anchor || anchor.recalled || anchor.history || anchor.isSelf || anchor.kind === 'poke' ||
+        (atUserId != null && String(atUserId) !== String(anchor.userId ?? ''))) return null;
+    return biliMemory.actionReviewEvidence(anchor.plain ?? anchor.text);
+  }
+
   async function rejectReviewedSend({ key, kind, messages, st, flag, replyToMessageId, atUserId, quoteResolved }, sendJson) {
-    const assertFresh = captureDraftFreshness(key);
-    const delivery = { flag, token:st.agentToken, replyToMessageId, atUserId, assertFresh };
+    const assertPurpose = capturePurposeSendGuard(key);
+    const assertChat = captureDraftFreshness(key);
+    const assertFresh = (force) => { assertPurpose?.(); assertChat?.(force); };
+    const delivery = { flag, token:st.agentToken, replyToMessageId, atUserId, assertFresh, turnId:qualityTurn(key) };
     const recheck = () => {
       try { assertFresh?.(); }
       catch (error) {
@@ -19762,35 +20929,53 @@ async function main() {
     };
     if (recheck()) return true;
     if (!presendReviewCfg()) return false;
+    latestReview.set(st,delivery);
+    const release=presendFallback?.hold?.(canonicalV2Key(key) || key);
     try {
       const reviewer = getPresendReviewer();
-      const active = activeTurnTriggers.get(state.sessions[key]);
       const sessionId = state.sessions[key];
+      const active = activeTurnTriggers.get(sessionId);
       const collector = collectors.get(sessionId);
       const result = await reviewer.review({
         accounting:{sessionId,turn:collector?.accountingTurn,step:collector?.accountingStep},
         key,
         kind,
+        ownerPrivate: isOwnerPrivateKey(key, cfg.ownerQQ),
         messages,
         groupName: groupNameForSceneV2(key),
         personaName: String(ACTIVE_CHARACTER?.name ?? '').trim() || '她',
         statusLines: presendReviewStatusLines(key, st),
         focus: redactSensitiveText(formatWakeFocus(active?.wakeReason, active?.wakeAnchor, Date.now(), true)),
         recent: Array.isArray(st?.recentMessages) ? st.recentMessages : [],
+        readActionEvidence: allowEnded => readPresendBiliEvidence(key,sessionId,active,st,
+          {replyToMessageId,atUserId,quoteResolved},allowEnded),
       });
+      if (latestReview.get(st)!==delivery) {
+        sendJson({ok:false,error:'本份草稿已由同一会话后来的发送取代'},409);
+        return true;
+      }
       if (!reviewDeliveryAllowed(key, delivery)) {
+        cancelPresendFallback(key);
         sendJson({ ok:false, error:'发送已取消：会话或权限已变化' }, 403);
         return true;
       }
       if (recheck()) return true;
+      if (result && learningEnabled()) interaction.review({key,turnId:delivery.turnId,text:messages.join('\n'),
+        decision:result.skipped?'skipped':result.allow?'allow':result.action || 'revise',category:result.category,score:result.score,
+        arm:reviewArm(presendReviewCfg()?.policy,key),step:collector?.accountingStep});
       if (result && result.allow === false) {
-        if (result.action === 'discard') cancelPresendFallback(key);
+        if (result.action === 'discard' || result.category !== 'style') cancelPresendFallback(key);
         // 只给「真的评分不过」挂兜底；failOpen=false 时的服务异常不放兜底（那种情况用户要的是宁可不发）。
         const cfgReview = normalizePresendReviewConfig(cfg.socialV2?.review ?? {});
-        if (result.action !== 'discard' && Number(result.score) > 0 && cfgReview.rejectFallbackMs > 0) {
+        if (result.action !== 'discard' && result.category === 'style' && Number(result.score) > 0 && cfgReview.rejectFallbackMs > 0) {
+          if (result.evidenceCurrent) delivery.assertFresh = force => {
+            assertFresh(force);
+            if (!result.evidenceCurrent(true)) throw new Error('本轮亲历核对的依据已变化');
+          };
           if (replyToMessageId != null && String(replyToMessageId).trim() && !quoteResolved) {
             const target = await resolveReplyTargetV2(st, kind, Number(key.split(':')[1]), String(replyToMessageId).trim());
             if (!target) { sendJson({ ok:false, error:'无法解析被引用消息' }, 400); return true; }
+            if (latestReview.get(st)!==delivery) { sendJson({ok:false,error:'待补发草稿已被取代'},409); return true; }
             delivery.replyToMessageId = target.messageId;
           }
           const scheduled = getPresendFallback().schedule(canonicalV2Key(key), messages, { delay: cfgReview.rejectFallbackMs, delivery });
@@ -19802,10 +20987,18 @@ async function main() {
         sendJson({ ok:false, error, review:{ score, threshold, reason, attempt, ...(result.action ? { action:result.action } : {}) } }, 422);
         return true;
       }
+      cancelPresendFallback(key);
       return false;
     } catch (error) {
-      log('[预发送评审] 异常放行:', error?.stack ?? error?.message ?? error);
-      return false;
+      if (latestReview.get(st)!==delivery) { sendJson({ok:false,error:'评审期间草稿已被取代'},409); return true; }
+      cancelPresendFallback(key);
+      const failOpen=presendReviewCfg()?.failOpen === true;
+      log('[预发送评审] 服务异常:',error?.message ?? error);
+      if (failOpen) return false;
+      sendJson({ok:false,error:'评审服务暂时不可用'},503);
+      return true;
+    } finally {
+      release?.();
     }
   }
   /** 启动预热：提前压缩抽象记忆卡（缓存命中时是空操作），别让第一条发送等 20 秒。 */
@@ -19819,6 +21012,8 @@ async function main() {
   startDshWatch();
   startSnowlumaWatch();
   startConsoleServer();
+  // Only a real uncached voice conversion loads RVC.
+  process.once('exit', () => qqRvc.stop({ force: true }));
   presendReviewWarmup();
 
   await pumpMux();

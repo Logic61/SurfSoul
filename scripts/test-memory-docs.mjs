@@ -295,3 +295,64 @@ test('真实 bridge.js：唤醒提示注入文档记忆；文件一改下一轮�
 });
 
 console.log('test-memory-docs: fixtures only, no production character dir touched.');
+
+test('QQ 文档与原文按受众读取，旧的非主人私聊映射失效', async () => {
+  const { bridgeHarness } = await import('./audit-bridge-harness.mjs');
+  const owner = 'private:123';
+  const guest = 'private:124';
+  const group = 'group:456';
+  const at = new Date(2026, 9, 30, 10).getTime();
+  const policy = JSON.stringify(['reserved2', 'qq-chat-v2', null, 'legacy-self-notes-console', 'current-role-growth-view']);
+  const h = await bridgeHarness({
+    config: { ownerQQ: 123, allow: { private: ['123', '124'], groups: ['456'] } },
+    savedState: {
+      sessions: { [owner]: 'owner-fixture', [guest]: 'guest-fixture', [group]: 'group-fixture' },
+      sessionPolicies: { [owner]: policy, [guest]: policy, [group]: policy },
+    },
+    files: {
+      'dsh/surfcore/bili/语感本-薄版.md': THIN_DOC,
+      'dsh/surfcore/bili/whale-diary-private.md': '## 私下那本\n\n紫冠样本是私人日记内容。\n',
+      'dsh/surfcore/memory/events/2026-10.jsonl': [owner, guest, group].map((key, i) => JSON.stringify({
+        id: 'e' + i, key, at, sender: '合成发言人', role: 'human', text: '对话样本编号 ' + i,
+      })).join('\n') + '\n',
+    },
+  });
+  let server;
+  try {
+    h.setMode('reserved2');
+    await h.reconcileSessionPolicies();
+    assert.equal(h.state.sessions[owner], 'owner-fixture');
+    assert.equal(h.state.sessions[group], 'group-fixture');
+    assert.equal(h.state.sessions[guest], undefined);
+    assert.match(h.buildWakePromptV2(owner, 'bootstrap'), /紫冠样本/);
+    assert.doesNotMatch(h.buildWakePromptV2(guest, 'bootstrap'), /紫冠样本/);
+    await h.deliverPrompt(guest, '', { wakeReason: 'bootstrap', silent: true });
+    const guestPrompt = h.calls.prompts.at(-1).content[0].text;
+    assert.match(guestPrompt, /有故事先讲故事/);
+    assert.doesNotMatch(guestPrompt, /紫冠样本/);
+    server = h.startConsoleServer();
+    if (!server.listening) await new Promise(resolve => server.once('listening', resolve));
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const read = async (key, query) => {
+      const response = await fetch(origin + '/api/socialV2/recall?' + new URLSearchParams({ key, q: query }), {
+        headers: {
+          'x-console-token': 'fixture-console-token',
+          'x-agent-call': '1',
+          'x-agent-token': h.getSocialV2State(key).agentToken,
+        },
+      });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    assert.deepEqual((await read(guest, '对话样本')).hits.map(hit => hit.key), [guest]);
+    assert.deepEqual((await read(group, '对话样本')).hits.map(hit => hit.key), [group]);
+    assert.equal((await read(guest, '紫冠样本')).docHits.length, 0);
+    assert.equal((await read(owner, '紫冠样本')).docHits.length, 1);
+    assert.equal((await read(owner, '对话样本')).hits.length, 3);
+    h.cfg.socialV2.recall.crossConversation = false;
+    assert.deepEqual((await read(owner, '对话样本')).hits.map(hit => hit.key), [owner]);
+  } finally {
+    if (server) await new Promise(resolve => server.close(resolve));
+    await h.close();
+  }
+});

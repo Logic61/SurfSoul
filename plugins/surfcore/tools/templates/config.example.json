@@ -92,7 +92,7 @@
     "minGapMin": 20
   },
   "agent": {
-    "sandbox": "danger-full-access"
+    "sandbox": "workspace-write"
   },
   "fishGuard": {
     "enabled": true,

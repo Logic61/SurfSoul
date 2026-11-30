@@ -12,12 +12,42 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { biliState } from './state-paths.mjs'
+import { ACCOUNT_BILI_DIR, CURRENT_FILE, biliState, currentCharacter } from './state-paths.mjs'
 
 export const WATCH_HISTORY_FILE = () => biliState('watch-history.jsonl')
 export const WATCH_HISTORY_ROTATED = () => biliState('watch-history.1.jsonl')
 const MAX_BYTES = 2 * 1024 * 1024
 const DEDUPE_MS = 30 * 60 * 1000
+
+function watchMode(entry) {
+  if (entry.mode === 'memory') return 'memory'
+  if (entry.frames === true && (entry.mode === 'full' || entry.mode === 'frames')) return entry.mode
+  return 'meta'
+}
+
+function watchScope() {
+  const role = currentCharacter({ fresh: true })
+  if (role) return { key: `${role.id}:${role.epoch}`, dir: role.biliDir }
+  try { fs.statSync(CURRENT_FILE) }
+  catch (error) { if (error.code === 'ENOENT') return { key: 'legacy', dir: ACCOUNT_BILI_DIR } }
+  return null
+}
+
+/** Captures the role before any request. A fallback child inherits the same role key. */
+export function bindWatchHistory() {
+  const initial = watchScope()
+  const roleKey = process.env.SURFCORE_WATCH_ROLE ?? initial?.key ?? 'unavailable'
+  return {
+    roleKey,
+    append(entry) {
+      if (!initial || initial.key !== roleKey || watchScope()?.key !== roleKey) {
+        return { ok:false, reason:'stale-role' }
+      }
+      // Pin the file even if the character pointer changes between validation and append.
+      return appendWatch(entry, { file: path.join(initial.dir, 'watch-history.jsonl') })
+    },
+  }
+}
 
 const localDate = (value) => {
   const t = new Date(value)
@@ -63,6 +93,8 @@ export function normalizeWatchEntry(entry = {}) {
   }
   const unknownDate = entry.unknownDate === true
   if (!at) at = unknownDate ? '1970-01-01T00:00:00.000Z' : new Date().toISOString()
+  const mode = watchMode(entry)
+  const frames = mode === 'full' || mode === 'frames'
   return {
     at,
     unknownDate,
@@ -74,10 +106,10 @@ export function normalizeWatchEntry(entry = {}) {
     upMid: short(entry.upMid, 20),
     duration: clamp(entry.duration, 0, 24 * 3600),
     tname: short(entry.tname, 40),
-    mode: ['meta', 'full', 'frames', 'memory'].includes(entry.mode) ? entry.mode : 'meta',
-    frames: entry.frames === true,
+    mode,
+    frames,
     source: short(entry.source ?? 'debrief', 24),
-    sheet: short(entry.sheet, 400),
+    sheet: frames ? short(entry.sheet, 400) : '',
     subs: short(entry.subs, 400),
     score: entry.score == null || entry.score === '' || !Number.isFinite(Number(entry.score)) ? null : Number(entry.score),
   }
@@ -98,7 +130,7 @@ export function appendWatch(entry = {}, { file = WATCH_HISTORY_FILE() } = {}) {
       .filter(Boolean)
     const last = recent.findLast?.((x) => x.bvid === item.bvid) ?? [...recent].reverse().find((x) => x.bvid === item.bvid)
     const itemTime = new Date(item.at).getTime()
-    if (last && last.mode === item.mode && itemTime - new Date(last.at).getTime() < DEDUPE_MS) {
+    if (last && watchMode(last) === item.mode && itemTime - new Date(last.at).getTime() < DEDUPE_MS) {
       return { ok: false, reason: 'duplicate', file }
     }
     // 简单轮转：超过 2MB 就把当前文件改名成 .1，再从空文件开始追加。

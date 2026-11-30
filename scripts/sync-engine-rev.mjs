@@ -13,11 +13,8 @@ import { fileURLToPath } from 'node:url';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const ENGINE = path.join(ROOT, 'src', 'memory-card.js');
 const NARRATIVE = path.join(ROOT, 'src', 'memcard-narrative.js');
-const PLUGIN_FILES = [
-  path.join(ROOT, 'plugins', 'surfcore', 'lib', 'memory-card.js'),
-  path.join(ROOT, 'plugins', 'surfcore', 'lib', 'pet-chat.js'),
-  path.join(ROOT, 'plugins', 'surfcore', 'lib', 'store.js'),
-];
+const pluginLib = path.join(ROOT, 'plugins', 'surfcore', 'lib');
+const PLUGIN_FILES = fs.readdirSync(pluginLib).filter(name => name.endsWith('.js')).map(name => path.join(pluginLib, name));
 
 function computeRev() {
   const text = [ENGINE, NARRATIVE].map((file) => fs.readFileSync(file, 'utf8')).join('\n');
@@ -29,7 +26,7 @@ const rev = computeRev();
 let changed = 0;
 for (const file of PLUGIN_FILES) {
   const before = fs.readFileSync(file, 'utf8');
-  const after = before.replace(/(memory-card\.js\?rev=)[^']+/g, `$1${rev}`);
+  const after = before.replace(/(src\/memory-card\.js\?rev=)memfix-[0-9a-f]+/g, `$1${rev}`);
   if (after !== before) {
     fs.writeFileSync(file, after);
     changed += 1;

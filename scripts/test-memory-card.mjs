@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import {
   DAY_MS, INITIAL_WINDOW_DAYS, addMemoryRecord, appendMemoryInboxEvent, applyDailyDecay,
-  archiveDecayedToFull, clearFirstMeeting, compactMemoryCard, createEmptyCard, designateFirstMeeting,
+  archiveDecayedToFull, clearFirstMeeting, compactMemoryCard, createEmptyCard, createMemoryCardPromptReader, designateFirstMeeting,
   fullMemoryCardStatus, ingestBiliEntries, ingestInboxLines, initialProbabilityForOffset, loadMemoryCard,
   maintainMemoryCard, memoryCardStatus, mergeMemories, normalizeMemoryCardConfig, readAllFullRecords,
   readInboxSince, recallFullMemory, redactForMemory, refreshInitialState, renderFullMemoryCard, renderMemoryCard,
@@ -15,6 +15,11 @@ import {
   trimMemoryCard, safeSlice,
 } from '../src/memory-card.js';
 import { DEFAULT_NARRATIVE_CONFIG, loadNarrative, runNarration, saveNarrative } from '../src/memcard-narrative.js';
+import { narrativeSourceVersion } from '../src/memory-narrative-source.js';
+import { createMemorySourceAccess, setMemorySourceModelExcluded } from '../src/memory-source-policy.js';
+import { biliPreferenceHasSources } from '../src/bili-growth-evidence.js';
+import { findEffectiveMemorySources } from '../src/memory-source-index.js';
+import { purposeSourcesAllowed } from '../src/purpose-engine.js';
 
 const temps = [];
 function tempDir() {
@@ -101,6 +106,203 @@ test('B站摄取出模块，且 sourceId 去重；时政/八卦只留在本地�
   assert.match(full, /B站（冲浪）/);
 });
 
+test('B 站入卡区分取样、复盘、旧观看证据和其他记录', () => {
+  const card = createEmptyCard(NOW);
+  const cases = [
+    [{ title: '蓝纸折船', viewKind: 'frames', watched: true }, /分镜记录（取样待核）/u, /已取分镜|复盘|看过|在 B 站看了/u],
+    [{ title: '古桥修复', viewKind: 'full', watched: true, viewEvidence:'frame-sample', viewedAt:new Date(NOW).toISOString() },
+      /复盘素材（含抽帧）/u, /看过分镜|已取分镜/u],
+    [{ title: '瓦片纹样', watched: true }, /B站资料记录/u, /看过|复盘/u],
+    [{ title: '旧针织样', viewKind: 'full', watched: true, favorite:true }, /收藏/u, /看过|复盘/u],
+    [{ title: '玻璃烛台', favorite: true, reason: '先收藏起来' }, /收藏/u, /看过|看了|视频复盘/u],
+    [{ title: '竹编小篮', score: 14 }, /评分 14 分/u, /看过|看了|视频复盘/u],
+    [{ title: '蓝印花布', sources: ['comment'] }, /评论记录/u, /看过|看了|视频复盘/u],
+    [{ title: '贝壳图册', anecdote: '在日记里整理题材' }, /日记提及/u, /看过|看了|视频复盘/u],
+    [{ title: '露台模型' }, /B站资料记录/u, /看过|看了|视频复盘/u],
+  ];
+  const entries = cases.map(([fields], index) => ({
+    id: 'bv:BV111111111' + index, type: 'video', at: NOW, ...fields,
+  }));
+  assert.equal(ingestBiliEntries(card, entries, CFG, NOW).added, cases.length);
+  for (const [index, [{ title }, expected, mistaken]] of cases.entries()) {
+    const record = card.records.find(row => row.sourceId === entries[index].id);
+    for (const text of [record.title, record.text]) {
+      assert.ok(text.includes(title));
+      assert.match(text, expected, title);
+      assert.doesNotMatch(text, mistaken, title);
+    }
+  }
+});
+
+test('视频的收藏与取帧分别入档，两者继承原有的视频使用限制', () => {
+  const paths=resolveMemoryCardPaths(tempDir());
+  const now=Date.now();
+  const bvid='BV1111111121';
+  const entry={id:'bv:'+bvid,type:'video',title:'夹具青灯展',favorite:true,at:now-1000};
+  const frame={platform:'bili',kind:'frames',isSelf:true,at:now,messageId:bvid,text:entry.title};
+  const ingest=()=>maintainMemoryCard({paths,fullPaths:paths,config:CFG,now,
+    biliEntries:[entry],inboxLines:[JSON.stringify(frame),JSON.stringify(frame)]});
+  ingest();
+  ingest();
+  const card=loadMemoryCard(paths);
+  assert.equal(card.records.filter(row=>row.source==='bili-video').length,2);
+  const verified=card.records.find(row=>row.sourceId==='bili-frame:'+bvid);
+  assert.equal(verified.evidence.reason,'frames');
+  assert.equal(verified.recallCount,0);
+  assert.match(card.records.find(row=>row.sourceId===entry.id).title,/收藏/u);
+  assert.equal(readAllFullRecords(paths).filter(row=>row.evidence?.reason==='frames').length,1);
+  const read=createMemoryCardPromptReader();
+  for(const surface of ['qq','bili','pet']) {
+    assert.match(read(paths,surface,CFG),/取过《夹具青灯展》的画面样本/u);
+  }
+  assert.equal(setMemorySourceModelExcluded(card,verified,true),true);
+  saveMemoryCardOutputs(paths,card,CFG,now);
+  for(const surface of ['qq','bili','pet']) assert.doesNotMatch(read(paths,surface,CFG),/夹具青灯展/u);
+  assert.equal(findEffectiveMemorySources(paths,[verified.sourceId,entry.id]).get(entry.id),null);
+  assert.equal(findEffectiveMemorySources(paths,[verified.sourceId,entry.id]).get(verified.sourceId),null);
+  assert.equal(setMemorySourceModelExcluded(card,card.records.find(row=>row.sourceId===entry.id),false),true);
+  saveMemoryCardOutputs(paths,card,CFG,now);
+  assert.match(read(paths,'pet',CFG),/画面样本/u);
+});
+
+test('只找回仍有普通视频记忆的旧取帧回执，保持早期证据、限制和本机原档', () => {
+  const paths=resolveMemoryCardPaths(tempDir());
+  const card=createEmptyCard(NOW);
+  const kept='BV1111111122',forgotten='BV1111111123';
+  const generic={id:'bv:'+kept,type:'video',title:'夹具待查建筑',favorite:true,at:NOW-1000};
+  ingestBiliEntries(card,[generic],CFG,NOW);
+  card.meta.restrictedSourceRefs=[generic.id];
+  saveMemoryCardOutputs(paths,card,CFG,NOW);
+  const events=path.join(paths.dir,'events');
+  fs.mkdirSync(events);
+  const raw=[kept,forgotten].map(messageId=>JSON.stringify({id:'bili::'+messageId,sourceId:'bv:'+messageId,
+    platform:'bili',isSelf:true,role:'ai',kind:'ai',reason:'frames',audience:'any',
+    messageId,text:messageId===kept?'夹具待查建筑':'旧的冷门建筑',at:NOW-2000})).join('\n')+'\n';
+  const file=path.join(events,'2026-10.jsonl');
+  fs.writeFileSync(file,raw);
+  // An already indexed old receipt is not appended again when a later capture arrives.
+  fs.mkdirSync(path.join(events,'index'));
+  fs.writeFileSync(path.join(events,'index','ids.txt'),[kept,forgotten].map(id=>'bili::'+id).join('\n')+'\n');
+  const later={platform:'bili',kind:'frames',isSelf:true,messageId:kept,text:'新的夹具拍摄',at:NOW};
+  maintainMemoryCard({paths,fullPaths:paths,config:CFG,now:NOW,inboxLines:[JSON.stringify(later)]});
+  const migrated=loadMemoryCard(paths);
+  const proof=migrated.records.find(row=>row.sourceId==='bili-frame:'+kept);
+  assert.equal(proof.evidence.at,new Date(NOW-2000).toISOString(),'the older receipt precedes any later observation');
+  assert.ok(!migrated.records.some(row=>row.sourceId==='bili-frame:'+forgotten));
+  assert.equal(fs.readFileSync(file,'utf8'),raw);
+  assert.doesNotMatch(createMemoryCardPromptReader()(paths,'bili',CFG),/夹具待查建筑/u);
+  maintainMemoryCard({paths,fullPaths:paths,config:CFG,now:NOW});
+  assert.equal(readAllFullRecords(paths).filter(row=>row.sourceId===proof.sourceId).length,1);
+});
+
+test('既有审批可继续使用原来的真实取帧编号，普通视频索引不能替代它', () => {
+  const scope={scope:'bili',platform:'bili',conversationKey:'bili',isSelf:true,audience:'any'};
+  const videos=['BV1111111124','BV1111111125'];
+  const sources=videos.flatMap((bvid,index)=>[
+    {...scope,source:'bili-video',sourceId:(index?'bili-frame:':'bv:')+bvid,
+      evidence:{reason:'frames',messageId:bvid,at:new Date(NOW-1000).toISOString()}},
+    {...scope,source:'bili-thought',sourceId:'whale-thought:'+index,text:'我喜欢看纪录片。',
+      evidence:{reason:'shared-thought',messageId:bvid,at:new Date(NOW).toISOString()}},
+  ]);
+  const habit='选片时可以自然提起自己喜欢看纪录片。';
+  assert.equal(biliPreferenceHasSources(habit,sources),true);
+  assert.equal(biliPreferenceHasSources(habit,[{...sources[0],evidence:null},...sources.slice(1)]),false);
+});
+
+test('已有取帧全量档时，旧撞号修复不把已退出日常的取帧重新加入', () => {
+  const paths=resolveMemoryCardPaths(tempDir());
+  const card=createEmptyCard(NOW);
+  const bvid='BV1111111126', sourceId='bv:'+bvid;
+  addMemoryRecord(card,{source:'bili-video',sourceId,scope:'bili',platform:'bili',isSelf:true,conversationKey:'bili',
+    evidence:{platform:'bili',conversationKey:'bili',reason:'frames',messageId:bvid,at:new Date(NOW-1000).toISOString()},
+    text:'取过厂房的画面样本。',createdAt:NOW-1000},CFG,NOW);
+  assert.equal(archiveDecayedToFull(paths,card,CFG,NOW),1);
+  card.records=[];
+  ingestBiliEntries(card,[{id:sourceId,type:'video',title:'待回访的厂房',favorite:true,at:NOW}],CFG,NOW);
+  saveMemoryCardOutputs(paths,card,CFG,NOW);
+  const events=path.join(paths.dir,'events');
+  fs.mkdirSync(events);
+  fs.writeFileSync(path.join(events,'2026-10.jsonl'),JSON.stringify({id:'bili::'+bvid,sourceId,
+    platform:'bili',isSelf:true,reason:'frames',messageId:bvid,text:'厂房',at:NOW-1000})+'\n');
+  maintainMemoryCard({paths,fullPaths:paths,config:CFG,now:NOW});
+  assert.ok(!loadMemoryCard(paths).records.some(row=>row.evidence?.reason==='frames'));
+  assert.equal(readAllFullRecords(paths).filter(row=>row.evidence?.reason==='frames').length,1);
+});
+
+test('维护时按同源索引修正旧 B 站生成标签并保留原记录和正文细节', () => {
+  const paths = resolveMemoryCardPaths(tempDir());
+  const card = createEmptyCard(NOW);
+  const sourceId = 'bv:BV1111111120';
+  const original = addMemoryRecord(card, {
+    source: 'bili-video', sourceId, scope: 'bili', platform: 'bili', title: '看过《油纸灯罩》',
+    text: '在 B 站看了《油纸灯罩》：记下了封面有四条花纹。', createdAt: NOW,
+  }, CFG, NOW).record;
+  original.recallCount = 3;
+  card.meta.sourceSeen = [sourceId];
+  saveMemoryCardOutputs(paths, card, CFG, NOW);
+  maintainMemoryCard({ paths, config: CFG, now: NOW });
+
+  const biliEntries = [{ id: sourceId, type: 'video', title: '灯罩的新标题', favorite: true }];
+  const first = maintainMemoryCard({ paths, config: CFG, now: NOW, biliEntries });
+  assert.equal(first.bili, 0, '只纠正同源标签，不重计一次摄取');
+  assert.equal(first.changed, true);
+  const updated = loadMemoryCard(paths).records;
+  assert.equal(updated.length, 1);
+  assert.equal(updated[0].id, original.id);
+  assert.equal(updated[0].recallCount, 3);
+  assert.match(updated[0].title, /收藏.*油纸灯罩/u);
+  assert.match(updated[0].text, /收藏.*油纸灯罩.*封面有四条花纹/u);
+  assert.doesNotMatch(updated[0].text, /在 B 站看了|灯罩的新标题/u);
+  assert.equal(maintainMemoryCard({ paths, config: CFG, now: NOW, biliEntries }).changed, false);
+});
+
+test('旧复盘卡按凭据显示，桌宠和全量档不会拿到未证实的原标签', () => {
+  const paths = resolveMemoryCardPaths(tempDir());
+  const now = Date.now();
+  const card = createEmptyCard(now);
+  const sourceId = 'bv:BV1111111123';
+  const record = addMemoryRecord(card, {
+    source:'bili-video', sourceId, scope:'bili', platform:'bili',
+    title:'【视频复盘、收藏】《试验灯塔》', text:'【视频复盘、收藏】《试验灯塔》：封面是蓝色。', createdAt:now,
+  }, CFG, now).record;
+  card.meta.sourceSeen = [sourceId];
+  saveMemoryCardOutputs(paths, card, CFG, now);
+  const oldFrame = {...record,id:'old-frame',sourceId:'bv:BV1111111124',
+    title:'【看过分镜】《试验场景》',text:'【看过分镜】《试验场景》'};
+  fs.writeFileSync(paths.fullJsonl, [record,oldFrame].map(row=>JSON.stringify(row)).join('\n')+'\n');
+  const readPrompt = createMemoryCardPromptReader();
+  const before = readPrompt(paths, 'pet', {...CFG, injectMaxChars:{pet:1500}});
+  assert.match(before, /【收藏】《试验灯塔》/u);
+  assert.doesNotMatch(before, /视频复盘/u);
+  const [archived,archivedFrame] = readAllFullRecords(paths);
+  assert.equal(archived.id, record.id);
+  assert.equal(archived.text,'【收藏】《试验灯塔》：封面是蓝色。');
+  assert.equal(archivedFrame.text,'【存档分镜记录】《试验场景》');
+  const updated = maintainMemoryCard({paths, now, config:CFG, biliEntries:[
+    {id:sourceId, title:'试验灯塔', viewKind:'full', viewEvidence:'frame-sample', viewedAt:new Date(now).toISOString(), favorite:true},
+  ]});
+  assert.equal(updated.bili,0);
+  assert.equal(loadMemoryCard(paths).records[0].id,record.id);
+  assert.match(readPrompt(paths, 'pet', {...CFG, injectMaxChars:{pet:1500}}), /存档复盘素材（索引标注抽帧）、收藏/u);
+});
+
+test('legacy prompt exports keep their text without telling the role to read all sources in the first person', () => {
+  const paths=resolveMemoryCardPaths(tempDir());
+  const legacy='历史例句仍应可读。\n\n（这些是你自己经历过的事，用「我」来读——「我回」后面那句话就是你自己当时说的；和主人的记忆最重要。）';
+  fs.writeFileSync(paths.promptQq,legacy);
+  const oldBili='旧公开资料保留。\n\n（这些只是你自己的公开经历；不要在 B 站公开提到 QQ 群、QQ 号或群昵称。）';
+  fs.writeFileSync(paths.promptBili,oldBili);
+  const read=createMemoryCardPromptReader();
+  for (const platform of ['qq','pet','bili']) {
+    const text=read(paths,platform);
+    assert.match(text,/按每条来源区分原话、资料和实际动作/u);
+    assert.doesNotMatch(text,/这些(?:只是|是)你自己的?(?:经历过的事|公开经历)/u);
+    assert.match(text,platform==='bili'?/旧公开资料保留|QQ 群、QQ 号和群昵称/u:/历史例句仍应可读/u);
+  }
+  assert.equal(fs.readFileSync(paths.promptQq,'utf8'),legacy);
+  assert.equal(fs.readFileSync(paths.promptBili,'utf8'),oldBili);
+});
+
 test('隐私：QQ 私事默认不进 B站 提示词；密钥/手机号在入库前被隐藏', () => {
   const card = createEmptyCard(NOW);
   ingestInboxLines(card, [
@@ -118,6 +320,62 @@ test('隐私：QQ 私事默认不进 B站 提示词；密钥/手机号在入库�
   assert.doesNotMatch(biliPrompt, /今天想你了/);
   const qqPrompt = renderMemoryCard(card, { config: CFG, platform: 'qq', maxChars: 2000, now: NOW });
   assert.match(qqPrompt, /今天想你了/);
+});
+
+test('最近 QQ 原话只在可见时进入各端提示，受限原话仍可在本地检查', () => {
+  const card = createEmptyCard(NOW);
+  const config = normalizeMemoryCardConfig({ includeQqInBili: true });
+  const conversationKey = 'group:20001';
+  const visible = '周六的电影票已经买好了';
+  const sensitive = '从老书柜里找出一封旧信';
+  const localOnly = '这一页手稿留在桌面上';
+  for (const [index, fields] of [
+    { text: visible },
+    { text: sensitive, sensitive: true },
+    { text: localOnly, localOnly: true },
+  ].entries()) {
+    const added = addMemoryRecord(card, {
+      source: 'qq-group', sourceId: `qq:${conversationKey}:${index + 1}`, conversationKey,
+      direct: true, createdAt: NOW - (index + 1) * 60_000, ...fields,
+    }, config, NOW);
+    assert.equal(added.added, true);
+  }
+
+  const { promptQq, promptPet, promptBili, full } = saveMemoryCardOutputs(resolveMemoryCardPaths(tempDir()), card, config, NOW);
+  for (const [platform, prompt] of [['qq', promptQq], ['pet', promptPet], ['bili', promptBili]]) {
+    assert.ok(prompt.includes(visible), `${platform} 应保留可见原话`);
+    if (platform !== 'bili') assert.match(prompt, /## 今天聊过的/);
+    assert.deepEqual([sensitive, localOnly].filter(text => prompt.includes(text)), [], `${platform} 提示不应包含受限原话`);
+  }
+  assert.ok(full.includes(sensitive), '本地完整视图应保留敏感原话');
+  assert.ok(full.includes(localOnly), '本地完整视图应保留本地专用原话');
+});
+
+test('可核摘要引到受限来源时从 QQ 和桌宠提示剔除，其余可见原话仍可单独出现', () => {
+  const card = createEmptyCard(NOW);
+  const conversationKey = 'group:20001';
+  const restrictedSource = `qq:${conversationKey}:11`;
+  card.meta.restrictedSourceRefs = [restrictedSource];
+  const addLine = (sourceId, text) => addMemoryRecord(card, {
+    source: 'qq-group', sourceId, conversationKey, direct: true, createdAt: NOW - 60_000, text,
+  }, CFG, NOW).record;
+  const hidden = addLine(restrictedSource, '这条带着受限来源编号的原话曾经重新入卡');
+  const visible = addLine(`qq:${conversationKey}:12`, '周五散场以后约好一起走到地铁口');
+  const blockedEpisode = '这段旧摘要混入了后来受限的来源';
+  const archivedEpisode = '这是原始记录自然归档后的另一段回忆';
+  const narrative = { episodes: [
+    { id: 'ep-restricted', date: '2026-10-21', conv: '群里', text: blockedEpisode,
+      covers: [restrictedSource, visible.id], inputRefs: [restrictedSource, visible.id] },
+    { id: 'ep-archived', date: '2026-10-20', conv: '群里', text: archivedEpisode,
+      covers: ['mem_archived'], inputRefs: ['mem_archived'] },
+  ] };
+
+  for (const platform of ['qq', 'pet']) {
+    const prompt = renderMemoryCard(card, { platform, config: CFG, now: NOW, narrative });
+    assert.deepEqual([blockedEpisode, hidden.text].filter(text => prompt.includes(text)), [], `${platform} 不应带入受限来源或其摘要`);
+    assert.ok(prompt.includes(visible.text), `${platform} 应恢复混合摘要里的可见原话`);
+    assert.ok(prompt.includes(archivedEpisode), `${platform} 应保留自然归档后的普通摘要`);
+  }
 });
 
 test('遗忘：不重要的一天降一档，最后彻底忘掉；主人重要记忆和锚点不动', () => {
@@ -261,6 +519,146 @@ test('维护：写 4 份文件；第二次维护幂等（不重复摄取）', ()
   assert.equal(second.bili, 0);
 });
 
+test('部分导出失败后，空闲维护从已提交的主卡及全量档补写', t => {
+  for (const name of ['promptBili', 'fullMarkdown']) {
+    const paths = resolveMemoryCardPaths(tempDir());
+    const run = now => {
+      const inbox = readInboxSince(paths, loadMemoryCard(paths)?.meta.inboxCursor);
+      return maintainMemoryCard({ paths, fullPaths: paths, config: CFG, now,
+        inboxLines: inbox.lines, inboxCursor: inbox.nextCursor });
+    };
+    run(NOW);
+    const priorOutput = fs.readFileSync(paths[name], 'utf8');
+    assert.ok(appendMemoryInboxEvent(paths, { platform: 'bili', kind: 'frames', isSelf: true,
+      messageId: 'BV1f4411M7QC', at: NOW + 1000, text: '公开作品里看到了新做的纸桥实验' }));
+    assert.ok(appendMemoryInboxEvent(paths, { platform: 'qq', kind: 'private', isOwner: true, direct: true,
+      messageId: 'private-1', at: NOW + 1000, text: '主人私下约好了周末一起收拾旧书' }));
+    const rename = fs.renameSync;
+    const fault = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === paths[name]) throw Error('injected export interruption');
+      return rename(from, to);
+    });
+    try { assert.throws(() => run(NOW + 1000), /injected export interruption/); }
+    finally { fault.mock.restore(); }
+
+    const committed = fs.readFileSync(paths.json, 'utf8');
+    const archive = fs.readFileSync(paths.fullJsonl, 'utf8');
+    const cursor = loadMemoryCard(paths).meta.inboxCursor;
+    assert.equal(readInboxSince(paths, cursor).lines.length, 0);
+    assert.equal(fs.readFileSync(paths[name], 'utf8'), priorOutput);
+    const retry = run(NOW + 2000);
+    assert.equal(retry.changed, false);
+    assert.equal(retry.full.added, 0);
+    assert.notEqual(retry.noop, true, name);
+    assert.match(fs.readFileSync(paths[name], 'utf8'), /纸桥实验/);
+    assert.doesNotMatch(fs.readFileSync(paths.promptBili, 'utf8'), /收拾旧书/);
+    assert.equal(fs.readFileSync(paths.json, 'utf8'), committed);
+    assert.equal(fs.readFileSync(paths.fullJsonl, 'utf8'), archive);
+    assert.equal(run(NOW + 3000).noop, true);
+  }
+});
+
+test('安静维护各自补齐缺失的 B 站提示和全量 Markdown', () => {
+  const paths = resolveMemoryCardPaths(tempDir());
+  const run = now => maintainMemoryCard({ paths, fullPaths: paths, config: CFG, now });
+  run(NOW);
+  for (const name of ['promptBili', 'fullMarkdown']) {
+    const otherGroup = name === 'promptBili' ? paths.fullMarkdown : paths.promptQq;
+    fs.utimesSync(otherGroup, new Date(NOW), new Date(NOW));
+    const previousMtime = fs.statSync(otherGroup).mtimeMs;
+    fs.renameSync(paths[name], `${paths[name]}.hold`);
+    assert.notEqual(run(NOW + 1000).noop, true, name);
+    assert.ok(fs.existsSync(paths[name]), name);
+    assert.equal(fs.statSync(otherGroup).mtimeMs, previousMtime, '只补当前缺失的导出组');
+    assert.equal(run(NOW + 2000).noop, true);
+  }
+});
+
+test('旧目录可以回读提示，启用主卡并完成导出后缺卡不回读旧提示', () => {
+  const paths = resolveMemoryCardPaths(tempDir());
+  fs.writeFileSync(paths.promptBili, '旧布局的公开提示');
+  assert.equal(createMemoryCardPromptReader()(paths, 'bili', CFG), '旧布局的公开提示');
+
+  maintainMemoryCard({ paths, config: CFG, now: NOW });
+  fs.renameSync(paths.json, `${paths.json}.hold`);
+  fs.writeFileSync(paths.promptBili, '之前导出的公开提示');
+  assert.equal(createMemoryCardPromptReader()(paths, 'bili', CFG), '');
+});
+
+test('桌宠投影按实际行收集来源，保留叙事所覆盖的记录和原消息编号', () => {
+  const paths = resolveMemoryCardPaths(tempDir());
+  const card = createEmptyCard(NOW);
+  const add = (sourceId, text, options = {}) => addMemoryRecord(card, {
+    source: 'qq-group', platform: 'qq', scope: 'shared', createdAt: NOW,
+    sourceId, pinned: true, text, ...options,
+  }, CFG, NOW).record;
+  const anchor = add('qq:group:20001:10', '木制地球仪放在新书柜');
+  const covered = add('qq:group:20001:11', '从展厅带回来了一张星图');
+  const foreign = add('qq:private:20003:12', '另一个私聊收件人安排的行程', { private: true, conversationKey: 'private:20003' });
+  const narrative = { episodes: [
+    { id: 'ep-covered', date: '2026-10-21', text: '回程一起收好了星图', covers: [covered.id, 'mem_archived_chart'],
+      inputRefs: [covered.id, covered.sourceId, 'mem_archived_chart'] },
+  ] };
+  saveNarrative(paths.dir, narrative);
+  saveMemoryCardOutputs(paths, card, CFG, NOW);
+  const readView = createMemoryCardPromptReader({ withSources: true });
+  const plain = createMemoryCardPromptReader();
+  const all = readView(paths, 'pet', CFG);
+  const sourceOfSummary = 'narrative|' + narrativeSourceVersion(loadNarrative(paths.dir).episodes[0]);
+  assert.equal(all.text, plain(paths, 'pet', CFG));
+  assert.match(all.text, /回程一起收好了星图/);
+  assert.doesNotMatch(all.text, /从展厅带回来了一张星图/);
+  assert.deepEqual(new Set(all.sourceRefs), new Set([sourceOfSummary, ...[
+    anchor.id, anchor.sourceId, covered.id, covered.sourceId, 'mem_archived_chart', foreign.id, foreign.sourceId,
+  ].map(id => 'memory|' + id)]));
+
+  const ownerOptions = { ownerKey: 'private:20001' };
+  const owner = readView(paths, 'pet', CFG, ownerOptions);
+  assert.doesNotMatch(owner.text, /另一个私聊收件人/);
+  assert.ok(!owner.sourceRefs.includes('memory|' + foreign.id));
+  card.meta.restrictedSourceRefs = [covered.sourceId];
+  fs.writeFileSync(paths.json, JSON.stringify(card));
+  const restricted = readView(paths, 'pet', CFG, ownerOptions);
+  assert.doesNotMatch(restricted.text, /回程一起收好了星图/);
+  assert.deepEqual(new Set(restricted.sourceRefs), new Set(['memory|' + anchor.sourceId, 'memory|' + anchor.id]));
+
+  const readAccess = createMemorySourceAccess(paths.json);
+  const anchorSource = 'memory|' + anchor.id;
+  assert.equal(purposeSourcesAllowed([sourceOfSummary], readAccess()), false);
+  card.meta.restrictedSourceRefs = [];
+  fs.writeFileSync(paths.json, JSON.stringify(card));
+  assert.ok(purposeSourcesAllowed([sourceOfSummary, anchorSource], readAccess()));
+  fs.writeFileSync(paths.narrative, '{');
+  assert.equal(purposeSourcesAllowed([sourceOfSummary], readAccess()), false);
+  assert.ok(purposeSourcesAllowed([anchorSource], readAccess()));
+});
+
+test('桌宠投影的段落裁剪与硬截断均只保留进入请求的行来源', () => {
+  const paths = resolveMemoryCardPaths(tempDir());
+  const card = createEmptyCard(NOW);
+  const rows = ['木梯和铜铃', '青砖和算盘', '皮箱和口琴'].map((text, index) => addMemoryRecord(card, {
+    platform: 'qq', scope: 'shared', sourceId: 'qq:group:20001:' + index, source: 'qq-group',
+    text: text.repeat(39), pinned: true, createdAt: NOW, importance: 99 - index,
+  }, CFG, NOW).record);
+  const narrative = { episodes: [
+    { id: 'ep-over-budget', date: '2026-10-21', text: '湖边的回忆太长。'.repeat(26), covers: ['mem_long_episode'] },
+  ] };
+  saveNarrative(paths.dir, narrative);
+  saveMemoryCardOutputs(paths, card, CFG, NOW);
+  const readView = createMemoryCardPromptReader({ withSources: true });
+  const projection = readView(paths, 'pet', { ...CFG, injectMaxChars: { pet: 400 } });
+  assert.equal(projection.text.length, 400);
+  assert.match(projection.text, /木梯和铜铃/);
+  assert.doesNotMatch(projection.text, /皮箱和口琴|湖边的回忆/);
+  assert.ok(projection.sourceRefs.every(ref => !ref.startsWith('narrative|') && ref !== 'memory|mem_long_episode'));
+  assert.ok(projection.sourceRefs.includes('memory|' + rows[0].id));
+  assert.ok(!projection.sourceRefs.includes('memory|' + rows[2].id));
+  const fullText = readView(paths, 'pet', CFG).text;
+  const secondLine = fullText.split('\n').find(line => line.includes('青砖和算盘'));
+  assert.ok(secondLine);
+  assert.equal(projection.sourceRefs.includes('memory|' + rows[1].id), fullText.indexOf(secondLine) < 399);
+});
+
 test('补跑：DSH 关了几天后，一次整理能按错过天数连续降档', () => {
   const card = createEmptyCard(NOW - 30 * DAY_MS);
   const record = addMemoryRecord(card, {
@@ -300,6 +698,83 @@ test('全量卡：衰减卡遗忘后，JSONL 仍保留完整正文且永远清�
   assert.doesNotMatch(renderMemoryCard(card, { config: CFG, platform: 'qq', maxChars: 2000, now: NOW }), /冷门视频/);
   // 全量卡没有 prompt 注入文件
   assert.equal(Object.prototype.hasOwnProperty.call(paths, 'promptFull'), false);
+});
+
+test('全量记忆的部分落盘和主卡提交失败都可跨三端重试', t => {
+  for (const failure of ['card', 'stats', 'partial-archive']) {
+    const paths = resolveMemoryCardPaths(tempDir());
+    const run = (now = NOW) => {
+      const inbox = readInboxSince(paths, loadMemoryCard(paths)?.meta.inboxCursor);
+      return maintainMemoryCard({paths, fullPaths:paths, config:CFG, inboxLines:inbox.lines, inboxCursor:inbox.nextCursor, now});
+    };
+    run();
+    for (const event of [
+      {platform:'qq', kind:'private', messageId:'qq-1', isOwner:true, direct:true, conversationKey:'private:112233',
+        text:'主人第一次跟角色谈到在窗边养罗勒草的办法'},
+      {platform:'bili', kind:'frames', isSelf:true, messageId:'BV1f4411M7QC', text:'在公开作品看到了科普演示的画面'},
+      {platform:'pet', isOwner:true, isSelf:false, messageId:'pet-1', conversationKey:'pet', text:'桌宠这边约好周三一起做阅读笔记'},
+    ]) assert.ok(appendMemoryInboxEvent(paths, {...event, at:NOW+1000}));
+    const before = loadMemoryCard(paths).meta.inboxCursor;
+    const originalRename = fs.renameSync;
+    const originalAppend = fs.appendFileSync;
+    const fault = failure !== 'partial-archive'
+      ? t.mock.method(fs, 'renameSync', (src,dest) => {
+        if (dest === (failure === 'stats' ? paths.fullStats : paths.json)) throw Error('injected interruption');
+        return originalRename(src,dest);
+      })
+      : t.mock.method(fs, 'appendFileSync', (file,text,options) => {
+        if (file !== paths.fullJsonl) return originalAppend(file,text,options);
+        const lines = String(text).split('\n');
+        const next = Buffer.from(lines[1]);
+        const han = next.findIndex(byte=>byte>=0xe0 && byte<=0xef);
+        assert.ok(han>=0);
+        originalAppend(file,Buffer.concat([Buffer.from(lines[0]+'\n'),next.subarray(0,han+1)]),options);
+        throw Error('injected interruption');
+      });
+    try { assert.throws(() => run(NOW+1000), /injected interruption/); }
+    finally { fault.mock.restore(); }
+    assert.deepEqual(loadMemoryCard(paths).meta.inboxCursor, before);
+    const retry = run(NOW+2000);
+    const raw = fs.readFileSync(paths.fullJsonl,'utf8');
+    const archived = raw.split('\n').flatMap(line => {
+      try { return [JSON.parse(line)]; } catch { return []; }
+    });
+    assert.deepEqual(archived.map(row=>row.platform).sort(),['bili','pet','qq'],failure);
+    assert.equal(new Set(archived.map(row=>row.id)).size,3);
+    assert.ok(retry.card.records.every(row=>row.fullArchivedAt));
+    assert.equal(readInboxSince(paths,retry.card.meta.inboxCursor).lines.length,0);
+    assert.equal(fullMemoryCardStatus(paths,CFG).records,3);
+    assert.equal(fullMemoryCardStatus(paths,CFG).counts.pet,1);
+    run(NOW+3000);
+    assert.equal(fs.readFileSync(paths.fullJsonl,'utf8'),raw);
+  }
+});
+
+test('没有新来信时也提交恢复出的全量归档标记', () => {
+  const paths = resolveMemoryCardPaths(tempDir());
+  const card = createEmptyCard(NOW);
+  addMemoryRecord(card,{text:'已保存的桌宠临时承诺需要在恢复后保留',platform:'pet',scope:'pet'},CFG,NOW);
+  saveMemoryCardOutputs(paths,card,CFG,NOW);
+  assert.equal(archiveDecayedToFull(paths,card,CFG,NOW+1000),1);
+  assert.equal(loadMemoryCard(paths).records[0].fullArchivedAt,'');
+  maintainMemoryCard({paths,fullPaths:paths,config:CFG,now:NOW+2000});
+  assert.equal(loadMemoryCard(paths).records[0].fullArchivedAt,new Date(NOW+1000).toISOString());
+  assert.equal(fullMemoryCardStatus(paths,CFG).records,1);
+});
+
+test('旧版全量统计中的桌宠空计数从归档复核，查询保持只读', () => {
+  const paths = resolveMemoryCardPaths(tempDir());
+  const card = createEmptyCard(NOW);
+  addMemoryRecord(card,{text:'桌宠期间关于读书和写作的完整回忆',platform:'pet',scope:'pet'},CFG,NOW);
+  archiveDecayedToFull(paths,card,CFG,NOW);
+  const stats = JSON.parse(fs.readFileSync(paths.fullStats,'utf8'));
+  stats.counts.pet = null;
+  const legacy = JSON.stringify(stats);
+  fs.writeFileSync(paths.fullStats,legacy);
+  assert.equal(fullMemoryCardStatus(paths,CFG).counts.pet,1);
+  assert.equal(fs.readFileSync(paths.fullStats,'utf8'),legacy);
+  archiveDecayedToFull(paths,card,CFG,NOW+1000);
+  assert.equal(JSON.parse(fs.readFileSync(paths.fullStats,'utf8')).counts.pet,1);
 });
 
 test('全量卡：归档在衰减之前；补跑也不会漏档', () => {
@@ -515,7 +990,7 @@ test('合并事件：任意多条记忆可合并为一个，默认置顶，不�
   assert.equal(mixed2.event.pinned, false);
 });
 
-test('QQ 记忆包含她自己的发言：主人记录合并回复；没有对应主人时单独记 self', () => {
+test('QQ 记忆逐条保留角色发言和送达编号，旧卡按时间配的答复只留在本机', () => {
   const card = createEmptyCard(NOW - 10 * DAY_MS);
   const ownerLine = JSON.stringify({
     at: new Date(NOW - 5 * 60_000).toISOString(), kind: 'private', sender: '主人', senderId: '1',
@@ -523,29 +998,32 @@ test('QQ 记忆包含她自己的发言：主人记录合并回复；没有对�
   });
   const selfLine = JSON.stringify({
     at: new Date(NOW - 4 * 60_000).toISOString(), kind: 'private', sender: '角色', senderId: '2',
-    isSelf: true, private: true, conversationKey: 'private:1', text: 'wo也想你，抱抱',
+    isSelf: true, private: true, conversationKey: 'private:1', messageId:'88', text: 'wo也想你，抱抱',
   });
   const first = ingestInboxLines(card, [ownerLine, selfLine], CFG, NOW);
-  assert.equal(first.added, 1, 'self 应并进主人记录，不新增第二条');
+  assert.equal(first.added, 2);
   const owner = card.records.find((record) => record.tags.includes('owner'));
   assert.ok(owner);
-  assert.equal(owner.botReply, 'wo也想你，抱抱');
+  assert.equal(owner.botReply, '');
   assert.equal(owner.conversationKey, 'private:1');
+  assert.equal(card.records.find(record=>record.isSelf).sourceId,'qq:private:1:88');
+  assert.equal(ingestInboxLines(card,[selfLine],CFG,NOW).added,0);
 
   const selfOnly = ingestInboxLines(card, [JSON.stringify({
     at: new Date(NOW - 60_000).toISOString(), kind: 'group', sender: '角色', senderId: '2',
     isSelf: true, private: false, conversationKey: 'group:9', text: '这个视频好可爱呀',
   })], CFG, NOW);
   assert.equal(selfOnly.added, 1);
-  const selfRecord = card.records.find((record) => record.isSelf);
+  const selfRecord = card.records.find((record) => record.isSelf && record.conversationKey === 'group:9');
   assert.ok(selfRecord);
   assert.equal(selfRecord.source, 'qq-self');
   assert.equal(selfRecord.scope, 'qq');
-  const rendered = renderMemoryCard(card, { config: CFG, full: true, now: NOW });
-  // 2026-10-30：注入版已经改成第一人称「我回」（见 PITFALLS #83 关联修复），
-  // 断言跟着实现走；全量导出/UI 仍是「她回」（见 P2 文档同步项）。
-  assert.match(rendered, /我回：wo也想你/);
+  owner.botReply = '旧卡根据相距几分钟猜了一条回复';
+  const rendered = renderMemoryCard(card, { config: CFG, platform:'qq', now: NOW });
+  assert.match(rendered,/wo也想你/);
+  assert.doesNotMatch(rendered,/我回：wo也想你|旧卡根据相距几分钟猜了一条回复/);
   assert.match(rendered, /这个视频好可爱呀/);
+  assert.match(renderMemoryCard(card,{config:CFG,platform:'all',full:true,now:NOW}),/关联未核实.*旧卡根据相距几分钟/);
 });
 
 test('配置收敛：坏值回默认/夹到安全范围，不产生 NaN', () => {
@@ -612,6 +1090,29 @@ test('桌宠对话：同一张记忆卡、platform/scope 独立，默认不进 B
   assert.equal(appendMemoryInboxEvent(paths, { platform: 'pet', text: '桌宠 inbox 测试', isOwner: true, private: true, conversationKey: 'pet' }), true);
   const line = JSON.parse(fs.readFileSync(paths.inbox, 'utf8').trim());
   assert.equal(line.platform, 'pet');
+});
+
+test('桌宠答复按原消息绑定，插入的主动提醒不占另一个问题', () => {
+  const early = 'u-00000000-0000-4000-8000-000000000001';
+  const late = 'u-00000000-0000-4000-8000-000000000002';
+  const hint = 'p-00000000-0000-4000-8000-000000000003';
+  const owner = {platform:'pet',kind:'private',conversationKey:'pet',senderId:'local-client',isOwner:true};
+  const assistant = {platform:'pet',kind:'private',conversationKey:'pet',isSelf:true};
+  const events = [
+    {...owner,messageId:early,text:'先问窗边那盆绿植怎么浇水。',at:NOW},
+    {...owner,messageId:late,text:'再问下午的阅读材料在哪里。',at:NOW+1},
+    {...assistant,messageId:hint,replyToMessageId:'',text:'这个时间可以休息一下。',at:NOW+2},
+    {...assistant,messageId:'a-00000000-0000-4000-8000-000000000004',replyToMessageId:early,
+      text:'等表土干一些再浇水。',at:NOW+3},
+    {...assistant,messageId:'a-00000000-0000-4000-8000-000000000005',replyToMessageId:late,
+      text:'下午的材料在书桌左边。',at:NOW+4},
+  ];
+  const card = createEmptyCard(NOW);
+  ingestInboxLines(card, events.map(item=>JSON.stringify(item)), CFG, NOW+10);
+  assert.equal(card.records.find(row=>row.sourceId==='pet:'+early)?.botReply, events[3].text);
+  assert.equal(card.records.find(row=>row.sourceId==='pet:'+late)?.botReply, events[4].text);
+  assert.equal(card.records.find(row=>row.sourceId==='pet:'+hint)?.text, events[2].text);
+  assert.equal(card.records.filter(row=>row.source==='pet-self').length,1);
 });
 
 test('桌宠记忆在提示词预算里不会被普通最近记忆挤掉', () => {  const card = createEmptyCard(NOW);
@@ -876,6 +1377,63 @@ test('inbox 水位：只消费新行、轮转不丢未读、重读不抬高 reca
   assert.equal(readInboxSince(paths, rotated.nextCursor).lines.length, 0);
 });
 
+test('inbox 有多代积压时分批持久化水位，旧 .1 和未写完的 UTF-8 行都保留', () => {
+  const paths = resolveMemoryCardPaths(tempDir());
+  const event = (id) => ({
+    at: NOW + id, text: `第 ${id} 条中文原话🎬`, senderId: '10001', direct: true,
+    conversationKey: 'group:20001', messageId: String(id),
+  });
+  fs.writeFileSync(`${paths.inbox}.1`, `${JSON.stringify(event(0))}\n`);
+  for (let i = 1; i < 6; i++) assert.equal(appendMemoryInboxEvent(paths, event(i), { maxBytes: 1 }), true);
+  const partial = Buffer.from(`${JSON.stringify(event(6))}\n`);
+  const split = partial.indexOf(Buffer.from('🎬')) + 1;
+  fs.appendFileSync(paths.inbox, partial.subarray(0, split));
+
+  const seen = [];
+  for (let i = 0; i < 3; i++) {
+    const batch = readInboxSince(paths, loadMemoryCard(paths)?.meta?.inboxCursor, { maxLines: 2 });
+    seen.push(...batch.lines.map(line => Number(JSON.parse(line).messageId)));
+    maintainMemoryCard({ paths, now: NOW, inboxLines: batch.lines, inboxCursor: batch.nextCursor });
+  }
+  assert.deepEqual(seen, [0, 1, 2, 3, 4, 5]);
+  assert.deepEqual(readInboxSince(paths, loadMemoryCard(paths).meta.inboxCursor).lines, []);
+  fs.appendFileSync(paths.inbox, partial.subarray(split));
+  const final = readInboxSince(paths, loadMemoryCard(paths).meta.inboxCursor);
+  assert.deepEqual(final.lines.map(line => JSON.parse(line)), [event(6)]);
+});
+
+test('原文归档部分成功后，失败不会提交 inbox 水位，重试每条证据只归档一次', () => {
+  const paths = resolveMemoryCardPaths(tempDir());
+  const now = new Date(2026, 9, 12, 12).getTime();
+  const future = new Date(2026, 10, 12, 12).getTime();
+  const append = (at, id) => appendMemoryInboxEvent(paths, {
+    at, text: `这条月档案要可恢复 ${id}`, direct: true, conversationKey: 'group:20001', messageId: id,
+  });
+  assert.equal(append(now, '1'), true);
+  const first = readInboxSince(paths);
+  maintainMemoryCard({ paths, now, inboxLines: first.lines, inboxCursor: first.nextCursor });
+  assert.equal(append(now + 60_000, '2'), true);
+  assert.equal(append(future, '3'), true);
+  const events = path.join(paths.dir, 'events');
+  const inaccessible = path.join(events, '2026-11.jsonl');
+  fs.mkdirSync(inaccessible);
+
+  const committed = loadMemoryCard(paths).meta.inboxCursor;
+  const batch = readInboxSince(paths, committed);
+  assert.throws(() => maintainMemoryCard({
+    paths, now, inboxLines: batch.lines, inboxCursor: batch.nextCursor,
+  }), /保留 inbox 水位/);
+  assert.deepEqual(loadMemoryCard(paths).meta.inboxCursor, committed);
+  fs.rmdirSync(inaccessible);
+  const retried = readInboxSince(paths, loadMemoryCard(paths).meta.inboxCursor);
+  assert.deepEqual(retried.lines, batch.lines);
+  maintainMemoryCard({ paths, now, inboxLines: retried.lines, inboxCursor: retried.nextCursor });
+  assert.deepEqual(readInboxSince(paths, loadMemoryCard(paths).meta.inboxCursor).lines, []);
+  const archived = ['2026-10.jsonl','2026-11.jsonl'].flatMap(file =>
+    fs.readFileSync(path.join(events, file), 'utf8').trim().split('\n').map(line => JSON.parse(line).messageId));
+  assert.deepEqual(archived, ['1', '2', '3']);
+});
+
 test('注入预算分层：叙事 ≤40%，今天/桌宠的原始事实保底（P1-3）', () => {
   const card = createEmptyCard(NOW);
   const old = [];
@@ -905,7 +1463,7 @@ test('注入预算分层：叙事 ≤40%，今天/桌宠的原始事实保底（
     episodes: old.map((record, i) => ({
       id: `ep_budget_${i}`, date: '2026-09-01', conv: '群里', title: `旧事 ${i}`,
       text: `旧事回忆正文 ${i}，写得比较长，用来把叙事预算占满。`,
-      covers: [record.id], at: NOW - i * 1000,
+      covers: [record.id], inputRefs: [record.id], at: NOW - i * 1000,
     })),
   };
   const out = renderMemoryCard(card, { config: CFG, platform: 'qq', maxChars: 900, now: NOW, narrative });

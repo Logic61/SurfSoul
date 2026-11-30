@@ -29,6 +29,7 @@ import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { config } from '../lib/config.mjs'
+import { updateJson } from '../lib/atomic-json.mjs'
 import { loadScores } from '../lib/scores.mjs'
 import { applyManagedSettings, extractManagedValues, settingsRevision } from '../../../../src/life-settings/runtime.js'
 import { nightSettingsFingerprint, reconcileNightPlanState, nightNotBeforeMinute } from '../../lib/life-runtime.js'
@@ -94,7 +95,7 @@ const MAX_WAKES = Math.min(12, Math.max(0, Number(cfg.maxWakesPerDay ?? 12)))
 const MIN_GAP_MIN = Math.max(0, Number(cfg.minGapMin ?? 20))
 
 // 旧计划里的当天已用次数/上次真实唤醒必须保留；只有「节奏输入变了」才重排。
-const st = reconcileNightPlanState(load(STATE, {}), cfg, { revision: managedRevision })
+const reconcile = (state) => reconcileNightPlanState(state, cfg, { revision: managedRevision })
 // 采用回执：写进 whale-night.json，供 life_verify 判定「这个消费者真的用了新值」。
 // 它记录的是本次规划实际采用的受管值，不是模型自述。
 const adoptedSettings = {
@@ -150,13 +151,15 @@ function planFromSlot(state, slot) {
   }
 }
 
-function makePlan() {
+function makePlan(st = reconcile(load(STATE, {}))) {
   // 重排也要尊重「距上次真实唤醒 ≥ minGap」，不能因为调了参数就提前再醒一次。
   const now = nightNotBeforeMinute(st, MIN_GAP_MIN)
   if (MAX_WAKES === 0) return donePlan(st, 'maxWakesPerDay=0 → 今天不醒')
 
   // 已经生成过今天的排程：只推进 slots，不重新掷骰子。
   if (st?.date === today() && Array.isArray(st.slots)) {
+    // 宿主受理标识用最初的分钟。补排迟到场次可以移动执行时间。
+    for (const slot of st.slots) slot.scheduledAt ??= slot.at
     const slot = nextPendingSlot(st, now)
     if (slot) return planFromSlot(st, slot)
     return donePlan(st, '今天的排程已走完（含错过/轻醒）')
@@ -207,8 +210,7 @@ function logEvent(kind, note) {
 const winText = () => WINDOWS.map((w) => w.label).join(' · ')
 
 if (cmd === 'plan') {
-  const p = makePlan()
-  save(STATE, p)
+  const p = updateJson(STATE, (state) => makePlan(reconcile(state)), { fallback: {} })
   logEvent('night-plan', p.action === 'wake'
     ? `今天 ${p.atText}（窗口 ${p.window}）看视频`
     : `今天不看：${p.reason}`)

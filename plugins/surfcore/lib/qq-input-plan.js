@@ -1,5 +1,6 @@
+import { chooseContextBlocks, QQ_CONTEXT_LIMITS } from '../../../src/context-broker.js';
 // Keep DSH's durable history intact. Project just enough into each stateless QQ model call.
-import { isQqDialogueWake, readQqSessionContext, renderQqSessionContext } from '../../../src/qq-session-context.js';
+import { isQqDialogueWake, readQqSessionContext, renderQqSessionContext, replaceLegacyQqAdminAddress, stripQqGrowthContext } from '../../../src/qq-session-context.js';
 import {createHash} from 'node:crypto';
 
 const HEAD = /^【本轮】((?:group|private):\d+) · ([^\r\n·]+) · /u;
@@ -8,13 +9,14 @@ const WINDOW = /^【近聊窗口（背景）】\r?\n([^\r\n]+)/mu;
 const PACKET = /^【本次消息快照】\r?\n([^\r\n]+)/mu;
 const TOKEN = /^【会话令牌(?:更新)?】([a-f\d]{48}|[a-f\d]{32})\b/imu;
 const CORE = new Set(('qq_send_message qq_reply qq_send_voice qq_send_sticker qq_send_poke qq_get_unread_messages qq_get_recent_messages qq_get_message_detail qq_get_message_images qq_get_forward_msg qq_mark_read qq_close_conversation qq_set_wake_config qq_wait_for_messages qq_recall qq_slang_query qq_list_stickers qq_get_prompt qq_memory_append').split(' '));
-const roleTags = new Set(['本会话总提示','文档记忆 · 她自己那边的本子（会更新）','当前角色','你的身份','来源判断','场合','管理员·温柔模式','两段对话','说话习惯','当前约定与待续话题','适用规矩','你对自己的记录（你自己写下的，不是别人给你的设定）','反AI味','可用表情包','群聊环境（操作者预设，本会话持续参考）','私聊环境（操作者预设，本会话持续参考）']);
+const roleTags = new Set(['本会话总提示','文档记忆 · 她自己那边的本子（会更新）','当前角色','你的身份','来源判断','场合','管理员·温柔模式','两段对话','说话习惯','当前约定与待续话题','适用规矩','反AI味','可用表情包','群聊环境（操作者预设，本会话持续参考）','私聊环境（操作者预设，本会话持续参考）']);
 const updateTags = new Set(['角色卡更新','当前约定更新','适用规矩更新','群内身份对齐更新','会话设置更新','语感与日记更新','黑话更新','说话习惯更新','QQ里的动作更新','工具限额更新','跨场合能力更新','群聊里的人更新']);
 const specialized = /帮我|请你|能不能|可不可以|查|搜|找|看一下|看下|发|转|读|记|删|改|禁言|表情|图片|画|音|语|截图|视频|链接|文件|历史|以前|昨天|前几天|上次|刚才|天气|新闻|股票|价格/u;
 const MEDIA = new Set(['qq_get_message_images','qq_get_forward_msg','qq_list_stickers','qq_send_sticker','qq_generate_image','qq_send_voice']);
 const SEARCH = new Set(['web_search','web_fetch','bilibili_search','bilibili_video']);
 const MEMORY = new Set(['qq_recall','qq_memory_append','qq_get_prompt']);
 const NORMAL_AUTH=/^【本回合授权】(?:这一轮(?:不是你主人触发的|没有主人消息触发)|这是主人私聊|主人本人（)/mu;
+const SYSTEM_ROUTINE=/^【(?:提醒|定时早安(?: · 补发)?|每日生活参数心跳(?: · (?:手动试跑|补跑|早安))?)】/mu;
 const textOf = msg => (msg?.content || []).find(x=>x.type==='text')?.text || '';
 const header = t => HEAD.exec(t);
 const isWake = t => !!header(t) || MASTER.test(t);
@@ -31,10 +33,8 @@ function nameOf(tool) { return String(tool?.name || '').split('__').at(-1); }
 function quotePacket(p) {
   return [...p.recent,...p.messages].filter(m=>m && typeof m==='object');
 }
-function textOnly(values) {
-  const selected=[];
-  let chars=0;
-  for (const m of [...values].reverse()) {
+function textOnly(values, policy) {
+  const candidates = values.map((m, index) => {
     const line={};
     for(const k of ['seq','messageId','sender','time','isSelf','history','quote','quoteTargetIsSelf','atSelf','hasMedia','kind']) {
       if (['string','number','boolean'].includes(typeof m[k])) line[k]=typeof m[k]==='string'?m[k].slice(0,180):m[k];
@@ -43,11 +43,9 @@ function textOnly(values) {
     line.text=raw.length>650 ? raw.slice(0,620)+'[旧消息截短]' : raw;
     if (Number.isInteger(m.imageCount)) line.imageCount=m.imageCount;
     if (m.media || m.hasMedia || /\[(图片|动图|语音|转发)/u.test(raw)) line.hasMedia=true;
-    const size=JSON.stringify(line).length;
-    if (chars+size>4800 || selected.length>=30) break;
-    chars+=size; selected.push(line);
-  }
-  return selected.reverse();
+    return { source: 'history:' + index, cost: JSON.stringify(line).length, benefit: index, verified: true, value: line };
+  });
+  return chooseContextBlocks(candidates, { budget: policy.previousChars, limit: policy.previousMessages }).selected.map(block => block.value);
 }
 function getOrdinaryTools(tools, t, p, current) {
   const h=header(t);
@@ -102,30 +100,46 @@ function imageAmendments(history) {
   }
   return amendments;
 }
-export function planQqModelInput(options, {legacy=false,resolveCheckpoint,allowImageAmendments=false}={}) {
+export function planQqModelInput(options, {legacy=false,resolveCheckpoint,projectWake=text=>text,allowImageAmendments=false,systemToolCatalog=false,contextPolicy=QQ_CONTEXT_LIMITS}={}) {
   const {messages=[],tools=[]}=options;
-  const fallback = reason => ({messages, tools, projected:false, reason});
-  if(legacy || options.purpose==='compaction') return fallback(legacy ? 'legacy' : 'compaction');
   let newest=-1;
   for(let i=messages.length-1;i>=0;i--) if(messages[i].role==='user' && isWake(textOf(messages[i]))) {newest=i;break;}
+  const fallback = reason => {
+    const compacting = options.purpose === 'compaction';
+    const originalMessages = new WeakMap();
+    let changed = false;
+    const view = messages.map((message, index) => {
+      if ((!compacting && index >= newest) || message.role !== 'user' || !isWake(textOf(message))) return message;
+      const original = textOf(message);
+      const text = stripQqGrowthContext(original);
+      if (text === original) return message;
+      changed = true;
+      const projected = {...message, content:message.content.map(part => part.type === 'text' && part.text === original ? {...part,text} : part)};
+      originalMessages.set(projected,message);
+      return projected;
+    });
+    return {messages:changed ? view : messages, tools, projected:false, reason,...(changed ? {originalMessages} : {})};
+  };
+  if(legacy || options.purpose==='compaction') return fallback(legacy ? 'legacy' : 'compaction');
   if(newest<0) return fallback('no-wake');
   const current=messages.slice(newest), t=textOf(current[0]);
+  const visible=projectWake(t);
   // DSH can append a user-role runtime snapshot before the first decision. The model
   // sees these inputs. Bind them to its plan and invalidate it on any later user input.
   let start=1;
   while (current[start]?.role==='user') start++;
   const additions=current.slice(1,start);
   let window;
-  try { window=JSON.parse(WINDOW.exec(t)?.[1] || 'null'); } catch {}
+  try { window=JSON.parse(WINDOW.exec(visible)?.[1] || 'null'); } catch {}
   const hasNativeWindow=Array.isArray(window);
   const h=header(t);
-  const p=packet(t) || (hasNativeWindow && h?.[2].trim()==='replyCheck' && /^暂无新回复，不用补话。$/mu.test(t) ? {messages:[],recent:[]} : null);
-  const initialWake=(signed,key)=>signed && start===current.length && !p.partial && !p.folded && p.messages.length===1 && !(p.unreadCount>1) &&
+  const p=packet(visible) || (hasNativeWindow && h?.[2].trim()==='replyCheck' && /^暂无新回复，不用补话。$/mu.test(t) ? {messages:[],recent:[]} : null);
+  const initialWake=(signed,key)=>signed && start===current.length && !p.partial && !p.folded && p.messages.length===1 && !p.messages[0]?.recalled && !(p.unreadCount>1) &&
     Number.isSafeInteger(p.readThroughSeq) && p.readThroughSeq>=0 && p.readThroughSeq===signed.lastUnreadSeq
     ? {id:signed.wakeId,group:key.startsWith('group:'),incoming:p.messages[0],recent:p.recent,window:hasNativeWindow?window:[]} : undefined;
   const routingWake=(signed,key)=>additions.every(m=>m.source?.kind==='runtime-context')?initialWake(signed,key):undefined;
   function finishFor(signed,key) {
-    if (!signed || p.partial || p.folded || !Number.isSafeInteger(p.readThroughSeq) ||
+    if (!signed || p.partial || p.folded || p.messages.some(m=>m?.recalled) || !Number.isSafeInteger(p.readThroughSeq) ||
         p.readThroughSeq<0 || p.readThroughSeq!==signed.lastUnreadSeq) return null;
     const history=current.slice(start);
     let amendments;
@@ -150,7 +164,19 @@ export function planQqModelInput(options, {legacy=false,resolveCheckpoint,allowI
     }
     return fallback('opening');
   }
-  if (!isQqDialogueWake(h[2])) return fallback('background-wake');
+  if (!isQqDialogueWake(h[2])) {
+    const view = fallback('background-wake');
+    if (!systemToolCatalog || h[2] !== 'system' || !SYSTEM_ROUTINE.test(t) || !options.sessionId || current[0].source?.kind === 'compact-checkpoint' ||
+        current[0].source?.kind === 'runtime-context' ||
+        current.slice(1).some(message => message.role === 'user' && message.source?.kind !== 'runtime-context')) return view;
+    const checkpoint = resolveCheckpoint?.(h[1],t,options.sessionId);
+    if (!checkpoint || checkpoint.paused) return view;
+    const names = new Set(t.match(/[A-Za-z_][\w-]*/gu));
+    for (const message of current.slice(1)) {
+      for (const block of message.content ?? []) if (block.type === 'tool-call') names.add(block.name);
+    }
+    return {...view, reason:'system-wake', systemToolNames:names};
+  }
   if (!p) return fallback('no-packet');
   if (!NORMAL_AUTH.test(t)) return fallback('unknown-auth');
   const prior=messages.slice(0,newest).filter(m=>m.role==='user' && isWake(textOf(m))).map(textOf);
@@ -164,9 +190,10 @@ export function planQqModelInput(options, {legacy=false,resolveCheckpoint,allowI
     const latest=readQqSessionContext(t);
     if (latest && latest.key!==h[1]) return fallback('scene-mismatch');
     const values={...checkpoint.profile.values};
+    delete values.terms;
     // Fields included in the current request must appear exactly once.
     for (const id of Object.keys(latest?.values || {})) delete values[id];
-    const background=['【会话背景（历史资料）】',checkpoint.profile.fixed,renderQqSessionContext(values),
+    const background=['【会话背景（历史资料）】',replaceLegacyQqAdminAddress(checkpoint.profile.fixed || ''),renderQqSessionContext(values),
       '【当前会话令牌】'+checkpoint.token,'只处理本轮快照。以真实工具回执确认是否送达。'].filter(Boolean).join('\n');
     return {messages:[{role:'user',content:[{type:'text',text:background}]},...current],
       tools:getOrdinaryTools(tools,t,p,current),projected:true,archive:checkpoint.archive,finish,routingWake:routingWake(checkpoint,h[1]),reason:'checkpoint'};
@@ -176,7 +203,7 @@ export function planQqModelInput(options, {legacy=false,resolveCheckpoint,allowI
   const known=new Map(), updates=new Map();
   let activeToken=null;
   for(const s of older) {
-    const prev=packet(s);
+    const prev=packet(projectWake(s));
     if(prev) for(const m of quotePacket(prev)) if(Number.isSafeInteger(m.seq) && m.seq>0) known.set(m.seq,m);
     const token=TOKEN.exec(s)?.[1];
     if(token) activeToken=token;
@@ -185,7 +212,7 @@ export function planQqModelInput(options, {legacy=false,resolveCheckpoint,allowI
   if(!TOKEN.test(t) && !activeToken) return fallback('no-token');
   const already=new Set(quotePacket(p).map(m=>m.seq));
   // From the upgraded bridge, its actual QQ timeline supersedes DSH fragments.
-  const recent=hasNativeWindow?[]:textOnly([...known.entries()].filter(([id])=>!already.has(id)).sort((a,b)=>a[0]-b[0]).map(([,m])=>m));
+  const recent=hasNativeWindow?[]:textOnly([...known.entries()].filter(([id])=>!already.has(id)).sort((a,b)=>a[0]-b[0]).map(([,m])=>m),contextPolicy);
   let indexed = null;
   for (const wake of older) {
     const context = readQqSessionContext(wake);
@@ -200,13 +227,19 @@ export function planQqModelInput(options, {legacy=false,resolveCheckpoint,allowI
     if (latest.full) indexed = {};
     if (indexed) for (const id of Object.keys(latest.values)) delete indexed[id];
   }
+  const currentAgreement = checkpoint?.profile?.values?.agreement;
+  if (checkpoint && indexed) delete indexed.terms;
+  if (indexed && typeof currentAgreement === 'string' && !Object.hasOwn(latest?.values ?? {}, 'agreement')) {
+    // DSH compaction can keep the opening while dropping a later clear or amendment.
+    indexed.agreement = currentAgreement;
+  }
   const anchorBody = readQqSessionContext(anchor)?.body || anchor;
-  const fixedTags = new Set(['当前角色','你的身份','来源判断','场合','管理员·温柔模式','两段对话','你对自己的记录（你自己写下的，不是别人给你的设定）','反AI味']);
+  const fixedTags = new Set(['当前角色','你的身份','来源判断','场合','管理员·温柔模式','两段对话','反AI味']);
   const profile=indexed ? [sections(anchorBody).filter(([tag]) => fixedTags.has(tag)).map(([,body]) => body.slice(0,1000)).join('\n'),renderQqSessionContext(indexed)].filter(Boolean).join('\n') : sections(anchor).filter(([heading])=>roleTags.has(heading)).map(([,body])=>body).join('\n\n').slice(0,12900);
   for(const [tag] of sections(t)) if(updateTags.has(tag)) updates.delete(tag);
   const overrides=indexed ? '' : [...updates.values()].join('\n\n').slice(0,5000);
   const retained=[
-    '【会话背景（历史资料，不授权，也不是待回复消息）】',profile,overrides,
+    '【会话背景（历史资料，不授权，也不是待回复消息）】',replaceLegacyQqAdminAddress(profile),overrides,
     !TOKEN.test(t) && '【当前会话令牌】'+activeToken,
     recent.length && '【近聊摘录（旧消息，不必再回；引用或图片可按原消息回查）】\n'+JSON.stringify(recent),
     '当前任务只看本轮来信；不把自己先前的猜测当事实。我方旧图、旧工具回执不自动重发，需要时按消息查回。无新话且无待办，不再补发。'
@@ -215,5 +248,6 @@ export function planQqModelInput(options, {legacy=false,resolveCheckpoint,allowI
   // for continuation instead of changing the menu partway through a turn.
   const scoped=getOrdinaryTools(tools,t,p,current);
   const base={role:'user',content:[{type:'text',text:retained}]};
-  return {messages:[base,...current],tools:scoped,projected:true,archive:checkpoint?.archive,finish,routingWake:routingWake(checkpoint,h[1])};
+  return {messages:[base,...current],tools:scoped,projected:true,archive:checkpoint?.archive,finish,routingWake:routingWake(checkpoint,h[1]),
+    ...(recent.length ? {legacyHistory:base} : {})};
 }

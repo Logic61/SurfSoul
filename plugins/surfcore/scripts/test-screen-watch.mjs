@@ -231,6 +231,7 @@ console.log('## 7. 宿主服务：节流 / 同画面缓存 / 用量 / fail-open'
   ok(calls.body?.chat_template_kwargs?.enable_thinking === false, '同时带 chat_template_kwargs.enable_thinking=false（Qwen 系端点）');
   ok(String(calls.body?.messages?.[0]?.content?.[1]?.image_url?.url || '').startsWith('data:image/jpeg;base64,'), '图片按 JPEG data URL 发');
   ok(usage.length === 1 && usage[0].category === 'other' && usage[0].label === '桌宠看屏幕', '视觉用量记到「其他」');
+  ok(/^manual:[a-f0-9-]{36}$/u.test(usage[0].receiptId), '手动视觉请求使用独立的用途回执');
   ok(usage[0].usage.inputTokens === 1000 && usage[0].usage.outputTokens === 50, '用量字段映射正确');
   ok(service.gate().allow === true, '可打扰度高 → 允许搭话');
 
@@ -241,6 +242,7 @@ console.log('## 7. 宿主服务：节流 / 同画面缓存 / 用量 / fail-open'
   // 同一画面 + 强制看一眼：仍不重复调视觉（相同哈希缓存）
   const third = await service.look({ force: true, ownerName: '测试', reason: 'manual' });
   ok(third.cached === true && calls.fetch === 1, '相同画面复用上一次判定（不重复花视觉 token）');
+  ok(usage.length === 1, '缓存入口不会再写一笔花费');
 
   // 换一张画面 → 重新请求
   const other = Buffer.from('another-screen-'.repeat(80));
@@ -257,16 +259,20 @@ console.log('## 7. 宿主服务：节流 / 同画面缓存 / 用量 / fail-open'
   ok(gate.allow === false && ['screen-gaming', 'screen-busy'].includes(gate.reason), '打游戏 → 拦下且 reason 可观测');
 
   // 视觉接口失败：不抛、状态可读、gate fail-open
+  const failedUsage = [];
   const service3 = createScreenWatchService({
     ctx: { get: () => ({ resolve: async () => ({ value: 'test-key' }) }) },
     stateDir,
     getConfig: () => screenConfig,
+    tokenBudget: { recordExternalUsage: (record) => failedUsage.push(record) },
     capture: async () => ({ ok: true, buffer: other, mediaType: 'image/jpeg', width: 10, height: 10, bytes: 10, ms: 1 }),
-    fetchImpl: async () => ({ ok: false, status: 500, text: async () => 'boom', json: async () => ({}) }),
+    fetchImpl: async () => Response.json({ error: 'boom', usage: { prompt_tokens: 9, completion_tokens: 2 } }, { status: 500 }),
   });
-  const failed = await service3.look({ force: true });
+  const failed = await service3.look({ force: true, reason: 'unrecognized fixture reason' });
   ok(failed.ok === false && /HTTP 500/.test(failed.error), '视觉失败写进状态');
   ok(service3.gate().allow === true, '视觉失败 → fail-open（不阻断排程）');
+  ok(failedUsage.length === 1 && failedUsage[0].usage.inputTokens === 9 && failedUsage[0].receiptId.startsWith('other:'),
+    '终止失败有明确用量时入账，任意调用方标签归入其他');
   const noKey = createScreenWatchService({
     ctx: { get: () => ({ resolve: async () => undefined }) },
     stateDir,
@@ -304,24 +310,30 @@ console.log('## 7. 宿主服务：节流 / 同画面缓存 / 用量 / fail-open'
   // 端点不认 thinking / chat_template_kwargs（400/422）时：去掉它们重试一次，别整轮看不到
   {
     const bodies = [];
+    const billed = [];
     const service5 = createScreenWatchService({
       ctx: { get: () => ({ resolve: async () => ({ value: 'test-key' }) }) },
       getConfig: () => screenConfig,
       stateDir,
+      tokenBudget: { recordExternalUsage: (record) => billed.push(record) },
       capture: async () => ({ ok: true, buffer: other, mediaType: 'image/jpeg', width: 10, height: 10, bytes: 10, ms: 1 }),
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(String(init?.body || '{}'));
         bodies.push(body);
-        if (bodies.length === 1) return { ok: false, status: 422, text: async () => 'unknown field thinking', json: async () => ({}) };
-        return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"summary":"空闲","activity":"idle","busy":false,"interruptible":0.9,"privacy":"none"}' } }] }), text: async () => '' };
+        if (bodies.length === 1) return Response.json({ usage: { prompt_tokens: 19, completion_tokens: 0 } }, { status: 422 });
+        return Response.json({ choices: [{ message: { content: '{"summary":"空闲","activity":"idle","busy":false,"interruptible":0.9,"privacy":"none"}' } }],
+          usage: { prompt_tokens: 39, completion_tokens: 2 } });
       },
     });
-    const retried = await service5.look({ force: true });
+    const retried = await service5.look({ force: true, reason: 'qq-private' });
     ok(
       bodies.length === 2 && !('thinking' in bodies[1]) && !('chat_template_kwargs' in bodies[1]),
       '400/422 时去掉 thinking 与 chat_template_kwargs 重试一次',
     );
     ok(retried.ok === true && retried.verdict.activity === 'idle', '重试后仍能拿到判定');
+    ok(billed.length === 2 && billed[0].usage.inputTokens === 19 && billed[1].usage.inputTokens === 39 &&
+      billed.every(record => record.receiptId.startsWith('qq-private:')) && billed[0].receiptId !== billed[1].receiptId,
+    '失败与重试各记实际用量，同一用途但各有自己的回执');
   }
 
   // 关闭时自动轮次不截图

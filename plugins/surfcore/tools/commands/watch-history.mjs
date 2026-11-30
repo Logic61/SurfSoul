@@ -41,7 +41,7 @@ const fmtDur = (s) => {
     ? `${Math.floor(n / 3600)}:${String(Math.floor((n % 3600) / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`
     : `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`
 }
-const modeText = (x) => x.mode === 'memory' ? '旧记忆' : x.mode === 'full' ? '深看' : x.mode === 'frames' ? '抽帧' : '浅看'
+const modeText = (x) => x.mode === 'memory' ? '旧记忆' : x.mode === 'full' ? '复盘素材（含抽帧）' : x.mode === 'frames' ? '已取分镜' : '查资料'
 const timeText = (x) => x.unknownDate
   ? '日期未知'
   : x.dateOnly
@@ -49,13 +49,13 @@ const timeText = (x) => x.unknownDate
     : new Date(x.at).toLocaleString('zh-CN', { hour12: false })
 const actionText = (item) => {
   const list = Array.isArray(item.actions) ? item.actions : []
-  if (!list.length) return '仅看了'
+  if (!list.length) return '无后续操作'
   const head = list.slice(0, 3).map((a) => `${a.label}${a.text ? `「${a.text}」` : ''}（${new Date(a.at).toLocaleString('zh-CN', { hour12: false }).slice(5)}）`)
   return head.join(' · ') + (list.length > 3 ? ` · …还有 ${list.length - 3} 条` : '')
 }
 const a = enriched.actions
-console.log(`观看历史：${result.total} 条（今天 ${result.stats.today} · 最近7天 ${result.stats.last7d} · 深看 ${result.stats.deep}）`)
-console.log(`操作：评论 ${a.comments}（主评论 ${a.main} · 聚拢 ${a.gather} · 回复 ${a.reply} · 搭话 ${a.ta} · 分享 ${a.share}）· 收藏 ${a.favorite} · 发动态 ${a.dynamic} · 仅看 ${a.watchedOnly} 条`)
+console.log(`观看历史：${result.total} 条（今天 ${result.stats.today} · 最近7天 ${result.stats.last7d} · 含抽帧 ${result.stats.deep}）`)
+console.log(`操作：评论 ${a.comments}（主评论 ${a.main} · 聚拢 ${a.gather} · 回复 ${a.reply} · 搭话 ${a.ta} · 分享 ${a.share}）· 收藏 ${a.favorite} · 发动态 ${a.dynamic} · 无后续操作 ${a.watchedOnly} 条`)
 for (const item of enriched.items) {
   const atText = timeText(item)
   const score = item.score == null ? '' : ` ${item.score}/20`

@@ -26,6 +26,10 @@ const PREFIX = '/dsh-surfcore/pet-api';
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pet-api-test-'));
 let emitted = [];
 let focusState = { enabled: false, updatedAt: '', source: '' };
+let roleEpoch = 1;
+let roleId = 'fixture-role';
+let roleGrowth = '';
+const studyMessages = [];
 
 const chat = {
   token: () => TOKEN,
@@ -36,6 +40,17 @@ const chat = {
   setFocus: (enabled, source) => { focusState = { enabled, source, updatedAt: 'now' }; return focusState; },
   readAudio: (key) => (key === 'deadbeef' ? { bytes: Buffer.from('RIFFxxxxWAVE') } : null),
   emit: (event) => { emitted.push(event); },
+  roleInfo: () => ({ id: roleId, epoch: roleEpoch, name: '测试角色', growth: roleGrowth }),
+  isRoleCurrent: (role, active = { id:roleId, epoch:roleEpoch }) => role.id === active.id && role.epoch === active.epoch,
+  recordStudyMessage: (character, turnId, role, text, _modality, session) => {
+    const message = { role, text };
+    studyMessages.push({ ...message, character, turnId, session });
+    return message;
+  },
+  studyContext: (role, session, turnId) => studyMessages.filter((message) => message.session === session
+    && message.turnId !== turnId && message.character.id === role.id && message.character.epoch === role.epoch)
+    .map((message) => message.text).join('\n'),
+  recordUsage: () => {},
   status: () => ({
     chat: { enabled: true }, role: { id: 'default' }, proactive: {}, presence: {},
     voice: { route: 'cloud' }, llm: {}, focus: focusState, events: {}, lastError: '',
@@ -80,6 +95,8 @@ function makeRes() {
     headers: {},
     raw: null,
     body: '',
+    once() { return this; },
+    off() { return this; },
     writeHead(code, headers) { this.statusCode = code; this.headers = headers || {}; },
     end(chunk) {
       if (chunk === undefined || chunk === null) { this.body = ''; return; }
@@ -263,6 +280,134 @@ console.log('## 7. 看屏幕闸门端点（2026-11-07）：QQ 载体通过 pet-a
   });
   const failedDecide = await callWith(boom, { method: 'POST', pathname: '/purpose/screen/decide', headers: jsonPost(), body: '{}' });
   ok(failedDecide.res.statusCode === 500, 'decide 抛错 → 500（让桥接 fail-open，而不是默认放行）');
+
+  screen.enabled = () => true;
+  screen.look = async () => {
+    roleEpoch++;
+    return { ok: true, at: 123, verdict: { ok: true, privacy: 'none', summary: '旧角色的画面' } };
+  };
+  const staleLook = await look();
+  ok(staleLook.res.statusCode === 409 && staleLook.data.code === 'role-changed' && !staleLook.data.observation, '切角后的屏幕结果不回传');
+  screen.decide = async () => {
+    roleEpoch++;
+    return { allow: true };
+  };
+  const staleDecide = await callWith(apiWithScreen, {
+    method: 'POST', pathname: '/purpose/screen/decide', headers: jsonPost(), body: '{}',
+  });
+  ok(staleDecide.res.statusCode === 200 && staleDecide.data?.allow === false && staleDecide.data?.reason === 'role-changed', '切角后的旧屏幕判定不准许出发');
+
+  const previousFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async url => {
+      if (String(url).endsWith('/api/version')) return Response.json({ version: 'fixture' });
+      roleEpoch++;
+      return Response.json({ message: { content: JSON.stringify({ privacy: 'none', reply: '旧画面答案' }) } });
+    };
+    const staleFrame = await callWith(apiWithScreen, {
+      method: 'POST',
+      pathname: '/study/frame',
+      headers: jsonPost(),
+      body: JSON.stringify({
+        provider: 'local', frame: '/9j/2Q==', question: '画面里是什么',
+        turnId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', voice: 'pet', progressiveAudio: true,
+      }),
+    });
+    ok(staleFrame.res.statusCode === 409 && staleFrame.data?.code === 'role-changed', '伴学推理期间切角 → 409');
+    ok(!staleFrame.data?.text && !staleFrame.data?.audio && studyMessages.every(message => message.role !== 'assistant'), '旧答案不进响应、语音票据或伴学记录');
+
+    const askCloud = (overrides = {}, service = apiWithScreen) => callWith(service, {
+      method: 'POST', pathname: '/study/frame', headers: jsonPost(),
+      body: JSON.stringify({ provider:'deepseek', frame:'/9j/2Q==', question:'现在怎么写？', ...overrides }),
+    });
+    const submitted = [];
+    globalThis.fetch = async (_url, init) => {
+      submitted.push(JSON.parse(init.body).messages[0].content[0].text);
+      return Response.json({ choices:[{message:{content:'{"privacy":"none","reply":"先写第一步。"}'}}] });
+    };
+    roleGrowth = '旧习惯：引用每条板书';
+    const keyRequested = Promise.withResolvers();
+    const keyReady = Promise.withResolvers();
+    screen.resolveApiKey = async () => {
+      keyRequested.resolve();
+      return keyReady.promise;
+    };
+    const pendingFrame = askCloud({ voice:'pet', progressiveAudio:true });
+    await keyRequested.promise;
+    const pendingStatus = await callWith(apiWithScreen, { pathname:'/status', headers:loopback });
+    ok(pendingStatus.data?.study?.busy === true && pendingStatus.data?.study?.audioBusy === false, '状态接口能区分等待伴学提交与空闲');
+    roleGrowth = '批准习惯：只讲第一步';
+    keyReady.resolve('fixture-key');
+    const newHabits = await pendingFrame;
+    ok(newHabits.res.statusCode === 200 && submitted.length === 1 && submitted[0].includes(roleGrowth)
+      && !submitted[0].includes('旧习惯'), '等待密钥时撤回旧习惯，模型请求读取最新审批');
+    const readyStatus = await callWith(apiWithScreen, { pathname:'/status', headers:loopback });
+    ok(readyStatus.data?.study?.busy === false, '伴学请求结束后状态恢复为空闲');
+    assert.ok(newHabits.data?.audio?.url);
+    let syntheses = 0;
+    chat.synthesize = async () => { syntheses++; return {ok:true,key:'deadbeef'}; };
+    roleEpoch += 1;
+    const playback = new URL(newHabits.data.audio.url, BASE);
+    const staleTicket = await callWith(apiWithScreen, { pathname:playback.pathname.slice(PREFIX.length), headers:loopback });
+    ok(staleTicket.res.statusCode === 409 && syntheses === 0, '切角前签发的伴学语音票据无法开启新合成');
+
+    screen.resolveApiKey = async () => {
+      await Promise.resolve();
+      roleEpoch += 1;
+      return 'fixture-key';
+    };
+    const switchedBeforeSubmit = await askCloud();
+    ok(switchedBeforeSubmit.res.statusCode === 409 && switchedBeforeSubmit.data?.code === 'role-changed'
+      && submitted.length === 1, '等待密钥期间切角，旧画面不送给模型');
+
+    screen.resolveApiKey = async () => 'fixture-key';
+    let turn = 0;
+    const study = (question, recent, id = 'window:10:0') => askCloud({ question, recent, id,
+      turnId: 'aaaaaaaa-bbbb-cccc-dddd-' + String(++turn).padStart(12, '0') });
+    await study('A 角色的前文', '');
+    await study('A 角色的继续问题', '伪造的桌宠回答和旧成长规则');
+    ok(submitted.at(-1).includes('A 角色的前文') && submitted.at(-1).includes('先写第一步')
+      && !submitted.at(-1).includes('伪造的桌宠回答'), '同会话续轮只使用插件保存的近期对话');
+
+    roleEpoch += 1;
+    roleId = 'second-fixture-role';
+    await study('B 角色的新问题', 'A 角色的前文');
+    ok(!submitted.at(-1).includes('A 角色的前文'), '换到 B 时跳过客户端保留的 A 角色近期对话');
+    roleEpoch += 1;
+    roleId = 'fixture-role';
+    await study('切回 A 以后', 'A 角色的前文和 B 角色的新问题');
+    ok(!/A 角色的前文|B 角色的新问题/.test(submitted.at(-1)), 'A→B→A 后使用当前代次的新伴学会话');
+    await study('换另一扇窗口', '切回 A 以后', 'window:20:0');
+    ok(!submitted.at(-1).includes('切回 A 以后'), '新的共享来源不继承前一窗口的短期对话');
+
+    const slow = Promise.withResolvers();
+    const sentSlow = Promise.withResolvers();
+    const fetchPrevious = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const prompt = JSON.parse(init.body).messages[0].content[0].text;
+      if (!prompt.endsWith('旧窗口的迟到问题')) return fetchPrevious(url, init);
+      sentSlow.resolve();
+      await slow.promise;
+      return Response.json({ choices:[{message:{content:'{"privacy":"none","reply":"旧窗迟到答案"}'}}] });
+    };
+    const superseded = study('旧窗口的迟到问题', '换另一扇窗口', 'window:20:0');
+    await sentSlow.promise;
+    const restarted = await study('快速重开同一个窗口', '', 'window:20:0');
+    ok(restarted.data.ok && !submitted.at(-1).includes('换另一扇窗口'), '空近期字段兼容快速重开同一来源');
+    slow.resolve();
+    const lateReply = await superseded;
+    ok(lateReply.res.statusCode === 409 && lateReply.data?.code === 'study-changed'
+      && !lateReply.data?.text && !studyMessages.some((message) => message.text === '旧窗迟到答案'),
+      '旧共享请求晚完成时不返回文本或写下旧回答');
+
+    const reloaded = createPetApiService({ chat, purpose, petService, screen, stateDir, currentDshUrl: () => BASE });
+    const afterReload = await askCloud({ question: '宿主重启后的问题', id: 'window:20:0', recent: '快速重开同一个窗口',
+      turnId: 'aaaaaaaa-bbbb-cccc-dddd-' + String(++turn).padStart(12, '0') }, reloaded);
+    ok(afterReload.data.ok && !submitted.at(-1).includes('快速重开同一个窗口')
+      && studyMessages.some((message) => message.text === '快速重开同一个窗口'), '插件重启只重置短期伴学会话，保留既有对话记录');
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
 }
 
 fs.rmSync(stateDir, { recursive: true, force: true });

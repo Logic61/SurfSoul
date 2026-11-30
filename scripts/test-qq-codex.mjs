@@ -10,6 +10,7 @@ import {readQqMessageFiles} from '../src/qq-message-files.js';
 import {createConversationMemory} from '../src/conversation-memory.js';
 import {createBiliMemory} from '../src/bili-memory.js';
 import {createBiliShareScheduler} from '../src/bili-share-scheduler.js';
+import {collectMaterials} from '../src/purpose-engine.js';
 import {stickerCandidates} from '../src/sticker-lib.js';
 
 const oldCodexHome = process.env.CODEX_HOME;
@@ -52,7 +53,7 @@ test('a DSH note stays visible locally and never becomes a QQ draft or forwarded
     }
     const prompt=h.buildWakePromptV2('private:123','proactiveCheck');
     assert.match(prompt,/跟对方有关的新进展/);
-    assert.doesNotMatch(prompt,/最近在 B 站（真实看过/);
+    assert.doesNotMatch(prompt,/最近在 B 站（/);
   }finally{await h.close();}
 });
 
@@ -158,6 +159,63 @@ test('public video selection respects the destination, cold-start preferences an
   } finally { await h.close(); }
 });
 
+test('current source withdrawal governs Bili recall, brief, purpose materials and scheduled sharing',async()=>{
+  const h=await bridgeHarness();
+  try {
+    const dir=path.join(h.temp,'state');
+    const memoryCardFile=path.join(dir,'memory-card.json');
+    const at=new Date().toISOString();
+    const date=at.slice(0,10);
+    const withdrawn={id:'legacy-alias',bvid:'BV1111111111',type:'video',watched:true,title:'蜡笔观察记录',
+      quote:'当时留下的石墨评语',text:'只有角色才知道的内容，记录着一段不再准备重提的经历。',score:18,shareable:true,priority:9,date,at};
+    const related={id:'dynamic:related',type:'dynamic',title:'早先动态补记',text:`动态补记也提到 ${withdrawn.bvid} 的藤编片段`,date,at};
+    const unlinkedThought={id:'thought:old-diary',type:'thought',title:'旧手记',text:'半夜记下来的贝壳挂件想法',date,at};
+    const other={id:'bv:BV2222222222',bvid:'BV2222222222',type:'video',watched:true,title:'独立的纸船教程',
+      text:'纸船教程里折船尾和展开船帆的纸张尺寸和做法。',score:16,shareable:true,priority:7,date,at};
+    const indexFile=path.join(dir,'bili-memory.json');
+    const indexText=JSON.stringify({entries:[withdrawn,related,unlinkedThought,other]});
+    fs.writeFileSync(indexFile,indexText);
+    fs.writeFileSync(path.join(dir,'bili-memory-brief.md'),
+      `## B站记忆\n账号身份测试\n最近在 B 站（旧版）：\n- ${withdrawn.title} ${withdrawn.quote}\n- ${other.title}\n`);
+    const writeCard=refs=>fs.writeFileSync(memoryCardFile,JSON.stringify({records:[],meta:{restrictedSourceRefs:refs}}));
+    const memory=createBiliMemory({stateDir:dir,home:h.temp,memoryCardFile});
+    assert.equal(memory.recallBlock(withdrawn.bvid),'','an absent current authority fails closed');
+    writeCard([]);
+    assert.match(memory.recallBlock(withdrawn.bvid),/蜡笔观察记录.*石墨评语/);
+    writeCard([`bv:${withdrawn.bvid}`,'whale-thought:fixture']);
+    const privateClues=/蜡笔观察记录|石墨评语|藤编片段|贝壳挂件/;
+    assert.doesNotMatch(memory.recallBlock(withdrawn.bvid), privateClues);
+    assert.doesNotMatch(memory.recallBlock('蜡笔观察记录'), privateClues);
+    assert.doesNotMatch(memory.recallBlock('贝壳挂件'), privateClues);
+    assert.doesNotMatch(memory.briefBlock(), privateClues);
+    assert.match(memory.briefBlock(),/账号身份测试/);
+    assert.match(memory.briefBlock(),/独立的纸船教程/);
+    assert.deepEqual(memory.shareCandidates({limit:5}).map(e=>e.id),[other.id]);
+    const materials=collectMaterials({biliEntries:memory.readVisibleEntries()});
+    assert.deepEqual(materials.items.filter(item=>item.source==='bili').map(item=>item.title),[other.title]);
+    assert.equal(fs.readFileSync(indexFile,'utf8'),indexText,'read barriers preserve the local index');
+
+    fs.writeFileSync(memoryCardFile,'malformed');
+    assert.deepEqual(memory.readVisibleEntries(),[]);
+    assert.doesNotMatch(memory.briefBlock(),/独立的纸船教程/);
+    assert.match(memory.briefBlock({identityOnly:true}),/账号身份测试/);
+    writeCard([]);
+    assert.match(memory.recallBlock(withdrawn.bvid),/蜡笔观察记录/,'a restored current source can be recalled again');
+
+    const prompts=[];
+    const delivery=createBiliShareScheduler({stateDir:dir,memory,groups:['456'],gapMs:0,
+      sendCard:async (_group,card)=>{
+        assert.equal(card.id,withdrawn.id);
+        writeCard([`bv:${withdrawn.bvid}`]);
+        return true;
+      },deliverPrompt:async (_group,prompt)=>prompts.push(prompt)});
+    const result=await delivery.fireNow();
+    assert.equal(result.sent,1,'the first card was sent before source withdrawal');
+    assert.equal(result.card,undefined);
+    assert.deepEqual(prompts,[],'withdrawal during card send prevents queuing a prompt with its old body');
+  } finally { await h.close(); }
+});
+
 test('an incoming market sticker can be collected from the second image and later found in the library',async()=>{
   const key='group:456', h=await bridgeHarness();
   let server;
@@ -195,19 +253,75 @@ test('browsing stickers surfaces unused alternatives while an explicit number re
   assert.equal(stickerCandidates(entries,'#01',1).stickers[0].ref,'#01');
 });
 
-test('the video index merges a full watch once and ignores previews, undated imports and partial writes',async()=>{
-  const h=await bridgeHarness();
+test('the video index distinguishes verified viewing from other Bili records in a QQ wake',async()=>{
+  const h=await bridgeHarness({config:{biliBridge:{enabled:true,memory:{enabled:true}}}});
   try {
-    const dir=path.join(h.temp,'views');fs.mkdirSync(dir);
-    fs.writeFileSync(path.join(dir,'bili-dynamics-cache.json'),JSON.stringify({at:Date.now(),items:[{}]}));
-    const viewed={bvid:'BV1111111111',title:'剪辑比赛',at:new Date().toISOString(),mode:'full'};
-    const rows=[{...viewed,mode:'meta'},viewed,viewed,{...viewed,bvid:'BV2222222222',mode:'meta'},
-      {...viewed,bvid:'BV3333333333',unknownDate:true}];
-    fs.writeFileSync(path.join(dir,'watch-history.jsonl'),rows.map(x=>JSON.stringify(x)).join('\n')+'\n{"');
+    const dir=path.join(h.temp,'state');
+    const indexPath=path.join(dir,'bili-memory.json');
+    const memoryDir=path.join(h.temp,'dsh','surfcore','memory');
+    fs.mkdirSync(memoryDir,{recursive:true});
+    fs.writeFileSync(path.join(memoryDir,'memory-card.json'),JSON.stringify({records:[]}));
+    const now=Date.now();
+    const viewedAt=new Date(now-2*86400000).toISOString();
+    const later=new Date(now).toISOString();
+    const bvs={full:'BV1111111111',frames:'BV2222222222',preview:'BV3333333333',undated:'BV4444444444',
+      favorite:'BV5555555555',score:'BV6666666666',diary:'BV7777777777',noFrames:'BV8888888888',failed:'BV9999999999'};
+    const titles={full:'剪辑比赛',frames:'铅笔分镜',favorite:'待看台灯',score:'纸灯评语',diary:'陶罐题材'};
+    let wakeId=0;
+    const wakeFor=bvid=>{
+      const query='你还记得 B 站的视频 '+bvid+' 吗';
+      h.appendSocialV2Message('private:123','主人',query,query,false,true,`view-${++wakeId}`,[],'123',[]);
+      return h.buildWakePromptV2('private:123','question').split('\n').find(line=>line.startsWith('- ') && line.includes(bvid)) || '';
+    };
+    fs.writeFileSync(indexPath,JSON.stringify({entries:[
+      {type:'video',bvid:bvs.full,title:titles.full,watched:true,viewKind:'full',shareable:true,date:later.slice(0,10)},
+      {type:'video',bvid:bvs.favorite,title:titles.favorite,favorite:true},
+    ]}));
+    fs.utimesSync(indexPath,new Date(viewedAt),new Date(viewedAt));
+    assert.match(wakeFor(bvs.full),/B站资料记录/,'a cached full review has no proof until rebuilt');
+    assert.match(wakeFor(bvs.favorite),/收藏/);
+    assert.doesNotMatch(wakeFor(bvs.favorite),/看过/,'an old row with no watch proof must stay neutral');
     const memory=createBiliMemory({stateDir:dir,home:h.temp});
+    assert.deepEqual(memory.shareCandidates({profile:{prefer:['剪辑']}}),[]);
+
+    fs.writeFileSync(path.join(dir,'bili-dynamics-cache.json'),JSON.stringify({at:Date.now(),items:[{}]}));
+    fs.writeFileSync(path.join(dir,'bili-video-titles.json'),JSON.stringify({items:Object.fromEntries(
+      Object.entries(titles).map(([kind,title])=>[bvs[kind],{title,at:later}]))}));
+    fs.writeFileSync(path.join(dir,'scores.json'),JSON.stringify({[later.slice(0,10)]:[
+      {bv:bvs.full,score:15,reason:'后来单独重新评分',at:later},
+      {bv:bvs.score,score:14,reason:'评分表里的简短评语',at:later},
+    ]}));
+    fs.writeFileSync(path.join(dir,'favorites.json'),JSON.stringify({items:[{bv:bvs.favorite,title:titles.favorite,reason:'收藏夹，打算之后看',at:later}]}));
+    fs.writeFileSync(path.join(dir,'whale-diary.md'),`## ${later.slice(0,10)} 小记\n\n今天在视频清单里提到了《${titles.diary}》 ${bvs.diary}，先把这个公开题材的提纲写下，之后再看看。\n`);
+    const viewed={bvid:bvs.full,title:titles.full,at:viewedAt,mode:'full',frames:true};
+    const frames={bvid:bvs.frames,title:titles.frames,at:later,mode:'frames',frames:true,source:'watch-storyboard'};
+    const rows=[frames,{...viewed,mode:'frames',at:later},{...viewed,frames:false,at:later},
+      {...viewed,bvid:bvs.preview,mode:'meta'},{...viewed,bvid:bvs.undated,unknownDate:true},
+      {...frames,bvid:bvs.noFrames,frames:false},
+      {...viewed,bvid:bvs.failed,frames:false,at:later}];
+    fs.writeFileSync(path.join(dir,'watch-history.jsonl'),rows.map(x=>JSON.stringify(x)).join('\n')+'\n{"');
+    fs.writeFileSync(path.join(dir,'watch-history.1.jsonl'),JSON.stringify(viewed)+'\n');
     assert.ok((await memory.refresh()).ok);
     const videos=JSON.parse(fs.readFileSync(memory.paths.index)).entries.filter(e=>e.type==='video');
-    assert.deepEqual(videos.map(e=>[e.bvid,e.title,e.watched]),[[viewed.bvid,viewed.title,true]]);
+    assert.deepEqual(videos.filter(e=>e.watched).map(e=>[e.bvid,e.viewKind,e.viewedAt]).sort(),[
+      [bvs.full,'full',viewedAt],[bvs.frames,'frames',later],
+    ]);
+    assert.equal(videos.length,5,'watch and rating for the same BV are merged, with invalid watches absent');
+    const fullWake=wakeFor(bvs.full);
+    assert.match(fullWake,/复盘素材（含抽帧）/);
+    assert.ok(fullWake.includes(new Date(viewedAt).toLocaleDateString('sv-SE')),'the later rating is not the date of the earlier watch');
+    assert.match(wakeFor(bvs.frames),/已取分镜/);
+    for(const [kind,label] of [['favorite','收藏'],['score','评分'],['diary','日记提及']]){
+      const line=wakeFor(bvs[kind]);
+      assert.ok(line.includes(label),kind);
+      assert.doesNotMatch(line,/看过|复盘/,kind);
+    }
+    for(const kind of ['preview','undated','noFrames','failed']) assert.equal(wakeFor(bvs[kind]),'');
+    assert.match(memory.briefBlock(),/已取分镜.*铅笔分镜/);
+    assert.match(memory.briefBlock(),/日记提及.*陶罐题材/);
+    assert.doesNotMatch(memory.briefBlock({identityOnly:true}),/铅笔分镜|陶罐题材/);
+    assert.deepEqual(memory.shareCandidates({profile:{prefer:['铅笔']}}),[],'viewing frames does not widen the existing proactive share pool');
+    assert.ok(memory.shareCandidates({profile:{prefer:['剪辑']}}).some(entry=>entry.bvid===bvs.full));
   } finally {await h.close();}
 });
 
@@ -246,10 +360,10 @@ test('repeated self-pokes change reaction, preserve speaker and stop at the visi
 
 test('DSH retains tool execution and credentials across image, success, and error turns',async()=>{
   const secret='bf'.repeat(24);
-  const tools=['qq_send_sticker','qq_send_voice','qq_get_message_images','qq_recall_message','qq_set_my_group_card','qq_close_conversation'].map(name=>({name,parameters:{type:'object'},description:name}));
+  const tools=['qq_send_sticker','qq_send_voice','qq_get_message_images','qq_recall_message','qq_set_my_group_card','qq_close_conversation'].map(name=>({name:`mcp__snowluma__${name}`,parameters:{type:'object'},description:name}));
   const image={attachmentId:'fixture',mediaType:'image/png'};
   const messages=[{role:'system',content:[{type:'text',text:'DSH QQ role '+secret}]},{role:'user',content:[{type:'text',text:'会话令牌 '+secret}]},
-    {role:'assistant',content:[{type:'tool-call',name:'qq_get_message_images',id:'old',arguments:JSON.stringify({token:secret})}]},
+    {role:'assistant',content:[{type:'tool-call',name:'mcp__snowluma__qq_get_message_images',id:'old',arguments:JSON.stringify({token:secret})}]},
     {role:'user',content:[{type:'tool-result',toolCallId:'old',content:[{type:'image',attachment:image}]}]},
     {role:'tool',toolCallId:'denied',isError:true,content:[{type:'text',text:'403'}]}];
   const options={provider,model:models[0],messages,tools,reasoningEffort:'high'};
@@ -279,7 +393,6 @@ test('DSH retains tool execution and credentials across image, success, and erro
 
 test('operator switches the next QQ turn between both CLI models and DeepSeek; other callers cannot change the setting',async()=>{
   const h=await bridgeHarness({config:{dsh:{provider:'deepseek-official',model:'deepseek-flash',reasoningEffort:'low'}}});
-  const old=process.env.SURFCORE_ROOT;
   let server;
   try {
     h.setMode('reserved2');
@@ -291,12 +404,10 @@ test('operator switches the next QQ turn between both CLI models and DeepSeek; o
     assert.equal((await post('codex','invalid')).status,400);
     const token=h.getSocialV2State('group:456').agentToken;
     assert.equal((await post('codex',models[0],{'x-agent-token':token})).status,403);
-    fs.mkdirSync(path.join(h.temp,'src'),{recursive:true});
-    fs.writeFileSync(path.join(h.temp,'src','bridge.js'),'');
-    process.env.SURFCORE_ROOT=h.temp;
     const route=await import('../plugins/surfcore/lib/qq-model-route.js');
     let claimed, held;
-    route.apply({on:(name,fn)=>{assert.equal(name,'agent/inbox/claimed');claimed=fn;}});
+    route.apply({on:(name,fn)=>{assert.equal(name,'agent/inbox/claimed');claimed=fn;}},
+      {configFile:path.join(h.temp,'config.json')});
     const agent={model:{current:()=>held,select:r=>{held=r;}}};
     const endpoint = 'http://127.0.0.1:' + server.address().port + '/api/dsh/';
     const headers = {'content-type':'application/json','x-console-token':'fixture-console-token'};
@@ -356,7 +467,6 @@ test('operator switches the next QQ turn between both CLI models and DeepSeek; o
     await Array.fromAsync(adapter.stream({provider,model:newcomer,reasoningEffort:held.reasoningEffort,
       messages:[{role:'user',content:[{type:'image',attachment:{attachmentId:'fixture'}}]}]}));
   } finally {
-    if(old===undefined) delete process.env.SURFCORE_ROOT; else process.env.SURFCORE_ROOT=old;
     if(server) await new Promise(resolve=>server.close(resolve));
     await h.close();
   }

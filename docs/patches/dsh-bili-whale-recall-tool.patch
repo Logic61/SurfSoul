@@ -1,0 +1,45 @@
+diff --git a/lib/session-delivery.js b/lib/session-delivery.js
+index 737c3cc..7ef6849 100644
+--- a/lib/session-delivery.js
++++ b/lib/session-delivery.js
+@@ -167,7 +167,7 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+         if (cfg.sharedMemory) {
+           const last = sharedReceipt?.session === next.id && sharedReceipt.identity === targetKey ? sharedReceipt : null
+           const changed = []
+-          if (!last && !replayingReceipt) changed.push('QQ 和 B 站是同一个人。以当前角色摘要为准。工具入口：node "' + cli + '"。旧事实用 memory find <关键词>；可跨场合复述的个人感想用 diary log thought --shared --note "…"，对应已知视频时加 --target <BV>。旧日记按需核对，待办需确认。')
++          if (!last && !replayingReceipt) changed.push('QQ 和 B 站是同一个人。以当前角色摘要为准。工具入口：node "' + cli + '"。查旧事实用本会话的 bili_memory_find 工具；可跨场合复述的个人感想用 diary log thought --shared --note "…"，对应已知视频时加 --target <BV>。旧日记按需核对，待办需确认。')
+           if (shared && (!last || last.persona !== shared.persona)) changed.push('［当前人设］' + (shared.persona || '本次未提供。'))
+           if (shared && (!last || last.memory !== shared.memory)) changed.push('［可共享记忆，以此为准］' + (shared.memory || '暂无。'))
+           prefix = changed.join('\n')
+diff --git a/tools/bili.mjs b/tools/bili.mjs
+index a960a52..6ee266f 100644
+--- a/tools/bili.mjs
++++ b/tools/bili.mjs
+@@ -21,7 +21,7 @@ const map = {
+   'comment-digest': ['commands/comment-digest.mjs', '今天谁找过人家（回复+@ 两个收件箱汇总，只读）：--hours 24 --pages 2 [--only-unread]'],
+   recon: ['verify/dryrun.mjs', '发评论前的侦查：BV→aid + 评论区状态 + WBI 材料'],
+   video: ['commands/video-content.mjs', '不点开视频也能还原它讲什么（读文字：简介/字幕/弹幕/评论）'],
+-  memory: ['commands/memory.mjs', '查本角色的跨平台记忆：find <关键词>'],
++  memory: ['commands/memory.mjs', '显示本角色跨平台记忆工具的用法'],
+   subtitles: ['commands/subtitles.mjs', '读取带时间戳的字幕：<BV> [--lan ai-zh] [--print N]；定点查证支持 <BV>|--aid AID，加 --quote 原话 或 --at m:ss [--part N]'],
+   'watch-video': ['commands/bili-watch.mjs', '真"看"视频：取直链 → 下载 → ffmpeg 抽帧拼九宫格 → 交给 read_image：<BV> [3x3|4x4] [--uniform]'],
+   debrief: ['commands/debrief.mjs', '看懂一条视频（一条龙）：封面+简介+官方字幕+弹幕热区(对齐字幕)+热评+画面抽帧：<BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames]'],
+diff --git a/tools/commands/memory.mjs b/tools/commands/memory.mjs
+index 80bbb8a..4fcc0b6 100644
+--- a/tools/commands/memory.mjs
++++ b/tools/commands/memory.mjs
+@@ -1,13 +1 @@
+-import { config } from '../lib/config.mjs'
+-import { sharedApi } from '../../lib/shared-memory.js'
+-
+-const [action, ...terms] = process.argv.slice(2)
+-const query = terms.join(' ').trim()
+-if (action !== 'find' || !query || query.length > 100) {
+-  console.error('用法：memory find <短关键词>'); process.exitCode = 2
+-} else if (!config().sharedMemory) {
+-  console.log('共享记忆未启用。')
+-} else {
+-  try { console.log((await sharedApi()).sharedView(config().sharedMemory, query).memory || '没有匹配的可共享记录。') }
+-  catch { console.error('当前角色的共享记忆不可用。'); process.exitCode = 1 }
+-}
++console.log('共享记忆请使用 B 站会话中的 bili_memory_find 工具。')

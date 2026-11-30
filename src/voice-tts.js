@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readDshCredential } from './web-search.js';
+import { QWEN_VOICE_ENDPOINT, QWEN_VOICE_LANGUAGES, qwenVoiceForLanguage, requestQwenVoice } from './qwen-voice.js';
 
 export const DEFAULT_BASE_URL = 'http://127.0.0.1:8765';
 
@@ -107,6 +108,7 @@ export async function synthesizeToFile({
   character = '',
   voice = '',
   style = null,
+  language = '',
   baseUrl = DEFAULT_BASE_URL,
   timeoutMs = 60000,
   cacheVersion = null,
@@ -118,8 +120,13 @@ export async function synthesizeToFile({
   if (!outDir) throw ttsFailure('缺少 outDir（TTS 缓存目录）', 'TTS_INTERNAL', 500);
   fs.mkdirSync(outDir, { recursive: true });
 
-  const url = String(baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '');
-  const key = ttsKey({ baseUrl: url, text: say, character, voice, style, cacheVersion });
+  const qwen = Boolean(language);
+  if (qwen && !QWEN_VOICE_LANGUAGES.includes(language)) throw ttsFailure('未配置这门语音语言', 'TTS_LANGUAGE', 400);
+  const qwenVoice = qwen ? qwenVoiceForLanguage(language) : null;
+  const url = qwen ? QWEN_VOICE_ENDPOINT : String(baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '');
+  const key = ttsKey(qwen
+    ? {baseUrl:url, text:say, character:qwenVoice.voice, voice:language, cacheVersion:[qwenVoice.model,cacheVersion]}
+    : {baseUrl:url, text:say, character, voice, style, cacheVersion});
   const file = path.join(outDir, `${key}.wav`);
   if (fs.existsSync(file)) {
     const st = fs.statSync(file);
@@ -134,7 +141,9 @@ export async function synthesizeToFile({
 
   let res;
   try {
-    if (viaDeepSeek) {
+    if (qwen) {
+      res = await requestQwenVoice({text:say,language,signal:AbortSignal.timeout(timeoutMs),fetchImpl});
+    } else if (viaDeepSeek) {
       const body = { text: say, voice_id: deepseekVoiceId(character, voice), format: 'wav', filter_markdown: true };
       res = await fetchImpl(`${url}/v1/tools/tts`, {
         method: 'POST',
@@ -158,7 +167,7 @@ export async function synthesizeToFile({
     const timedOut = error?.name === 'TimeoutError';
     const hint = timedOut
       ? `合成超时（>${Math.round(timeoutMs / 1000)}s）`
-      : viaDeepSeek
+      : qwen ? 'Qwen 语音合成失败' : viaDeepSeek
         ? 'DeepSeek TTS 连不上'
         : 'TTS 服务没起来（voxd 是否在运行？）';
     throw ttsFailure(`${hint}：${error?.message ?? error}`, timedOut ? 'TTS_TIMEOUT' : 'TTS_UNAVAILABLE', timedOut ? 504 : 502);
@@ -173,7 +182,8 @@ export async function synthesizeToFile({
     throw ttsFailure(`TTS 服务返回 ${res.status}${detail ? `：${detail}` : ''}`, 'TTS_HTTP_ERROR', 502);
   }
   const buf = Buffer.from(await res.arrayBuffer());
-  if (viaDeepSeek) fixWavLengths(buf);
+  if (viaDeepSeek || qwen) fixWavLengths(buf);
+  if (qwen && !wavDurationMs(buf)) throw ttsFailure('Qwen 没有返回有效 WAV 音频', 'TTS_INVALID_AUDIO', 502);
   if (buf.length <= 44) throw ttsFailure('TTS 返回了空音频', 'TTS_EMPTY_AUDIO', 502);
 
   const tmp = `${file}.${process.pid}.tmp`;

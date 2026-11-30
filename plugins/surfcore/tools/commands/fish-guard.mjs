@@ -12,6 +12,7 @@
  * likeFailed / lastLikeRun，设置页能直接看到「最近一次到底失败在哪」。
  */
 import { accountBili } from '../lib/state-paths.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 import fs from 'node:fs'
 // 2026-10-30（P1-14）：读接口带超时，别让网络黑洞挂住 agent 回合。
 import { fetchWithTimeout } from '../lib/http-timeout.mjs'
@@ -123,6 +124,7 @@ if (sub === 'like') {
     console.error(`鱼群保护检查失败：${plan.error}`)
     process.exit(1)
   }
+  if (!dry) biliWrite.assertCurrent()
   try { recordFishGuardCheck({ state, plan, oid, bvid, source: 'like' }) } catch {}
   if (!cred) {
     console.error(`credentials 缺失或不全：${accountBili('credentials.json')}`)
@@ -137,6 +139,7 @@ if (sub === 'like') {
   const result = await likeFishComments({
     targets: plan.likeTargets.slice(0, Math.max(1, Number(args.get('max')) || plan.likeTargets.length)),
     oid, type, bvid, cred, state, config: cfg, dry,
+    canSend: biliWrite.isCurrent,
   })
   console.log(JSON.stringify(result, null, 2))
   for (const f of result.failed) console.log(`  ✗ rpid=${f.rpid} code=${f.code ?? '?'} ${f.message ?? f.error ?? ''}`)

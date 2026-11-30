@@ -4,7 +4,7 @@
 // 思路：整仓库 = 一个 npm 包（包名 surfcore）。包根 package.json 补上 DSH 需要的字段：
 //   main            → ./plugins/surfcore/lib/index.js
 //   exports         → . / ./client / ./qq-mode / ./locale/*.json / ./icon / ./package.json
-//                     / ./qq-tool-restrict.mjs / ./qq-owner-approval.mjs
+//                     / ./qq-tool-restrict.mjs / ./qq-owner-approval.mjs / ./qq-native-compaction
 //   dsh.bundle.patch→ ./plugins/surfcore/cordis.patch.yml + 两个 preset patch
 //   dsh.client      → { platform: "web", inject: [] }
 //   files           → npm pack 白名单
@@ -30,6 +30,7 @@
 //
 // 只读源仓库；只写 <out>。幂等：重复运行会重建 <out>/surfcore（带 marker 保护，--force 可越过）。
 
+import { packageMemoryCore } from './package-memory-core.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -230,6 +231,9 @@ const DESIRED_FIELDS = ROOT_PATCH.fields ?? {
     './icon': './plugins/surfcore/icon.svg',
     './qq-tool-restrict.mjs': './plugins/surfcore/qq-tool-restrict.mjs',
     './qq-model-route': './plugins/surfcore/lib/qq-model-route.js',
+    './qq-native-compaction': './plugins/surfcore/lib/qq-native-compaction-loader.js',
+    './bili-native-compaction': './plugins/surfcore/lib/bili-native-compaction-loader.js',
+    './whale-memory': './plugins/surfcore/lib/whale-memory.js',
     './qq-owner-approval.mjs': './plugins/surfcore/qq-owner-approval.mjs',
     './package.json': './package.json',
   },
@@ -539,7 +543,7 @@ function runChecks(pkg, pkgDir, yaml) {
   // 2) main / exports
   check('main 存在', typeof effectivePkg.main === 'string' && isFile(path.join(pkgDir, effectivePkg.main)), effectivePkg.main);
   const exportChecks = [];
-  for (const subpath of ['.', './client', './qq-mode', './qq-tool-restrict.mjs', './qq-owner-approval.mjs', './icon', './package.json'])
+  for (const subpath of ['.', './client', './qq-mode', './qq-tool-restrict.mjs', './qq-owner-approval.mjs', './bili-native-compaction', './whale-memory', './icon', './package.json'])
  {
     const target = exportsTargetFor(effectivePkg.exports, subpath);
     exportChecks.push({ subpath, target, ok: packageTargetExists(pkgDir, target) });
@@ -717,6 +721,8 @@ for (const file of COPY_ROOT_FILES) {
   copyStats.bytes += sizeOf(from);
 }
 injectDeliverables();
+const memoryPackage = packageMemoryCore(PACKAGE_DIR);
+generatedPkg.files = [...new Set([...(generatedPkg.files ?? []), memoryPackage.name])];
 
 // 生成包根 package.json（复制阶段不会覆盖它：源 package.json 不在 COPY_ROOT_FILES 里）
 fs.writeFileSync(path.join(PACKAGE_DIR, 'package.json'), `${JSON.stringify(generatedPkg, null, 2)}\n`, 'utf8');

@@ -362,9 +362,7 @@ config.platforms.start = platformStartsFrom(user);   // 注意传的是 raw user
 | `/bili/accounts` / `/bili/qr/*` | GET/POST | 鱼账号+主人账号+期望身份；扫码登录三件套（poll 校验 id 形状）（`:1937-1955`、`:1956-1993`） |
 | `/bili/*` | POST | `cookie` 写凭据 + nav 自检、`notify-test`、`pending-approve`、`pending-reject`（`:1994-2046`） |
 
-`pending-approve` 是唯一会「代发评论」的路径：先从队列 `take` 出一条，再拼
-`comment --oid ... --auto --go` 真发，最后用 stdout 里是否出现 `code=0` 判定成功
-（`:2036-2044`）。
+待审列表的草稿 ID 含角色与代次。切换或恢复角色后先刷新列表。`pending-approve` 在原队列原子认领草稿，随后使用同一绑定运行 `comment --auto --go`。真实平台回执确认成功才移除草稿。发送前被拦或平台明确拒绝时释放认领，草稿可继续审批。回执未知时保留草稿并阻止再次发送，核对 B 站后可显式删除。宿主中途退出留下的认领，要等 11 分钟后核对 B 站才能手动删除。[审批入口](../../plugins/surfcore/lib/index.js) · [草稿队列](../../plugins/surfcore/tools/commands/reply-draft.mjs)
 
 ### 3.8 桌宠、目的、语音、token
 

@@ -39,7 +39,7 @@ function failure(message) {
   return new Error('Codex CLI 未完成看图，请检查登录与模型服务');
 }
 
-export async function codexVision({ prompt, jpeg, signal }) {
+export async function codexVision({ prompt, promptForSubmit, jpeg, signal }) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'surfcore-study-'));
   const cleanup = () => rm(dir, { recursive: true, force: true, maxRetries: 3 });
   let child;
@@ -47,6 +47,7 @@ export async function codexVision({ prompt, jpeg, signal }) {
     const image = path.join(dir, 'frame.jpg');
     const [env] = await Promise.all([codexEnvironment(), writeFile(image, jpeg, { mode: 0o600 })]);
     signal?.throwIfAborted();
+    const currentPrompt = promptForSubmit ? promptForSubmit() : prompt;
     const exe = process.env.SURFCORE_CODEX_EXE || (process.platform === 'win32'
       ? path.join(process.env.LOCALAPPDATA, 'Programs/OpenAI/Codex/bin/codex.exe') : 'codex');
     const args = ['-a', 'never', 'exec', '--ignore-user-config', '--skip-git-repo-check', '--ephemeral',
@@ -74,7 +75,7 @@ export async function codexVision({ prompt, jpeg, signal }) {
         if (code === 0 && reply) resolve(reply);
         else reject(failure(lastError || (stopSignal ? 'timeout' : '')));
       });
-      child.stdin.end(prompt);
+      child.stdin.end(currentPrompt);
     });
   } finally {
     if (!child) await cleanup();

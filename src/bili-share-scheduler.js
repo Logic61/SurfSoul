@@ -7,6 +7,7 @@
 //   · 分享过的素材 6 天内不再复用（除非池子不够）。
 import fs from 'node:fs';
 import path from 'node:path';
+import { biliEntryExcerpt, quoteBiliExcerpt, videoRecordLabel } from './bili-memory-evidence.js';
 
 const DEFAULT_TIMES = ['07:00', '11:00', '13:00', '15:00', '17:00', '19:00', '21:00', '23:00'];
 
@@ -48,7 +49,8 @@ export function buildSharePrompt(card, timeLabel, { mode = 'chat', cardSent = fa
     .replace(/看了条新的[：:]\s*/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-  const body = cleanBody(card?.reason || card?.text || '');
+  const excerpt = biliEntryExcerpt(card, ['reason','anecdote','text']);
+  const body = cleanBody(excerpt.text);
   const quote = cleanBody(card?.quote || '');
   const lines = [];
   lines.push(`【B站分享·定时任务】现在是 ${timeLabel}，请主动在群里分享一件你最近在B站碰到的有趣的事。`);
@@ -58,11 +60,12 @@ export function buildSharePrompt(card, timeLabel, { mode = 'chat', cardSent = fa
   }
   lines.push('这一轮只做分享：不要回应群里的其他消息，不要把它当成谁在问你，也不要提“定时/任务/素材/记忆库”。');
   lines.push('');
-  lines.push('素材（你真实看过/发过；细节以素材为准，不要编）：');
+  lines.push('素材（按实际记录说话，评论和日记是原话，取帧只支持画面样本）：');
   lines.push(`- 标题/内容：${title}`);
   if (url) lines.push(`- 链接：${url}`);
-  if (body && body !== title) lines.push(`- 你当时的判断/记录：${body.slice(0, 300)}`);
-  if (quote) lines.push(`- 你当时的公开评论：「${quote.slice(0, 160)}」`);
+  if (card?.bvid) lines.push('- 记录类别：' + videoRecordLabel(card));
+  if (body && body !== title) lines.push('- ' + quoteBiliExcerpt(excerpt.label, body.slice(0, 300)));
+  if (quote) lines.push('- ' + quoteBiliExcerpt('公开评论原话', quote.slice(0, 160)));
   lines.push('');
   lines.push('要求：');
   lines.push('1. 用你自己的口吻（按角色卡），像群里随口分享，不要像新闻播报，也不要照抄素材原文。');
@@ -206,14 +209,17 @@ export function createBiliShareScheduler({
             log(`[B站分享] ${timeLabel} 分享发送失败 ${key}：${error?.message ?? error}`);
           }
         }
-        const prompt = buildSharePrompt(card, timeLabel, { mode: getMode(), cardSent, profile:audience.profile });
         let promptOk = false;
-        try {
-          await deliverPrompt(key, prompt);
-          promptOk = true;
-          log(`[B站分享] ${timeLabel} 已投递 ${key}：${String(card.title).slice(0, 30)}（${card.bvid || card.id}）`);
-        } catch (error) {
-          log(`[B站分享] ${timeLabel} 投递失败 ${key}：${error?.message ?? error}`);
+        // The source may have been withdrawn during the outbound card request.
+        if (memory.isEntryVisible?.(card) !== false) {
+          const prompt = buildSharePrompt(card, timeLabel, { mode: getMode(), cardSent, profile:audience.profile });
+          try {
+            await deliverPrompt(key, prompt);
+            promptOk = true;
+            log(`[B站分享] ${timeLabel} 已投递 ${key}：${String(card.title).slice(0, 30)}（${card.bvid || card.id}）`);
+          } catch (error) {
+            log(`[B站分享] ${timeLabel} 投递失败 ${key}：${error?.message ?? error}`);
+          }
         }
         if (cardSent || promptOk) {
           sent += 1;
@@ -228,7 +234,9 @@ export function createBiliShareScheduler({
       } else {
         log(`[B站分享] ${timeLabel} 全部群投递失败，本次不记为已跑`);
       }
-      return { ok: sent > 0, sent, card: { id:lastCard.id, title:lastCard.title, bvid:lastCard.bvid } };
+      return { ok: sent > 0, sent, ...(memory.isEntryVisible?.(lastCard) !== false ? {
+        card: { id:lastCard.id, title:lastCard.title, bvid:lastCard.bvid },
+      } : {}) };
     } finally {
       running = false;
     }

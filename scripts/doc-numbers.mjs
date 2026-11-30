@@ -58,7 +58,7 @@ function countAuditScripts(root) {
   const start = src.indexOf('const tests = [');
   const end = src.indexOf('];', start);
   const block = src.slice(start, end);
-  return (block.match(/'test-[^']+\.mjs'/g) ?? []).length;
+  return (block.match(/'(?:[^'\n]+\/)?test-[^'/]+\.mjs'/g) ?? []).length;
 }
 
 /** 生成 CURRENT-NUMBERS.md 的完整正文（无时间戳，保证可重复比较）。 */

@@ -4,24 +4,26 @@
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { biliWrite } from './lib/write-role.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const map = {
   // —— 读（不需要写操作，安全） ——
   session: ['verify/session.mjs', '确认凭据属于哪个号'],
-  thread: ['verify/thread.mjs', '导出一条评论的完整楼中楼结构'],
+  thread: ['verify/thread.mjs', '导出视频楼中楼：<aid> <BV> <root>；按回执复核：--type <1|11|17> --oid <id> --root <id> --rpid <id>'],
   'check-comment': ['verify/comment-exists.mjs', '按 rpid 复核评论是否存在'],
   'check-dynamic': ['verify/dynamic-inspect.mjs', '看动态的结构化内容（类型/图片/节点）'],
   'check-mention': ['verify/mention-check.mjs', '确认动态里的 @ 是不是真提及（查 opus 页）'],
   watch: ['verify/watch-replies.mjs', '盯一条评论的楼中楼等新回复：--aid --root --bvid [--uid 只认某人] [--minutes]'],
   'comment-await': ['commands/comment-await.mjs', '评论版"叫我起床"：廉价进程守「回复我的」，命中即退出叫醒 agent（0 token）：--minutes --interval [--only-owner]'],
   'comment-digest': ['commands/comment-digest.mjs', '今天谁找过人家（回复+@ 两个收件箱汇总，只读）：--hours 24 --pages 2 [--only-unread]'],
+  'comment-picture': ['commands/comment-picture.mjs', '读取指定来信所在楼层的一张附图，返回本机文件和发图楼层：--type --oid --root --rpid <来信号> --from <source|parent|root> [--index 1]'],
   recon: ['verify/dryrun.mjs', '发评论前的侦查：BV→aid + 评论区状态 + WBI 材料'],
-  video: ['commands/video-content.mjs', '不点开视频也能还原它讲什么（读文字：简介/字幕/弹幕/评论）'],
-  subtitles: ['commands/subtitles.mjs', '拉官方字幕全文（WBI 签名，带时间戳）：<BV> [--lan ai-zh] [--print N] —— 看视频最省的一条腿'],
-  'watch-video': ['commands/bili-watch.mjs', '真"看"视频：取直链 → 下载 → ffmpeg 抽帧拼九宫格 → 交给 read_image：<BV> [3x3|4x4] [--uniform]'],
-  'watch-storyboard': ['commands/watch-storyboard.mjs', '真看 + 可引用分镜：官方字幕对齐 + 编号格 + 音频条 + cell 清单（需 dsh-video-storyboard，缺则自动退回九宫格）：<BV> [--cells 9] [--from S] [--to S] [--detail low|med|high] [--no-subs] [--out 目录] [--no-history]'],
-  debrief: ['commands/debrief.mjs', '看懂一条视频（一条龙）：封面+简介+官方字幕+弹幕热区(对齐字幕)+热评+画面抽帧：<BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames]'],
+  video: ['commands/video-content.mjs', '读视频简介、标签、字幕预览和弹幕：<BV> [--repo owner/name]'],
+  subtitles: ['commands/subtitles.mjs', '读取带时间戳的字幕：<BV> [--part N] [--lan ai-zh] [--print N]；用 --quote 原话 或 --at m:ss 定点查证，定点时也可用 --aid 代替 BV'],
+  'watch-video': ['commands/bili-watch.mjs', '抽帧九宫格，可交给 read_image：<BV> [3x3|4x4] [outDir] [--uniform] [--no-history]'],
+  'watch-storyboard': ['commands/watch-storyboard.mjs', '可引用分镜：官方字幕对齐 + 编号格 + 音频条 + cell 清单（插件缺失时退回九宫格）：<BV> [--cells 9] [--from S] [--to S] [--detail low|med|high] [--no-subs] [--out 目录] [--no-history]'],
+  debrief: ['commands/debrief.mjs', '准备封面、简介、官方字幕、弹幕热区、热评和画面样本：<BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames] [--no-history]'],
   feed: ['commands/feed.mjs', '选题器（只读）：按偏好权重分配名额、排除看过的/最近推过的：--n 6 [--per 2] [--pages 3] [--source all] [--json]'],
   prefs: ['commands/prefs.mjs', '抓取偏好关键词（只读）：scan [--target fish|owner|both] [--sources history,favorites,local] [--limit 24] [--json]'],
   quota: ['commands/quota.mjs', '限额闸（B 档「限额自主」的代码强制部分）：status / check --auto|--share / record / set --daily N / allow <范围>'],
@@ -30,7 +32,7 @@ const map = {
   likes: ['commands/likes.mjs', '谁赞了她（「收到的赞」通知流，含点赞者 mid/昵称）：--hours 24 [--owner] [--json]'],
   selftest: ['commands/selftest.mjs', '启动测试（装完先跑这个）：配置/凭据/登录态/目录/ffmpeg + 下一步两件事（未分组会话 · 完全权限）'],
   deps: ['commands/deps.mjs', '依赖体检（装完先跑它）：cookie / ffmpeg / Node / 数据目录；--json 给 agent 判断'],
-  diary: ['commands/diary.mjs', '她的一天（可见性）：show 人读摘要 / log 记结构化事件 / tail 最近事件'],
+  diary: ['commands/diary.mjs', '她的一天：show 摘要 / log 记事件 / tail 最近事件；共享视频感想用 log thought --target <BV> --shared --note "…"'],
   notify: ['commands/notify.mjs', '通知分发：把"自主发言后必须报备"落到代码里（后端 stdout/file/webhook/command，由 config.notify 决定）'],
   night: ['commands/whale-night.mjs', '生物钟：plan 掷骰子定今晚 / clock 到点退出叫醒她 / mark 兜底标记 / status 看计划'],
   score: ['commands/score.mjs', '记分（每天动态要用）：score <BV> --score 0-20 / --today / --best'],
@@ -77,5 +79,7 @@ if (!entry) {
 }
 // 2026-10-30（P1-14）：agent 直接调 bili.mjs 时没有外层超时 —— 子进程一旦卡在
 // 网络/交互上，整个工具调用会挂到 harness 超时。给 10 分钟总预算（debrief 抽帧够用）。
-const r = spawnSync(process.execPath, [path.join(here, entry[0]), ...rest], { stdio: 'inherit', timeout: 600_000 })
+const r = spawnSync(process.execPath, [path.join(here, entry[0]), ...rest], {
+  stdio: 'inherit', timeout: 600_000, env: biliWrite.childEnv,
+})
 process.exit(r.status ?? 1)

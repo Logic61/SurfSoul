@@ -73,7 +73,7 @@ export function normalizeSession(input) {
  * @param {Array} events
  * @param {{dayStart:number, fallbackModel?:string, priceTable:()=>(object), defaultModel?:()=>string}} opts
  */
-export function sumUsageEvents(events, { dayStart, fallbackModel, fallbackProvider, priceTable, defaultModel = () => 'deepseek-flash' }) {
+export function sumUsageEvents(events, { dayStart, fallbackModel, fallbackProvider, priceTable, onSample, defaultModel = () => 'deepseek-flash' }) {
   const table = typeof priceTable === 'function' ? priceTable : () => priceTable;
   let model = fallbackModel || defaultModel();
   let provider = fallbackProvider;
@@ -131,9 +131,10 @@ export function sumUsageEvents(events, { dayStart, fallbackModel, fallbackProvid
   }
   let cost = 0;
   let tokens = 0;
-  for (const sample of chosen.values()) {
+  for (const [key, sample] of chosen) {
     if (sample.at < dayStart) continue;
     const p = priceUsage(sample.buckets, { model: sample.model, provider: sample.provider, at: sample.at, table: table() });
+    onSample?.({ axes: key.split('|').map(Number), seq: sample.seq, at: sample.at, tokens: totalTokensOf(sample.buckets), cost: p.budgetCost });
     cost += p.budgetCost;
     tokens += totalTokensOf(sample.buckets);
   }

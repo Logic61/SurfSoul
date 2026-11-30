@@ -23,6 +23,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
+import { qqMemoryWithdrawalSnapshot } from '../src/qq-memory-withdrawals.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CONSOLE_TOKEN = 'fixture-console-token';
@@ -342,18 +343,21 @@ test('5. 私聊撤对方 → 403；私聊撤自己 → 200', async () => {
 // cacheSelfSentMessage 确认）；收到的私聊才是 user_id = 对方、无 target_id。
 // 归属校验只认 user_id === convId 的后果是「撤自己刚发的私聊消息」永远 403。
 test('5.1 私聊撤自己（真实形状 user_id=bot/target_id=对方）→ 200，self=true，真走 delete_msg', async () => {
-  const h = await bridgeHarness({ config: baseConfig() });
+  const h = await bridgeHarness({ config: baseConfig(), character: { id: 'recall-tool-fixture', epoch: 1 } });
   try {
     h.setMode('reserved2');
     const calls = fixtureGateway(h, { messages: { '-510': selfSentPrivateMessage(-510) } });
     const port = await withServer(h);
     const st = h.getSocialV2State(OWNER);
+    const memoryDir = path.join(h.character.dir, 'memory');
+    assert.equal(qqMemoryWithdrawalSnapshot(memoryDir).refs.has(`qq:${OWNER}:-510`), false);
     const res = await recall(port, { key: OWNER, messageId: '-510' }, st.agentToken);
     assert.equal(res.status, 200, res.raw);
     assert.equal(res.data.self, true);
     assert.equal(res.data.messageType, 'private');
     assert.equal(String(res.data.senderId), BOT_QQ);
     assert.deepEqual(plain(calls.deleteMsg), [{ message_id: -510 }], '撤自己刚发的私聊消息必须真的走到 delete_msg');
+    assert.equal(qqMemoryWithdrawalSnapshot(memoryDir).refs.has(`qq:${OWNER}:-510`), true);
   } finally { await closeServers(); await h.close(); }
 });
 

@@ -1,27 +1,41 @@
 import fs from 'node:fs';
 import { loadNarrative, sceneOfRecord } from './memcard-narrative.js';
 import { scanFullRecords } from './memory-card.js';
+import { findArchivedRecords } from './memory-source-index.js';
+import { hasRestrictedMemorySource, narrativeInputsAllowed, restrictedMemorySourceRefs } from './memory-source-policy.js';
+import { qqMemoryWithdrawalSnapshot } from './qq-memory-withdrawals.js';
 
 // Evidence is local to one character directory. Each reference must resolve independently.
 export function readEpisodeEvidence(paths) {
   const card = JSON.parse(fs.readFileSync(paths.json, 'utf8'));
-  const episodes = loadNarrative(paths.dir).episodes;
+  const withdrawals = qqMemoryWithdrawalSnapshot(paths.dir);
+  const restricted = restrictedMemorySourceRefs(card,{qqWithdrawals:withdrawals.refs});
+  const episodes = loadNarrative(paths.dir).episodes.filter(episode => narrativeInputsAllowed(episode.inputRefs, restricted));
   const records = new Map(card.records.map(record => [record.id, record]));
   const missing = new Set(episodes.flatMap(ep => ep.covers).filter(id => !records.has(id)));
   if (missing.size) {
-    scanFullRecords(paths, record => {
-      if (missing.has(record.id)) records.set(record.id, record);
-    }, { maxScanBytes: Infinity });
+    try {
+      for (const [id, record] of findArchivedRecords(paths, missing)) records.set(id, record);
+    } catch {
+      // Read-only mounts and hosts without SQLite can still verify old evidence.
+      scanFullRecords(paths, record => {
+        if (missing.has(record.id)) records.set(record.id, record);
+      }, { maxScanBytes: Infinity });
+    }
   }
   const rows = [];
   for (const ep of episodes) {
     if (!ep.covers.length) continue;
-    const sources = ep.covers.map(id => records.get(id));
+    const sources = ep.covers.map(id => {
+      const record = records.get(id);
+      return !record || restricted.has(id) || hasRestrictedMemorySource(restricted, record) ? undefined : record;
+    });
     const key = sceneOfRecord(sources[0]);
     if (!key || sources.some(record => sceneOfRecord(record) !== key)) continue;
     if (ep.sceneKey && ep.sceneKey !== key) continue;
     rows.push({ key, ep, sources, evidence: evidenceOf(key, ep.id, ep.date, ep.covers, 'episode') });
   }
+  if (qqMemoryWithdrawalSnapshot(paths.dir).revision !== withdrawals.revision) return [];
   return rows;
 }
 export function evidenceOf(key, id, at, refs, kind) {

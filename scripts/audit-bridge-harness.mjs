@@ -1,3 +1,6 @@
+import { normalizeQqBiliSettings } from '../src/qq-bili-settings.js';
+import * as runModes from '../src/qq-run-modes.js';
+import * as contextBroker from '../src/context-broker.js';
 // Execute the real bridge initialization/functions against temporary files and fake peers.
 // No production config, QQ connection, DSH process, or persistent home is accessed.
 import fs from 'node:fs';
@@ -15,8 +18,11 @@ import * as safeFetch from '../src/safe-fetch.js';
 import { readQqMessageFiles } from '../src/qq-message-files.js';
 import * as forward from '../src/forward.js';
 import * as cardLinks from '../src/qq-card-links.js';
+import { prepareQqVisionImage } from '../src/qq-gif-preview.js';
 import * as selfIdentity from '../src/self-identity.js';
 import * as slang from '../src/slang-learner.js';
+import {createInteractionOutcome} from '../src/interaction-outcome.js';
+import {reviewArm} from '../src/review-policy.js';
 import {qqActionKey} from '../plugins/surfcore/lib/qq-action-key.js';
 import { formatWakeFocus, readReactionScene } from '../src/qq-reaction.js';
 import * as stickerSemantics from '../src/sticker-semantics.js';
@@ -26,7 +32,8 @@ import * as openAiQqApi from '../plugins/surfcore/lib/qq-openai-api.js';
 import { MODELSNEXUS_ENGINE, MODELSNEXUS_PROVIDER, requireModelsNexusModel } from '../plugins/surfcore/lib/qq-modelsnexus.js';
 import * as tokenLedger from '../src/token-ledger.js';
 import * as voiceLib from '../src/send-voice-lib.js';
-import { synthesizeToFile, wavDurationMs } from '../src/voice-tts.js';
+import { isDeepSeekTts, synthesizeToFile, wavDurationMs } from '../src/voice-tts.js';
+import { createQqRvc } from '../src/qq-rvc.js';
 import * as presetPrompt from '../src/preset-prompt.js';
 import * as imagegen from '../src/imagegen.js';
 import * as identityGuard from '../src/identity-guard.js';
@@ -36,18 +43,28 @@ import * as tokenBudget from '../src/token-budget.js';
 import * as adminIdentity from '../src/admin-identity.js';
 import * as roleCard from '../src/role-card.js';
 import * as memoryCard from '../src/memory-card.js';
+import * as memorySourcePolicy from '../src/memory-source-policy.js';
+import * as qqMemoryWithdrawals from '../src/qq-memory-withdrawals.js';
 import * as characterStore from '../src/character-persona.js';
 import * as biliCard from '../src/bili-card.js';
 import * as historyCatchup from '../src/history-catchup.js';
 import * as purposeEngine from '../src/purpose-engine.js';
+import * as purposeStateStore from '../src/purpose-state-store.js';
 import * as conversationClosure from '../src/conversation-closure.js';
 import * as sceneScope from '../src/scene-scope.js';
 import * as conversationMemory from '../src/conversation-memory.js';
 import * as episodeRecall from '../src/episode-recall.js';
+import * as qqTurnMemory from '../src/qq-turn-memory.js';
+import { isQqWithdrawnModelRequest, qqGroupMemberIds, qqWakeRowsMatch } from '../src/qq-wake-packets.js';
 import * as memoryDocs from '../src/memory-docs.js';
 import {createEventRecall, formatRecallHits} from '../src/memory-search.js';
+import {createSemanticRecall,flashRecallModel} from '../src/memory-semantic.js';
+import {createRecallBudget} from '../src/recall-budget.js';
 // selfNote 自我认知层（2026-11-02）：按角色共享、只在 bootstrap 注入
 import * as selfNotes from '../src/self-notes.js';
+import * as roleGrowth from '../src/role-growth.js';
+import * as qqCorrectionStore from '../src/qq-correction-store.js';
+import * as memoryUse from '../src/memory-use.js';
 // 唤醒决策流水（2026-11-03）：桥接用它记「为什么醒/为什么没醒」，测试里也断言它被接线。
 import * as wakeDecisions from '../src/wake-decisions.js';
 // 好友申请（2026-11-06）：事件规范化/合并/TTL 是纯函数，桥接里 import 后用；VM 里要注入同名绑定。
@@ -75,7 +92,11 @@ import { createBiliMemory } from '../src/bili-memory.js';
 import { isLoopbackBaseUrl } from '../src/dsh-port.js';
 import { unwrap, createTurnCollector, inboxItemsOfProjections } from '../src/dsh-client.js';
 
-import { sealQqWake } from '../src/qq-wake-checkpoint.js';
+import { isAuthenticatedQqWake, qqWakeId, sealQqWake, stripWakeSeal } from '../src/qq-wake-checkpoint.js';
+import { markQqNativePrequeue } from '../src/qq-native-prequeue-receipts.js';
+import { createQqNativePrequeueOutbox, qqNativePrequeueUrl, submitQqNativePrequeue } from '../src/qq-native-prequeue-dispatch.js';
+import { addQqGrowthScope, hasQqGrowthProjection, qqGrowthPersonaFingerprint } from '../src/qq-growth-wake.js';
+import { createQqPurposeDispatch, qqPurposeWakeText } from '../src/qq-purpose-request.js';
 import * as qqSessionContext from '../src/qq-session-context.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -101,7 +122,7 @@ export function wavFixture() {
   return Buffer.concat([h, data]);
 }
 
-export async function bridgeHarness({ config = {}, savedState, files = {}, globals = {}, history = {} } = {}) {
+export async function bridgeHarness({ config = {}, savedState, files = {}, globals = {}, history = {}, character = null } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-audit-bridge-'));
   fs.mkdirSync(path.join(temp, 'src'));
   fs.mkdirSync(path.join(temp, 'state'));
@@ -120,6 +141,18 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     const target = path.join(temp, rel);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, typeof content === 'string' ? content : JSON.stringify(content));
+  }
+  // Give the VM an active role before bridge startup, with no access to the real character store.
+  const fixtureCharacter = character ? {
+    id: character.id,
+    name: character.name ?? character.id,
+    epoch: character.epoch ?? 1,
+    dir: path.join(temp, 'dsh', 'surfcore', 'characters', character.id),
+  } : null;
+  if (fixtureCharacter) {
+    if (!/^[a-z0-9][a-z0-9_-]*$/u.test(fixtureCharacter.id)) throw new Error('invalid fixture character id');
+    fs.mkdirSync(fixtureCharacter.dir, { recursive: true });
+    fs.writeFileSync(path.join(fixtureCharacter.dir, 'persona.md'), character.persona ?? '# 测试角色');
   }
   const calls = { created: [], archived: [], sent: [], prompts: [], follows: [], cancelled: [], images: [], faces: [], http: [], longNick: '' };
   // 语音发送在桥接里是**直接 fetch 网关**（与文本/表情共用 sendChain，但要自己带 record 段），
@@ -269,17 +302,27 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   source = source.replace('  bot.onPrivateMessage(async (event) => {', `
   return {
     ensureSession, ensureSlangLearnerSession, resolvePresetName, deliverPrompt, drainPromptQueue,
+    runSlangExtraction, runSlangResearch, publicSlangEntry,
+    completeSlangTurn(sessionId, text) {
+      const waiters = learnerWaiters.get(sessionId);
+      const waiter = waiters?.shift();
+      if (!waiter) return false;
+      if (!waiters.length) learnerWaiters.delete(sessionId);
+      clearTimeout(waiter.timer);
+      waiter.resolve(text);
+      return true;
+    },
     reportAgentFailure, sendToQQ, sendStickerV2, isSendToolName, handleIncoming, startConsoleServer, cfg, state, api, promptQueues,
-    getSocialV2State, appendSocialV2Message, recordSentMessagesV2,
+    getSocialV2State, appendSocialV2Message, recordSentMessagesV2, sendMessagesV2, interaction, confirmedSlangListV2, scopedLanguageBlock, observedTerms,
     fishChatWindows, evaluateConversationFishGuard, fishGuardSendBlock, recordFishWindow,
     tokenGuardWakeBlock, tokenGuardSendBlock, bridgeDailyUsage, learnerBudgetBlock,
     buildWakePromptV2, buildWakeSnapshotV2, wakeFoldedNoticeV2, sendWakePromptV2, scheduleWakeV2, socialV2,
     currentRoleHint, currentRoleHintV2, adminPromptLine, ownerMessageTag,
     memoryCardPromptBlock, recordMemoryInboxEvent, recordSelfMemoryEvent,
     formatMemoryV2, formatSharedMemoryV2, appendMemoryV2, styleNotesBlock, groupNameForSceneV2,
-    refreshMode, modeAllowed, modePreset, trackTurnEvent, replayPendingWakeReasonsV2,
+    refreshMode, modeAllowed, modePreset, trackTurnEvent, replayPendingWakeReasonsV2, settleWithdrawnQqTurnV2,
     // 人的黑名单（deny.users）：入站按发送者拦截，见 test-blacklist.mjs
-    senderBlocked, handlePokeNotice, handleIncoming, historyCandidateFromRaw,
+    senderBlocked, handlePokeNotice, handleQqFeedbackRecall, handleIncoming, historyCandidateFromRaw,
     collectors, setupSleepTimerV2,
     getInitialPrompt, setInitialPrompt, loadInitialPrompts, formatInitialPromptV2,
     initialPrompts, initialPromptMaxChars,
@@ -319,7 +362,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
       }
     },
     // 目的机制：测试可只读预览 / 手动触发 / 模拟回合回执（不连真 QQ）。
-    runPurpose, purposeState, notePurposeTurnEnded, notePurposeOutbound, startPurposeLoop, warmPurposeState,
+    runPurpose, get purposeState() { return purposeState; },
+    notePurposeTurnEnded, notePurposeOutbound, startPurposeLoop, warmPurposeState,
     // 看屏幕闸门（2026-11-07）：QQ 载体出发前通过 pet-api 要决定；测试可直接断言 fetch 失败时 fail-open。
     purposeScreenGateDecision,
     // 对话收尾判断：测试可直接调内部函数（不连真 QQ）。
@@ -357,21 +401,28 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     isLoopbackBaseUrl,
     probeDshBaseUrl: async () => true,
     discoverDshBaseUrl: async () => null,
-    ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...cardLinks, ...selfIdentity, ...slang, ...sticker, ...stickerSemantics, formatWakeFocus, readReactionScene,
+    ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...cardLinks, prepareQqVisionImage, ...selfIdentity, ...slang, ...sticker, ...stickerSemantics, formatWakeFocus, readReactionScene,
     ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt, ...imagegen, ...identityGuard, ...fishGuard, ...tokenGuard,
-    synthesizeToFile, wavDurationMs, readQqMessageFiles,
-    ...tokenBudget,
-    ...adminIdentity, ...roleCard, ...memoryCard, ...biliCard, ...characterStore, ...historyCatchup,
+    isDeepSeekTts, synthesizeToFile, wavDurationMs, createQqRvc, readQqMessageFiles,
+    ...tokenBudget, ...contextBroker, ...runModes, normalizeQqBiliSettings, createRecallBudget,
+    ...adminIdentity, ...roleCard, ...memoryCard, ...memorySourcePolicy, ...qqMemoryWithdrawals, ...biliCard, ...characterStore, ...historyCatchup,
     ...purposeEngine,
+    ...purposeStateStore,
     ...conversationClosure,
     // 场合作用域（规矩 scope / style-notes 作用域 / 场合档位 / 记忆卡 audience 过滤）
-    ...sceneScope, ...qqSessionContext, sealQqWake,
+    ...sceneScope, ...qqSessionContext, isAuthenticatedQqWake, qqWakeId, sealQqWake, stripWakeSeal,
+    markQqNativePrequeue, createQqNativePrequeueOutbox, qqNativePrequeueUrl, submitQqNativePrequeue,
+    addQqGrowthScope, hasQqGrowthProjection, qqGrowthPersonaFingerprint, createQqPurposeDispatch, qqPurposeWakeText,
     // 文档记忆（2026-11-02）：语感本/两本日记的压缩与检索（桥接唤醒提示/qq_recall 用）
-    ...memoryDocs, createEventRecall, formatRecallHits, ...episodeRecall, ...conversationMemory,
+    ...memoryDocs, createEventRecall, formatRecallHits, flashRecallModel, flashRecallKeyAvailable:async()=>false,
+    createSemanticRecall: () => createSemanticRecall({
+      request: async () => { throw Error('Fixture local model offline'); },
+    }), ...episodeRecall, ...conversationMemory, ...qqTurnMemory, isQqWithdrawnModelRequest, qqGroupMemberIds, qqWakeRowsMatch,
     // selfNote 自我认知层（2026-11-02）：按角色共享、只在 bootstrap 注入一次
     ...selfNotes,
+    ...roleGrowth, ...memoryUse, ...qqCorrectionStore,
     // 唤醒决策流水（2026-11-03）：写失败不影响主流程；测试会断言决策点真的被记录。
-    ...wakeDecisions,
+    ...wakeDecisions, createInteractionOutcome, reviewArm,
     // 好友申请（2026-11-06）：纯函数（事件规范化/合并/TTL/handled），桥接 import 后直接用。
     ...friendRequests,
     // 本回合触发者归因（2026-11-06）：纯函数（选择最新入站/归一化/ownerTurn 判定），
@@ -390,16 +441,18 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     discoverModelsNexusModels: async () => ({models:[],families:[]}),
     refreshCodexCatalog: async () => false,
     ...greetingSchedule,
-    // 角色系统在 fixture 里等价于「没有角色」：当前角色 null，记忆卡指向 temp/dsh/surfcore/memory。
-    // 不能直接用真实 character-store 的 DSH_HOME（它在主进程 import 时已固定）。
-    readCurrentCharacter: () => null,
+    readCurrentCharacter: () => fixtureCharacter,
+    ...(fixtureCharacter ? { characterPaths: id => {
+      if (id !== fixtureCharacter.id) throw new Error('unknown fixture character');
+      return fixtureCharacter;
+    } } : {}),
     // 指向 fixture 里一个不存在的 persona 文件（不是 ''）：'' 会让 `path.dirname('')` 变成 '.'
     // 并把 style-notes.md 写到仓库根目录 —— 测试必须只碰临时目录。
-    activePersonaFile: () => path.join(temp, 'dsh', 'surfcore', 'persona.md'),
-    activeBiliDir: () => path.join(temp, 'dsh', 'surfcore', 'bili'),
-    activePlatformStateDir: (legacyDir) => legacyDir,
+    activePersonaFile: () => path.join(fixtureCharacter?.dir ?? path.join(temp, 'dsh', 'surfcore'), 'persona.md'),
+    activeBiliDir: () => path.join(fixtureCharacter?.dir ?? path.join(temp, 'dsh', 'surfcore'), 'bili'),
+    activePlatformStateDir: (legacyDir) => fixtureCharacter ? path.join(fixtureCharacter.dir, 'bili') : legacyDir,
     activeMemoryPaths: () => {
-      const dir = path.join(temp, 'dsh', 'surfcore', 'memory');
+      const dir = path.join(fixtureCharacter?.dir ?? path.join(temp, 'dsh', 'surfcore'), 'memory');
       return {
         dir,
         json: path.join(dir, 'memory-card.json'),
@@ -413,7 +466,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
         fullMarkdown: path.join(dir, 'memory-card-full.md'),
       };
     },
-    isCurrentEpoch: () => true,
+    isCurrentEpoch: epoch => !fixtureCharacter || Number(epoch) === fixtureCharacter.epoch,
     // ACL 收紧会 spawn icacls 去改**真实**文件系统；测试不该做这件事（同理见下面的
     // cleanupTemp / processAudioVolume 桩）。桩成成功，让 hardenStateDirAcl 走正常分支。
     hardenDir: () => ({ ok: true, detail: 'stub' }),
@@ -441,12 +494,12 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   // Execute the pure model view in the bridge realm. Its plain-object checks
   // should see the same prototypes as real bridge messages, just as in Node.
   const modelViewSource = fs.readFileSync(path.join(root, 'src/qq-model-view.js'), 'utf8').replace(/^export /gm, '');
-  vm.runInContext(`Object.assign(globalThis, (() => { ${modelViewSource}\nreturn { compactModelMessage, compactModelData, serializeModelData }; })());`, context);
+  vm.runInContext(`Object.assign(globalThis, (() => { ${modelViewSource}\nreturn { projectQqLiveMessage, compactModelMessage, compactModelData, serializeModelData }; })());`, context);
   vm.runInContext(source + '\nglobalThis.auditReady = main();', context);
   const bridge = await context.auditReady;
   bridge.setPresets(['standard', 'qq-chat', 'qq-chat-v2']);
   bridge.setReady(true);
-  return { ...bridge, calls, temp, async close() {
+  return { ...bridge, calls, temp, character: fixtureCharacter, get purposeState() { return bridge.purposeState; }, async close() {
     for (const timer of timers) clearTimeout(timer);
     fs.rmSync(temp, { recursive: true, force: true });
   } };

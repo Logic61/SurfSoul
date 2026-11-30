@@ -10,9 +10,17 @@
 
 选中后通过 `/v1/chat/completions` 发送模型可见的 QQ 上下文及图片，使用网关默认的思考行为。动作输出在本机校验，工具和发言仍由 DSH 与桥接执行，桥接会话令牌不会提交给网关。目录不返回实际上下文窗口，轮换及压缩按保守的 128k 上限处理。用量记为 `surfcore-modelsnexus`，未配置价表时显示待定价；如需配置，可在 `pricing.models["surfcore-modelsnexus/<模型 ID>"].off` 记录每百万 token 的价格。首次部署需重载 DSH 与 QQ 桥接以加载新代码，此后切换模型不需重启。要停用，保存原引擎即可。
 
-离线验证运行 `node --test scripts/test-qq-modelsnexus.mjs scripts/test-qq-model-settings.mjs plugins/surfcore/scripts/test-client-contract.mjs`。两把真实密钥的只读目录可在模型页分别核对数量。
+选 Gemini 并配置 `GEMINI_KEY` 时，生成先走 Google Gemini Developer API。用这个密钥读取官方目录，再与 Google 公开标为 Standard 免费层且支持文本输出的 ID 清单取交集。所选 Gemini 若也在交集中，先试同名模型。否则优先复用最近成功的官方模型，然后按预设顺序查找可用候选。收到限流或模型暂时不可用时记下冷却时间、换下一个模型。官方候选不可用后，用 `GEMINI_ROUTER_KEY` 请求页面上选定的 ModelsNexus 模型。每个官方模型单次尝试上限 15 秒。取消或明确的内容拒绝按原结果处理。
+
+`GEMINI_KEY` 须来自 Google AI Studio 的 Free Tier 项目。模型目录只能证明模型可见，计费层级由项目决定。Google 可能使用免费层提交的上下文和图片改进产品，免费服务的使用范围见 [Google 条款](https://ai.google.dev/gemini-api/terms)。`state/qq-input-metrics.jsonl` 的 `actualProvider` 和 `actualModel` 可核对实际的官方调用，DSH 的模型选项显示所选回退目标。设置 `SURFCORE_QQ_GEMINI_OFFICIAL=off` 并重载 DSH 可恢复原路由。
+
+离线验证运行 `node --test scripts/test-qq-gemini-official.mjs scripts/test-qq-modelsnexus.mjs scripts/test-qq-model-settings.mjs plugins/surfcore/scripts/test-client-contract.mjs`。两把 ModelsNexus 密钥的只读目录可在模型页分别核对数量。官方免费价目及项目限额见 [定价](https://ai.google.dev/gemini-api/docs/pricing) 和 [频率限制](https://ai.google.dev/gemini-api/docs/rate-limits)。
 
 ## QQ 逐步用量与收尾
+
+运行 `node scripts/report-qq-provider-cost.mjs [YYYY-MM-DD]` 可只读查看实际 HTTP 尝试和同日 QQ 预算。报告按供应商和模型分别显示提交次数、失败类型、可见用量、P50/P95 及成功关联的宿主轮次。OpenAI 直连、官方 Gemini 和 ModelsNexus 走这条回执路径。失败有供应商用量时保留用量，缺回执、缺适用价目及没有得到宿主关联的项分别计数。预算侧沿宿主、评审、辅助及独立压缩的既有凭据汇总，两组数字有重叠。[回退与去重回归](../../scripts/test-qq-provider-usage.mjs)
+
+费用列按查询时本机为对应供应商和实际模型配置的明确价目估算，改价后历史估算也会更新。官方返回的 token 与所选候选不能证明某次产生扣费或属于免费层，项目最终计费以供应商账单为准。[Google 计费文档](https://aistudio.google.com/docs/billing#cloud-billing)
 
 ### 工具后的缓存与多来源查证
 
@@ -44,6 +52,10 @@ QQ 二代的配置值 `rotateAfterContextTokens` 是上限。已知模型窗口�
 
 DSH 压缩请求单独返回非空纯文本摘要，不发 QQ、不提供工具、不替换模型。如果完整摘要输入保守估算可能不适合目标窗口，拒绝该摘要调用，不截断旧历史，不悄悄改用其他模型。上线需要 DSH 重新加载插件和单独运行的 QQ 桥接重新启动源码；未重载前旧会话仍保留。
 
+切换 QQ 模型时，DSH 可能先用上次实际工作的模型为完整历史做摘要。短对话的最近一次 API usage 不能证明完整历史放得下。投递前一起比较最近实测、宿主上下文压力、宿主投影和系统/工具/消息三项估算之和，取其中最大的一项。目标模型使用自己的窗口和轮换阈值。
+
+DSH 已明确报告切换目标时命中本地压缩预算的情况下，即使上面的估算更小，桥接也会为同一个目标在空闲巡检时退役旧映射。桥接重启会从会话快照的最后一次回合结果恢复这一判定。宿主必须确认旧会话未运行，桥接及 DSH 收件箱也必须空闲。旧会话归档，新会话在下一条自然来信时建立，已经失败的旧指令不重放。将 `socialV2.closure.rotateAfterContextTokens` 设成 0 会同时关闭上述按大小轮换和预算失败后的自动恢复。
+
 离线验证（测试完全注入模拟 HTTP，不访问 QQ 或 OpenAI）：
 
 ```shell
@@ -70,9 +82,19 @@ npm run test:regressions
 
 新版桥接会给 QQ 对话附加本机校验标记。DSH 压缩过开场时，适配器校验原始唤醒文本、场合、活动会话、当前令牌和背景版本，再交给模型角色、当批来信与本轮动作。旧记录等下一次新版唤醒自然接入。原消息与附件仍由 DSH 保管。
 
+摘要模型收到的是投影后的正文。已识别的会话令牌从副本中的正文、工具参数和回执移除，旧值靠选区里的原提示或有明确来源的工具参数认回。唯一绑定到 QQ 的宿主会话可以认回当前令牌，即使这次摘要只选了尾部。原压缩范围、摘要回执和原有日志沿同一事务。共用适配器把令牌表示为临时代号，只有本机注册的 QQ 和生活设置工具使用真实值，其余工具收到代号或自己的原参数。其它工具的参数若含已知真实值，调用在提交前拒绝。[原生摘要回归](../../scripts/test-qq-native-compaction.mjs) · [适配器回归](../../scripts/test-qq-openai-api.mjs)
+
+原生 DeepSeek 的普通 QQ 来信若有本轮桥接签发记录，宿主会核对会话后提供同名工具。模型只需要给工具声明里的业务参数。QQ 和生活设置仍使用原桥接权限，每次真正执行时再读取本机凭据。沿旧入口接纳的普通原生来信保留原入箱记录，经过宿主领取后写入的用户消息采用清理后的正文。手动输入、旧宿主或旧桥接没有这条签发记录时，原工具声明仍会提示是否需要 `token`。[安装版隔离回归](../../scripts/test-qq-native-tool-credentials.mjs)
+
+本机新端点接纳普通文本来信时，首次写入 DSH 收件箱的正文也省去 QQ 令牌。桥接仍使用原 `requestId`，回环端点验证会话、签发和工具声明后调用宿主队列。网络结果不清楚时重试原正文和原编号，宿主按编号去重，QQ 已读仍按实际处理更新。带独立附件、后台提醒及未加载新端点的旧宿主继续使用已有协议。既有宿主的历史入箱条目仍可查阅。[首次入箱和恢复回放](../../scripts/test-qq-native-prequeue.mjs)
+
+原生工具恢复注册时，已加载且空闲的会话可以续跑已接纳的单条来信。续跑保留原来的请求编号，模型开始前和工具实际执行前仍会复核授权。多条待处理消息、未加载的会话和其他宿主版本沿原有唤醒流程。[入箱与恢复条件](ARCHITECTURE.md#原生-qq-的入箱与恢复)
+
 模型首读成功的公开网页、检索及 B 站文本回执时可见全文。后续超过门槛的回执可按编号、字串或字符位置读取原文；发送失败重试会重新附上最近一份来源及失败原因。只有 8,192 至 262,144 个 JS 字符、单一文本块并能关联到实际读取调用的结果会折叠。当前轮使用原始会话消息，已验证会话可在后续回合回查短期快照。缓存按场合、会话代际和当前授权类别隔离，有效期 24 小时，每一代最多保留最近六份；访问时清理旧副本。超过上限的完整回执、错误、图片与其他工具结果继续传递。
 
 宿主当前提供的工具超过 24 项且识别到 QQ 核心动作时，模型先获得常用工具及其他工具的名称，可以补载精确名称的参数说明。每个 DSH 步骤最多额外执行三次本地上下文操作，每次发生的模型调用均写逐步指标，成功回合汇总实际用量。工具的执行权限和发送审查仍由 DSH 与桥接判断。
+
+共用 QQ 适配器有一个例行系统任务的实验入口。`SURFCORE_QQ_SYSTEM_CATALOG=on` 时，已验签的提醒、定时早安和生活参数心跳可以延迟展开额外工具说明。当前任务点名和已用的工具继续显示完整说明，整个任务及历史仍按原布局传入。实际运行默认保留完整工具目录。临时后台工作、手动接话或缺有效签名也使用原目录。
 
 保留新版会话恢复、仅关闭工具补载及回执折叠时，在 DSH 启动环境设 `SURFCORE_QQ_CONTEXT_ACTIONS=off`。适配器整组回退到本次改动前的路径可设 `SURFCORE_QQ_CONTEXT_VERSION=previous` 并重载宿主。历史诊断用的 `SURFCORE_QQ_INPUT_MODE=legacy` 会进一步关闭此前已有的短输入规划。
 

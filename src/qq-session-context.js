@@ -60,10 +60,46 @@ export function qqCheckpointValues(sections) {
   return Object.fromEntries(fields.map(([id,label,limit])=>[id,(sections[label] || '').slice(0,limit)]));
 }
 
-const fixedTags = new Set(['当前角色','你的身份','来源判断','场合','管理员·温柔模式','两段对话','你对自己的记录（你自己写下的，不是别人给你的设定）','反AI味','说话']);
+const fixedTags = new Set(['当前角色','你的身份','来源判断','场合','管理员·温柔模式','两段对话','反AI味','说话']);
+const legacyAdminAddress = /^(【管理员·温柔模式】管理员是 [^\r\n]*?；说话时要比平时更温柔)（称呼「[^」\r\n]+」）([^\r\n]*)/gmu;
+
+export function replaceLegacyQqAdminAddress(text, currentRule) {
+  // A retained rule written by the old bridge could contain a learned name.
+  return text.replace(legacyAdminAddress, (_line, prefix, suffix) =>
+    currentRule ?? `${prefix}（按当前约定称呼）${suffix}`);
+}
+
 export function fixedQqContext(text) {
   const marks=[...text.matchAll(/^【([^】\r\n]{1,64})】/gmu)];
   return marks.flatMap((m,i)=>fixedTags.has(m[1]) ? [text.slice(m.index,marks[i+1]?.index ?? text.length).trim().slice(0,1000)] : []).join('\n');
+}
+
+export function formatQqGrowthContext(approved, trial = '') {
+  const view = String(approved || '').split('\n').filter(line => line.startsWith('· ')).map(line => line.slice(2));
+  const trialText = trial ? ` 本轮试行 ${JSON.stringify(trial)}，后续重新判断。` : '';
+  return `【本轮角色成长】以此处的完整版本为准，旧轮的成长段落仅是历史。已生效 ${JSON.stringify(view)}。${trialText}`;
+}
+
+export function stripQqGrowthContext(text) {
+  return text.split('\n').filter(line=>!/^【(?:本轮角色成长|本轮引用更正)】/u.test(line)).join('\n');
+}
+
+const renderSections = sections => sections.map(section=>section.text).join('\n\n')
+  .replace(/<\/system-reminder\s*>/giu,tag=>`<\\${tag.slice(1)}`);
+
+export function stripNamedQqContext(message,...names) {
+  const source=message?.source;
+  const sections=source?.sections;
+  if (source?.kind!=='runtime-context' || source.form!=='snapshot' || !Array.isArray(sections) ||
+      !sections.some(section=>names.includes(section.name))) return message;
+  const retained=sections.filter(section=>!names.includes(section.name));
+  if (!retained.length) return null;
+  const block=message.content?.[0];
+  const suffix=`\n\n${renderSections(sections)}\n</system-reminder>`;
+  const prefix=message.content?.length===1 && block?.type==='text' && block.text.endsWith(suffix)
+    ? block.text.slice(0,-suffix.length) : '<system-reminder>';
+  return {...message,source:{...source,sections:retained},
+    content:[{type:'text',text:`${prefix}\n\n${renderSections(retained)}\n</system-reminder>`}]};
 }
 
 export function renderQqSessionContext(values) {

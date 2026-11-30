@@ -62,12 +62,12 @@ function makeCtx({ session = null, current = 'workspace-write', throwSet = false
   assert.equal(r.reason, 'set-failed');
 }
 
-// 6) 默认目标是 danger-full-access（避免调用方漏传时变成收紧）
+// 6) 旧会话权限比默认值宽时，恢复 workspace-write。
 {
-  const { ctx, calls } = makeCtx({ session: { id: 'x' } });
-  const r = applySessionPermission(ctx, 'bili-whale-test');
-  assert.equal(r.ok, true);
-  assert.equal(calls[0][1], 'danger-full-access');
+  const { ctx, calls } = makeCtx({ session: { id: 'x' }, current: 'danger-full-access' });
+  assert.equal(applySessionPermission(ctx, 'bili-whale-test').ok, true);
+  assert.equal(calls[0][1], 'workspace-write');
+  assert.equal(applySessionPermission(ctx, 'bili-whale-test', 'other').ok, false);
 }
 
 // 7) Cordis 服务通过 ctx.get() 暴露（插件没 inject 时走这条）也要能拿到

@@ -45,7 +45,9 @@ await new Promise((resolve)=>closedServer.close(resolve));
 const connect=(fixtureRoot)=>{
   const client=new Client({name:'isolated-scripted-agent',version:'1.0.0'});
   const transport=new StdioClientTransport({command:process.execPath,args:[path.join(repo,'src','mcp-life-settings.js')],
-    env:{...process.env,SURFCORE_ROOT:fixtureRoot,DSH_HOME:dshHome},stderr:'pipe'});
+    // The fixture is loopback-only. Inherited auto-proxy can emit a Node
+    // bootstrap warning on stderr before the MCP server runs.
+    env:{...process.env,NODE_USE_ENV_PROXY:'0',SURFCORE_ROOT:fixtureRoot,DSH_HOME:dshHome},stderr:'pipe'});
   let stderr='';transport.stderr?.on('data',(chunk)=>{stderr+=chunk;});
   return {client,transport,getStderr:()=>stderr};
 };

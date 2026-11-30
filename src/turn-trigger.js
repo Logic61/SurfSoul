@@ -367,7 +367,7 @@ export function buildTriggerRecord({
  * @param {object} options
  * @param {string} options.mode      当前桥接模式
  * @param {string} options.ownerKey  `private:<ownerQQ>`（未配置 ownerQQ 时为空串）
- * @param {Array<{sessionId:string, turnActive:boolean, record:object}>} options.entries
+ * @param {Array<{sessionId:string, turnActive:boolean, record:object, nativeToolAdmissions?:object[]}>} options.entries
  * @param {number} [options.now]
  * @param {number} [options.maxSessions]
  * @param {number} [options.ttlMs]
@@ -394,6 +394,13 @@ export function buildTurnTriggerState({
     );
     if (!record) continue;
     if (ttlMs > 0 && producedAt > 0 && now - producedAt > ttlMs) continue;
+    if (Array.isArray(entry.nativeToolAdmissions)) {
+      const admissions = entry.nativeToolAdmissions.slice(-21).filter(admission =>
+        typeof admission?.requestId === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(admission.requestId) &&
+        typeof admission.wakeId === 'string' && /^[0-9a-f]{64}$/u.test(admission.wakeId))
+        .map(({requestId,wakeId})=>({requestId,wakeId}));
+      if (admissions.length) record.nativeToolAdmissions = admissions;
+    }
     fresh.push({ sessionId, record, producedAt });
   }
   // 按最近更新排，保留最新 maxSessions 个（设计 §2.1：sessions 最多 50 条）。

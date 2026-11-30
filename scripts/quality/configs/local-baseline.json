@@ -1,0 +1,9 @@
+{
+  "label": "local-role-baseline",
+  "engine": "ollama",
+  "model": "qwen2.5:0.5b",
+  "currentPersona": true,
+  "seed": 19,
+  "temperature": 0.3,
+  "maxTokens": 512
+}

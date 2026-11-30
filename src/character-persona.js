@@ -20,6 +20,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { retainMemorySourceRestrictions } from './memory-source-policy.js';
+import { setMemoryExportState } from './memory-card-exports.js';
 
 export const CHARACTER_VERSION = 1;
 export const HOME = process.env.USERPROFILE || os.homedir();
@@ -52,6 +55,11 @@ const MEMORY_FILES = [
   'qq-for-bili.md', 'bili-for-qq.md', 'sync-state.json',
 ];
 const MEMORY_APPEND_FILES = ['memory-card-full.jsonl'];
+export const isBiliBehaviorFile = name => BILI_BEHAVIOR_FILES.has(name);
+
+function validSlot(slot) {
+  return typeof slot === 'string' && /^[\w\u4e00-\u9fa5-][\w\u4e00-\u9fa5.-]{0,79}$/u.test(slot);
+}
 
 let currentCache = { key: '', value: null };
 
@@ -197,7 +205,7 @@ export function activePersonaFile() {
   return cur ? characterPaths(cur.id).persona : '';
 }
 
-export function readCurrentCharacter() {
+export function readCurrentCharacter({ fresh = false } = {}) {
   let key = 'missing';
   try {
     const stat = fs.statSync(CURRENT_FILE);
@@ -206,7 +214,7 @@ export function readCurrentCharacter() {
     currentCache = { key, value: null };
     return null;
   }
-  if (currentCache.key === key) return currentCache.value;
+  if (!fresh && currentCache.key === key) return currentCache.value;
   const raw = readJson(CURRENT_FILE, null);
   if (!raw || !isValidCharacterId(raw.id) || !fs.existsSync(characterDir(raw.id))) {
     currentCache = { key, value: null };
@@ -389,7 +397,10 @@ export function updateCharacter(id, { name, personaText, memoryCard, now = Date.
   if (typeof personaText === 'string') {
     fs.writeFileSync(paths.persona, `${personaText.trim()}\n`, { encoding: 'utf8', mode: 0o600 });
   }
-  if (memoryCard && typeof memoryCard === 'object') atomicWriteJson(paths.memoryJson, memoryCard);
+  if (memoryCard && typeof memoryCard === 'object') {
+    setMemoryExportState(paths.memoryMd, false);
+    atomicWriteJson(paths.memoryJson, retainMemorySourceRestrictions(memoryCard,readJson(paths.memoryJson,null)));
+  }
   const next = {
     ...manifest,
     name: name ? String(name).replace(/[\r\n\t]+/g, ' ').trim().slice(0, 40) || manifest.name : manifest.name,
@@ -466,19 +477,20 @@ export function snapshotCharacter(id, { slot, reason = 'manual', now = Date.now(
   const manifest = readManifest(id);
   if (!manifest) throw new Error(`角色不存在：${id}`);
   const name = String(slot || `manual-${new Date(now).toISOString().replace(/[:.]/g, '-')}`).replace(/[^\w\u4e00-\u9fa5.-]/g, '_').slice(0, 80);
+  if (!validSlot(name)) throw Error('快照槽名无效');
   ensureDir(paths.snapshotsDir);
   const dest = path.join(paths.snapshotsDir, name);
-  const tmp = `${dest}.tmp-${process.pid}-${now}`;
-  removeDirSafe(tmp);
-  ensureDir(tmp);
+  const tmp = fs.mkdtempSync(path.join(paths.snapshotsDir,'.building-'));
   atomicWriteJson(path.join(tmp, 'snapshot.json'), snapshotManifest(id, name, reason, now));
-  copyFile(paths.persona, path.join(tmp, 'persona.md'));
-  copyFile(paths.manifest, path.join(tmp, 'character.json'));
+  if (!copyFile(paths.persona, path.join(tmp, 'persona.md')) || !copyFile(paths.manifest, path.join(tmp, 'character.json'))) {
+    throw Error('角色基础文件缺失，保留原存档槽');
+  }
   ensureDir(path.join(tmp, 'memory'));
   for (const file of MEMORY_FILES) copyFile(path.join(paths.memoryDir, file), path.join(tmp, 'memory', file));
   let fullMode = 'missing';
   if (fs.existsSync(paths.memoryFullJsonl)) {
     fullMode = linkOrCopy(paths.memoryFullJsonl, path.join(tmp, 'memory', 'memory-card-full.jsonl')) ? 'link-or-copy' : 'failed';
+    if (fullMode === 'failed') throw Error('无法保存全量档引用，保留原存档槽');
   }
   ensureDir(path.join(tmp, 'bili'));
   try {
@@ -487,14 +499,17 @@ export function snapshotCharacter(id, { slot, reason = 'manual', now = Date.now(
       if (!BILI_BEHAVIOR_FILES.has(entry.name)) continue;
       copyFile(path.join(paths.biliDir, entry.name), path.join(tmp, 'bili', entry.name));
     }
-  } catch {}
+  } catch (error) { if (error.code !== 'ENOENT' || fs.existsSync(paths.biliDir)) throw error; }
   const meta = readJson(path.join(tmp, 'snapshot.json'), {});
   atomicWriteJson(path.join(tmp, 'snapshot.json'), { ...meta, fullMemoryMode: fullMode });
   // Windows 不能 rename 覆盖非空目录：先把旧槽挪走再换入。
   if (fs.existsSync(dest)) {
-    const trash = `${dest}.old-${process.pid}-${now}`;
-    try { fs.renameSync(dest, trash); } catch { removeDirSafe(dest); }
-    try { fs.renameSync(tmp, dest); } catch { removeDirSafe(tmp); throw new Error('快照写入失败'); }
+    const trash = path.join(paths.snapshotsDir,'.previous-'+name+'-'+randomUUID());
+    fs.renameSync(dest,trash);
+    try { fs.renameSync(tmp,dest); } catch (cause) {
+      try { if (!fs.existsSync(dest)) fs.renameSync(trash,dest); } catch {}
+      throw new Error('快照换槽失败，原槽仍在 '+(fs.existsSync(trash)?trash:dest),{cause});
+    }
     removeDirSafe(trash);
   } else {
     fs.renameSync(tmp, dest);
@@ -529,7 +544,7 @@ export function listSnapshots(id) {
 export function removeSnapshot(id, slot) {
   const paths = characterPaths(id);
   const target = path.join(paths.snapshotsDir, String(slot ?? ''));
-  if (!slot || !target.startsWith(paths.snapshotsDir + path.sep)) return false;
+  if (!validSlot(slot) || !target.startsWith(paths.snapshotsDir + path.sep)) return false;
   if (!fs.existsSync(target)) return false;
   removeDirSafe(target);
   return true;
@@ -561,18 +576,27 @@ export function archiveCharacter(id, { now = Date.now() } = {}) {
 export function restoreSnapshot(id, slot, { now = Date.now() } = {}) {
   const paths = characterPaths(id);
   const source = path.join(paths.snapshotsDir, String(slot ?? ''));
-  if (!slot || !source.startsWith(paths.snapshotsDir) || !fs.existsSync(path.join(source, 'snapshot.json'))) {
+  if (!validSlot(slot) || !fs.lstatSync(source,{throwIfNoEntry:false})?.isDirectory() ||
+      readJson(path.join(source,'snapshot.json'),null)?.characterId !== id) {
     throw new Error('快照不存在');
   }
+  const memorySnapshot = path.join(source,'memory','memory-card.json');
+  const card = readJson(memorySnapshot,null);
+  if (fs.existsSync(memorySnapshot) && !Array.isArray(card?.records)) throw new Error('快照的记忆卡无效');
   const before = snapshotCharacter(id, { slot: `pre-restore-${new Date(now).toISOString().replace(/[:.]/g, '-')}`, reason: 'before-restore', now });
   copyFile(path.join(source, 'persona.md'), paths.persona);
   // 只回档衰减卡与其注入块；全量记忆是 append-only，连 stats 都不回退（避免把后来的记忆统计抹掉）。
-  for (const file of ['memory-card.json', 'memory-card.md', 'memory-card-prompt-qq.md', 'memory-card-prompt-bili.md', 'memory-inbox.jsonl']) {
+  if (card || fs.existsSync(paths.memoryJson)) setMemoryExportState(paths.memoryMd, false);
+  if (card) {
+    atomicWriteJson(paths.memoryJson,retainMemorySourceRestrictions(card,readJson(paths.memoryJson,null)));
+  }
+  for (const file of ['memory-card.md', 'memory-card-prompt-qq.md', 'memory-card-prompt-bili.md']) {
     copyFile(path.join(source, 'memory', file), path.join(paths.memoryDir, file));
   }
   try {
     for (const entry of fs.readdirSync(path.join(source, 'bili'), { withFileTypes: true })) {
-      if (entry.isFile()) copyFile(path.join(source, 'bili', entry.name), path.join(paths.biliDir, entry.name));
+      // Delivery receipts, quotas, pending replies and interaction histories keep their live chronology.
+      if (entry.isFile() && entry.name === 'whale-night.config.json') copyFile(path.join(source, 'bili', entry.name), path.join(paths.biliDir, entry.name));
     }
   } catch {}
   const manifest = readManifest(id);

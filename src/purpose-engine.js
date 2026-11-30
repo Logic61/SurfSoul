@@ -1,7 +1,7 @@
 /**
  * 目的机制（purpose outreach）—— 纯逻辑层。
  *
- * 模块边界：本文件零 import、零 I/O，未来可以原样抽成独立小插件；
+ * 模块边界：本文件只做纯计算，复用记忆卡的出境规则，由调用方提供数据及权限视图；
  * 当前按用户要求并入 SurfCore（副作用都在 src/bridge.js）。
  *
  * 2026-10-24 用户要求：小肥鱼要能「定期、稳定地主动找主人搭话」。
@@ -17,6 +17,10 @@
  *   · bridge.js 负责「什么时候可以说」「素材从哪来」「怎么投递」「发没发出去」；
  *   · 本文件负责「该不该轮到」「这次想做什么」「让她怎么说」。
  */
+
+import { biliMemorySourceRefs, hasRestrictedMemorySource, legacyBiliThoughtSource, localOnlyMemory, narrativeInputsAllowed,
+  memoryRecordSourceIds, memorySourceOwnerAllowed } from './memory-source-policy.js';
+import { petMemorySourceId, petMemorySourceRestricted } from './pet-memory-provenance.js';
 
 export const PURPOSE_STATE_VERSION = 1;
 
@@ -190,6 +194,177 @@ export function createPurposeState(now = Date.now()) {
   };
 }
 
+const incompleteSources = 'purpose|incomplete';
+const sourceKinds = new Set(['memory','narrative','bili','qq','pet']);
+const maximumSourceRefs = 256;
+
+function collectSourceRefs(rows, add) {
+  for (const row of rows) {
+    if (typeof row === 'string') {
+      add(row);
+      continue;
+    }
+    if (!row) continue;
+    if (Array.isArray(row.sourceRefs)) {
+      for (const ref of row.sourceRefs) add(ref);
+      continue;
+    }
+    if (Array.isArray(row.evidence)) collectSourceRefs(row.evidence, add);
+    const ids = Array.isArray(row.seenIds) ? row.seenIds : [row.sourceId || row.id];
+    for (const id of ids) {
+      if (typeof id !== 'string') continue;
+      if (id.startsWith('mem:') && id.length > 4) add('memory|' + id.slice(4));
+      if (id.startsWith('bili:') && id.length > 5) add('bili|' + id.slice(5));
+    }
+  }
+}
+
+/** Stable references only. The visible text can change or leave the recent-material window. */
+export function purposeSourceRefs(...rows) {
+  const refs = new Set();
+  collectSourceRefs(rows.flat(), ref => {
+    if (typeof ref !== 'string') return;
+    const separator = ref.indexOf('|');
+    if (ref === incompleteSources || (separator > 0 && sourceKinds.has(ref.slice(0, separator)) && separator < ref.length - 1)) {
+      if (refs.has(ref)) return;
+      if (ref.length > 320 || refs.size >= maximumSourceRefs) refs.add(incompleteSources);
+      else refs.add(ref);
+    }
+  });
+  return [...refs];
+}
+
+export function purposeSourcesComplete(refs) {
+  return !refs.includes(incompleteSources);
+}
+
+export function purposeSourcesAllowed(sourceRefs, access) {
+  if (!Array.isArray(sourceRefs) || !sourceRefs.length || access === undefined) return true;
+  if (access?.available !== true || !(access.refs instanceof Set)) return false;
+  const {refs} = access;
+  let thoughtRestricted;
+  let narrativeSources;
+  return sourceRefs.every(reference => {
+    if (reference === incompleteSources) return false;
+    const separator = reference.indexOf('|');
+    const source = reference.slice(0, separator), ref = reference.slice(separator + 1);
+    if (source === 'pet') return !!ref && ref === petMemorySourceId(ref.slice(4)) && !petMemorySourceRestricted(refs, ref);
+    if (source === 'narrative') {
+      if (access.memoryEnabled === false || access.physicalRevision === 'absent') return false;
+      if (narrativeSources === undefined) narrativeSources = access.readNarrativeSources?.() ?? null;
+      return narrativeSources?.has(ref) === true && narrativeInputsAllowed(narrativeSources.get(ref), refs, { ownerKey: access.ownerKey });
+    }
+    if (source === 'bili' && access.biliEnabled === false) return false;
+    if (source === 'memory' && access.memoryEnabled === false) return false;
+    if ((source === 'memory' || source === 'bili') && access.physicalRevision === 'absent') return false;
+    if (source !== 'bili' && !memorySourceOwnerAllowed(ref, access.ownerKey)) return false;
+    if (source === 'bili' && ref === legacyBiliThoughtSource) {
+      thoughtRestricted ??= [...refs].some(value => value.startsWith('whale-thought:'));
+      if (thoughtRestricted) return false;
+    }
+    return source === 'memory' ? !petMemorySourceRestricted(refs, ref) : !refs.has(ref);
+  });
+}
+
+const purposeLastRefs = {
+  lastPurpose: 'lastPurposeRefs',
+  lastText: 'lastTextRefs',
+  lastEmotionText: 'lastEmotionRefs',
+};
+
+/** Keep persistent records and delivery counters; project only the text allowed in a model request. */
+export function projectPurposeState(state, access) {
+  if (!state) return state;
+  const allowed = row => purposeSourcesAllowed(purposeSourceRefs(row), access);
+  const records = field => (Array.isArray(state[field]) ? state[field] : []).filter(isPlainObject);
+  const goals = records('goals');
+  const goalById = new Map(goals.map(goal => [goal.id,goal]));
+  const history = records('history').map(row => ({
+    ...row, sourceRefs: Array.isArray(row.sourceRefs) ? purposeSourceRefs(row) : purposeSourceRefs(row,goalById.get(row.goalId)),
+  }));
+  const historyAt = new Map();
+  for (const row of history) {
+    if (row.outcome !== 'sent' && row.outcome !== 'silent') continue;
+    historyAt.set(row.at, historyAt.has(row.at) ? null : row);
+  }
+  const pending = records('pending').map(row => {
+    if (row.source !== 'memo') return row;
+    const original = historyAt.get(row.createdAt);
+    return {
+      ...row,
+      ...(!Array.isArray(row.sourceRefs) ? { sourceRefs:purposeSourceRefs(original) } : {}),
+      ...(!Object.hasOwn(row,'goalId') && original?.goalId ? { goalId:original.goalId } : {}),
+    };
+  });
+  const projected = {
+    ...state,
+    goals:goals.filter(allowed),
+    observations:records('observations').filter(allowed),
+    pending:pending.filter(row => allowed(row) && allowed(goalById.get(row.goalId))),
+    history:history.filter(allowed),
+  };
+  for (const [field, key] of Object.entries(purposeLastRefs)) {
+    const known = state[key];
+    const last = history.at(-1);
+    const matchesLast = field === 'lastPurpose' ? state[field] === last?.purpose
+      : field === 'lastText' && state[field] === last?.text;
+    const sourceRefs = purposeSourceRefs(Array.isArray(known) ? known : matchesLast ? last : null);
+    projected[key] = sourceRefs;
+    if (!purposeSourcesAllowed(sourceRefs,access)) projected[field] = '';
+  }
+  return projected;
+}
+
+function declinedPurposeSources(goals, history) {
+  const declined = goals.filter(goal => goal.status === 'rejected');
+  const rejected = new Set(declined.map(goal=>goal.id));
+  const withheldMessages = new Set(declined.flatMap(goal=>goal.feedbackRefs ?? []));
+  for (const row of history) {
+    if (rejected.has(row.goalId)) {
+      for (const receipt of purposeDeliveryReceipts(row.deliveryReceipts)) withheldMessages.add(receipt.ref);
+    }
+  }
+  return { rejected, withheldMessages };
+}
+
+/** Restrict proactive use of known follow-ups while retaining the original history for direct feedback. */
+export function projectPurposeFollowups(state, goals = state.goals, materials = []) {
+  const { rejected, withheldMessages } = declinedPurposeSources(goals,state.history);
+  const visible = row => !rejected.has(row.goalId);
+  return {
+    pending: state.pending.filter(visible),
+    history: state.history.filter(visible),
+    materials: materials.filter(row=>!purposeSourceRefs(row).some(ref=>withheldMessages.has(ref))),
+    lastPurpose: rejected.has(state.lastGoalId) ? '' : state.lastPurpose,
+  };
+}
+
+export function updatePurposeDerivedState(state, formed, access) {
+  for (const [field, key, limit] of [['goals','id',40], ['observations','key',80]]) {
+    const next = formed[field] ?? [];
+    const visibleKeys = new Set(next.map(row => row[key]));
+    const hidden = (Array.isArray(state[field]) ? state[field] : []).filter(row => isPlainObject(row) &&
+      !visibleKeys.has(row[key]) && !purposeSourcesAllowed(purposeSourceRefs(row),access));
+    state[field] = [...hidden,...next].slice(-limit);
+  }
+}
+
+function purposeRunAttribution({ carrier, origin } = {}) {
+  if (!['qq','pet'].includes(carrier) || !['screen','scheduled','manual'].includes(origin)) return {};
+  return { carrier, origin };
+}
+
+function qqPurposeMessageRef(key, id) {
+  return /^private:\d{1,12}$/u.test(String(key ?? '')) && /^-?[1-9]\d*$/u.test(String(id ?? ''))
+    ? `qq|qq:${key}:${id}` : '';
+}
+
+function purposeDeliveryReceipts(rows) {
+  return (Array.isArray(rows) ? rows : []).filter(row =>
+    /^qq\|qq:private:\d{1,12}:-?[1-9]\d*$/u.test(row?.ref) && Number.isSafeInteger(row.at) && row.at>0)
+    .slice(0,8).map(({ref,at})=>({ref,at}));
+}
+
 function normalizeHistoryEntry(raw) {
   if (!isPlainObject(raw)) return null;
   const at = Number(raw.at) || 0;
@@ -208,6 +383,9 @@ function normalizeHistoryEntry(raw) {
     goalId: String(raw.goalId ?? '').slice(0, 24),
     goalOwner: GOAL_OWNERS.includes(raw.goalOwner) ? raw.goalOwner : '',
     confidence: Number.isFinite(Number(raw.confidence)) ? clamp01(raw.confidence, 0) : null,
+    ...purposeRunAttribution(raw),
+    ...(Array.isArray(raw.deliveryReceipts) ? {deliveryReceipts:purposeDeliveryReceipts(raw.deliveryReceipts)} : {}),
+    ...(Array.isArray(raw.sourceRefs) ? {sourceRefs:purposeSourceRefs(raw)} : {}),
   };
 }
 
@@ -223,9 +401,11 @@ function normalizePendingEntry(raw) {
     emotion: String(raw.emotion ?? '').slice(0, 20),
     text,
     source: String(raw.source ?? '').slice(0, 20),
+    ...(Object.hasOwn(raw,'goalId') ? {goalId:clip(raw.goalId,24)} : {}),
     createdAt: Number(raw.createdAt) || Date.now(),
     expiresAt: Number(raw.expiresAt) || 0,
     hits: clampInt(raw.hits, 0, 0, 99),
+    ...(Array.isArray(raw.sourceRefs) ? {sourceRefs:purposeSourceRefs(raw)} : {}),
   };
 }
 
@@ -246,6 +426,9 @@ export function normalizePurposeState(raw, now = Date.now()) {
   base.drivesAt = Number(raw.drivesAt) || 0;
   base.lastEmotion = String(raw.lastEmotion ?? '').slice(0, 20);
   base.lastEmotionText = clip(raw.lastEmotionText, 30);
+  for (const key of Object.values(purposeLastRefs)) {
+    if (Array.isArray(raw[key])) base[key] = purposeSourceRefs(raw[key]);
+  }
   base.lastGoalId = String(raw.lastGoalId ?? '').slice(0, 24);
   base.lastMaterialCount = clampInt(raw.lastMaterialCount, 0, 0, 999);
   base.lastCandidateCount = clampInt(raw.lastCandidateCount, 0, 0, 99);
@@ -351,7 +534,10 @@ export function markPurposeDelivered(state, { now = Date.now(), planned = null }
   state.lastAttemptAt = now;
   state.attempts = (Number(state.attempts) || 0) + 1;
   state.lastOutcome = 'pending';
-  if (planned?.text) state.lastPurpose = clip(planned.text, 120);
+  if (planned?.text) {
+    state.lastPurpose = clip(planned.text, 120);
+    state.lastPurposeRefs = purposeSourceRefs(planned);
+  }
   return state;
 }
 
@@ -363,40 +549,49 @@ export function markPurposeSkip(state, { now = Date.now(), reason = '', nextFire
 
 /**
  * 一轮结束后的状态迁移。
- * outcome: sent（真发出）/ silent（她选择不发）/ failed（投递或回合出错）/ delivery-failed
+ * unconfirmed 表示发出尝试缺少可核对的载体回执，沿正常排程。
  */
 export function applyPurposeOutcome(state, {
   now = Date.now(),
   config = DEFAULT_PURPOSE_CONFIG,
   outcome = 'sent',
   text = '',
+  textSourceRefs = [],
   memo = null,
   planned = null,
+  carrier,
+  origin,
+  deliveryReceipts,
   random = Math.random,
 } = {}) {
   ensurePurposeDay(state, now);
   state.lastRunAt = now;
   state.lastOutcome = String(outcome ?? 'sent').slice(0, 24);
-  state.lastPurpose = clip(memo?.purpose || planned?.text || state.lastPurpose || '', 120);
-  state.lastText = clip(text || state.lastText || '', 200);
   const need = PURPOSE_NEEDS.includes(memo?.need) ? memo.need : (PURPOSE_NEEDS.includes(planned?.need) ? planned.need : '');
   const action = memo?.action || planned?.action || '';
   const emotion = memo?.emotionText ? '' : (planned?.emotion || '');
   state.lastEmotion = String(emotion || planned?.emotion || state.lastEmotion || '').slice(0, 20);
-  state.lastEmotionText = clip(memo?.emotionText || state.lastEmotionText || '', 30);
-  // 目标假设记账：这次主动说了/没说，都会影响下一次的置信度；主人回复在 formGoalHypotheses 里结算。
+  // 尝试与用户反馈是两项事实。只有已交付的发言推进尝试状态。
   const goalId = String(planned?.goalId || '').slice(0, 24);
   const goal = goalId ? (Array.isArray(state.goals) ? state.goals : []).find((g) => g?.id === goalId) : null;
+  const sourceRefs = purposeSourceRefs(planned,goal);
+  if (memo?.purpose || planned?.text) {
+    state.lastPurpose = clip(memo?.purpose || planned?.text,120);
+    state.lastPurposeRefs = sourceRefs;
+  }
+  if (text) {
+    state.lastText = clip(text,200);
+    state.lastTextRefs = purposeSourceRefs(sourceRefs,textSourceRefs);
+  }
+  if (memo?.emotionText) {
+    state.lastEmotionText = clip(memo.emotionText,30);
+    state.lastEmotionRefs = sourceRefs;
+  }
   state.lastGoalId = goalId;
-  if (goal && (state.lastOutcome === 'sent' || state.lastOutcome === 'silent')) {
+  if (goal && state.lastOutcome === 'sent') {
     goal.attempts = Math.min(20, (Number(goal.attempts) || 0) + 1);
     goal.lastActionAt = now;
-    if (state.lastOutcome === 'sent') {
-      if (goal.status === 'hypothesis') goal.status = 'active';
-      goal.confidence = Math.min(0.95, (Number(goal.confidence) || 0.3) + 0.03);
-    } else {
-      goal.confidence = Math.max(0.05, (Number(goal.confidence) || 0.3) - 0.03);
-    }
+    if (goal.status === 'hypothesis') goal.status = 'active';
   }
   // 驱动满足：真发出去了，对应的「想玩/想装/想陪」才会降；没发出去只轻微回落。
   state.drives = satisfyDrives(state.drives, { need, action, outcome: state.lastOutcome });
@@ -412,15 +607,19 @@ export function applyPurposeOutcome(state, {
         need: need || planned?.need || '',
         action: action || planned?.action || '',
         emotion: emotion || planned?.emotion || '',
+        goalId,
+        sourceRefs,
         now,
         config,
       });
     } else if (memo?.status === '完成') {
-      resolvePendingPurpose(state, memo.purpose || '');
+      resolvePendingPurpose(state,memo.purpose || '',{goalId,pendingId:planned?.fromPending ? planned.id : ''});
     } else if (planned?.fromPending && planned?.text) {
       // 没写备忘，但这次本来就是接着「惦记的事」说的：默认这件事已经推进过一轮。
-      resolvePendingPurpose(state, planned.text);
+      resolvePendingPurpose(state,planned.text,{goalId,pendingId:planned.id});
     }
+  } else if (state.lastOutcome === 'unconfirmed') {
+    state.attempts = 0;
   } else if (state.lastOutcome === 'silent') {
     state.attempts = 0;
     if (memo?.status === '待续') {
@@ -430,6 +629,8 @@ export function applyPurposeOutcome(state, {
         need: need || planned?.need || '',
         action: action || planned?.action || '',
         emotion: emotion || planned?.emotion || '',
+        goalId,
+        sourceRefs,
         now,
         config,
       });
@@ -439,20 +640,24 @@ export function applyPurposeOutcome(state, {
   state.history.push({
     at: now,
     outcome: state.lastOutcome,
+    ...purposeRunAttribution({ carrier, origin }),
+    ...(state.lastOutcome === 'sent' && carrier === 'qq' && goalId && Array.isArray(deliveryReceipts)
+      ? {deliveryReceipts:purposeDeliveryReceipts(deliveryReceipts)} : {}),
     kind: clip(memo?.kind || planned?.kind || '', 20),
     need,
     action,
     emotion: emotion || planned?.emotion || '',
     purpose: state.lastPurpose,
-    text: state.lastText,
+    text: clip(text,200),
     planned: clip(planned?.text || '', 120),
     sourceId: clip(planned?.sourceId || '', 80),
     goalId,
     goalOwner: goal?.owner || planned?.goalOwner || '',
     confidence: goal?.confidence ?? planned?.confidence ?? null,
+    sourceRefs:purposeSourceRefs(sourceRefs,state.lastPurposeRefs,text ? state.lastTextRefs : [],state.lastEmotionRefs),
   });
 
-  const retry = state.lastOutcome !== 'sent' && state.lastOutcome !== 'silent'
+  const retry = !['sent','silent','unconfirmed'].includes(state.lastOutcome)
     && Number(state.attempts) < Number(config.maxAttempts);
   state.nextFireAt = retry
     ? now + Math.max(MINUTE, Number(config.retryMs) || DEFAULT_PURPOSE_CONFIG.retryMs)
@@ -490,6 +695,21 @@ function messageAt(msg) {
   return Number.isFinite(at) && at > 0 ? at : 0;
 }
 
+function collectPurposeOwnerFeedback(key, recentMessages, access) {
+  const owner = key.slice('private:'.length);
+  const feedback = [];
+  for (const msg of (Array.isArray(recentMessages) ? recentMessages : []).slice(-30)) {
+    if (msg?.isOwner !== true || msg.isSelf || msg.recalled || msg.history || msg.quoteTargetIsSelf !== true ||
+        String(msg.userId ?? '') !== owner) continue;
+    const reply = qqPurposeMessageRef(key,msg.messageId);
+    const target = qqPurposeMessageRef(key,msg.replyToMessageId);
+    if (reply && target && reply !== target && purposeSourcesAllowed([reply,target],access)) {
+      feedback.push({at:messageAt(msg),text:String(msg.plain ?? msg.text ?? ''),target,sourceRefs:[reply,target]});
+    }
+  }
+  return feedback;
+}
+
 /**
  * 把 QQ / B站 / 记忆卡 / 她自己的惦记 汇总成一份「最近素材」。
  * 这里只做选取和压缩，不下结论 —— 目的由模型在这些素材上提炼。
@@ -502,19 +722,26 @@ export function collectMaterials({
   conversations = [],
   biliEntries = [],
   memoryRecords = [],
+  memorySourceAccess,
 } = {}) {
   const windowStart = now - Math.max(1, Number(config.materialWindowHours) || 72) * HOUR;
   const list = convoList(conversations);
   const items = [];
+  let ownerFeedback = [];
   const seen = new Set();
   const push = (item) => {
-    if (!item || !item.text || item.text.length < 2) return;
+    if (!item || !item.text || item.text.length < 2 || localOnlyMemory(item) ||
+        !purposeSourcesAllowed(purposeSourceRefs(item),memorySourceAccess)) return;
     const key = `${item.source}|${item.kind}|${item.text}`;
     if (seen.has(key)) return;
     seen.add(key);
     items.push(enrichMaterial(item, roleName));
   };
   const stats = { qq: 0, bili: 0, memory: 0, thought: 0 };
+  const qqSource = (key, message) => {
+    const id = String(message.messageId ?? message.messageSeq ?? '').trim();
+    return id ? [`qq|qq:${key}:${id}`] : [];
+  };
 
   // ① 和主人的私聊：最重要，也最不容易「隔着群」。
   const ownerKey = ownerUin ? `private:${String(ownerUin).replace(/[^\d]/g, '')}` : '';
@@ -523,6 +750,7 @@ export function collectMaterials({
     const recent = (Array.isArray(ownerConv.recentMessages) ? ownerConv.recentMessages : [])
       .filter((m) => m && messageAt(m) >= windowStart)
       .slice(-30);
+    ownerFeedback = collectPurposeOwnerFeedback(ownerKey,recent,memorySourceAccess);
     for (const m of recent) {
       const text = messageText(m);
       if (!text || text.startsWith('[拍一拍]')) continue;
@@ -534,6 +762,7 @@ export function collectMaterials({
         at: messageAt(m) || now,
         who: kind === 'self' ? '你' : (kind === 'owner' ? '主人' : clip(m.sender, 20)),
         text,
+        sourceRefs: qqSource(ownerKey,m),
         meta: { key: ownerKey },
       });
       stats.qq += 1;
@@ -578,6 +807,7 @@ export function collectMaterials({
         at: messageAt(m) || now,
         who: m.isOwner ? '主人' : clip(m.sender || '群友', 20),
         text,
+        sourceRefs: qqSource(c.key,m),
         meta: { key: c.key },
       });
       stats.qq += 1;
@@ -591,6 +821,7 @@ export function collectMaterials({
       at: messageAt(m) || now,
       who: '你',
       text,
+      sourceRefs: qqSource(c.key,m),
       meta: { key: c.key },
     });
     stats.qq += 1;
@@ -623,6 +854,7 @@ export function collectMaterials({
       title,
       text: text || title,
       quote,
+      sourceRefs: biliMemorySourceRefs(entry).map(ref => 'bili|' + ref),
       meta: { score, favorite, priority, bvid: String(entry.bvid ?? ''), url: String(entry.url ?? '') },
       weight: (favorite ? 2 : 0) + (score >= 12 ? 1 : 0) + priority / 10,
     });
@@ -636,8 +868,14 @@ export function collectMaterials({
   // ④ 记忆卡：近期/高重要度/高情绪的经历，给她「想起一件事」的材料。
   const memoryWindowStart = now - 30 * DAY;
   const memories = [];
-  for (const record of Array.isArray(memoryRecords) ? memoryRecords : []) {
-    if (!record || typeof record !== 'object') continue;
+  const memoryVisible = memorySourceAccess === undefined ||
+    (memorySourceAccess?.available === true && memorySourceAccess.refs instanceof Set);
+  for (const record of memoryVisible && Array.isArray(memoryRecords) ? memoryRecords : []) {
+    if (!record || typeof record !== 'object' || record.sensitive || localOnlyMemory(record)) continue;
+    if (memorySourceAccess && hasRestrictedMemorySource(memorySourceAccess.refs, record)) continue;
+    // 目的回合的收件人是主人。保留与主人的私聊，其余私聊和群聊专用记忆各留在原处。
+    const key = record.conversationKey ?? record.key ?? '';
+    if (record.audience === 'group-only' || (/^private:\d+$/u.test(key) && key !== ownerKey)) continue;
     const rawAt = Number(record.lastSeenAt ?? record.createdAt ?? 0);
     const at = Number.isFinite(rawAt) && rawAt > 0
       ? rawAt
@@ -658,6 +896,7 @@ export function collectMaterials({
       at: at || now,
       who: '记忆',
       text,
+      sourceRefs: memoryRecordSourceIds(record).map(ref => 'memory|' + ref),
       meta: { importance, emotional, pinned: Boolean(record.pinned), anchor: Boolean(record.anchor), initial: Boolean(record.isInitial) },
       weight: importance / 100 + emotional / 20 + (salient ? 0.5 : 0),
     });
@@ -714,7 +953,7 @@ export function collectMaterials({
     return b.at - a.at;
   });
   const limited = items.slice(0, Math.max(6, Number(config.maxMaterials) || 36));
-  return { items: limited, stats: { ...stats, total: items.length, included: limited.length, windowStart } };
+  return { items: limited, ownerFeedback, stats: { ...stats, total: items.length, included: limited.length, windowStart } };
 }
 
 // ── 目的候选 ────────────────────────────────────────────────────────────────
@@ -1099,6 +1338,7 @@ export function updateObservations(observations, materials, now = Date.now(), dr
       positive: clampInt(raw.positive, 0, 0, 99),
       negative: clampInt(raw.negative, 0, 0, 99),
       seenIds: (Array.isArray(raw.seenIds) ? raw.seenIds : []).map(String).slice(-40),
+      sourceRefs: purposeSourceRefs(raw),
     });
   }
   for (const material of Array.isArray(materials) ? materials : []) {
@@ -1109,6 +1349,7 @@ export function updateObservations(observations, materials, now = Date.now(), dr
       count: 0, firstAt: now, lastAt: 0, subjects: [], positive: 0, negative: 0, seenIds: [],
     };
     const id = String(material?.id ?? '').slice(0, 80);
+    entry.sourceRefs = purposeSourceRefs(entry,material);
     if (id && entry.seenIds.includes(id)) {
       entry.lastAt = Math.max(entry.lastAt, Number(material?.at) || now);
       map.set(key, entry);
@@ -1136,6 +1377,8 @@ function normalizeGoal(raw, now = Date.now()) {
   if (!domain || !intent) return null;
   const owner = GOAL_OWNERS.includes(raw.owner) ? raw.owner : 'self';
   const object = isPlainObject(raw.object) ? raw.object : { type: 'topic', name: clip(raw.object ?? '', 32) };
+  const feedbackRefs = purposeSourceRefs(Array.isArray(raw.feedbackRefs) ? raw.feedbackRefs : []);
+  const unverifiedConfirmation = raw.status === 'confirmed' && feedbackRefs.length !== 2;
   return {
     id: String(raw.id ?? '').slice(0, 24) || `g-${hashId(`${owner}|${domain}|${object.name}|${intent}`)}`,
     owner,
@@ -1147,14 +1390,18 @@ function normalizeGoal(raw, now = Date.now()) {
       text: clip(e?.text ?? '', 120),
       source: String(e?.source ?? '').slice(0, 12),
       at: Number(e?.at) || 0,
+      ...(Array.isArray(e?.sourceRefs) ? {sourceRefs:purposeSourceRefs(e)} : {}),
     })),
-    confidence: clamp01(raw.confidence, 0.3),
+    sourceRefs: purposeSourceRefs(raw),
+    confidence: Math.min(unverifiedConfirmation ? 0.55 : 1,clamp01(raw.confidence,0.3)),
     value: clamp01(raw.value, 0.4),
     urgency: clamp01(raw.urgency, 0.2),
     risk: clamp01(raw.risk, 0.1),
     action: String(raw.action ?? 'share').slice(0, 16),
     nextStep: clip(raw.nextStep, 80),
-    status: GOAL_STATUSES.includes(raw.status) ? raw.status : 'hypothesis',
+    status: unverifiedConfirmation ? (raw.attempts > 0 ? 'active' : 'hypothesis') :
+      GOAL_STATUSES.includes(raw.status) ? raw.status : 'hypothesis',
+    ...(feedbackRefs.length === 2 ? {feedbackRefs} : {}),
     emotion: String(raw.emotion ?? '').slice(0, 20),
     createdAt: Number(raw.createdAt) || now,
     lastSeenAt: Number(raw.lastSeenAt) || now,
@@ -1205,6 +1452,7 @@ function makeGoal({
     object: { type: String(object?.type ?? 'topic').slice(0, 12), name: clip(object?.name ?? '', 32) },
     intent: clip(intent, 120),
     evidence: (Array.isArray(evidence) ? evidence : []).slice(-4),
+    sourceRefs: purposeSourceRefs(evidence),
     confidence: clamp01(confidence, 0.3),
     value: clamp01(value, 0.4),
     urgency: clamp01(urgency, 0.2),
@@ -1246,6 +1494,7 @@ function hypothesesForEvent(event, { drives, now, lastMasterAt, hoursSinceMaster
     text: clip(event.material?.text || event.material?.title || '', 120),
     source: String(event.material?.source ?? '').slice(0, 12),
     at: Number(event.material?.at) || now,
+    sourceRefs: purposeSourceRefs(event.material),
   }];
   const relation = RELATION_RE.test(event.text) && /人机|机器人|ai|爱情|关系|陪伴/.test(event.text.toLowerCase());
 
@@ -1401,6 +1650,7 @@ function mergeGoal(goals, incoming, { fresh = true } = {}) {
   if (!existing) return [...goals, incoming];
   existing.lastSeenAt = Math.max(existing.lastSeenAt || 0, incoming.lastSeenAt || 0);
   existing.expiresAt = Math.max(existing.expiresAt || 0, incoming.expiresAt || 0);
+  existing.sourceRefs = purposeSourceRefs(existing,incoming);
   // 同一批旧素材每次 tick 都还在窗口里：只看一眼，不再抬置信度/ sightings。
   // 否则「看过一次插件视频」会在每轮被动 +0.02，最后变成永久欲望。
   if (!fresh) return goals;
@@ -1414,7 +1664,7 @@ function mergeGoal(goals, incoming, { fresh = true } = {}) {
   if (incoming.intent) existing.intent = incoming.intent;
   if (incoming.emotion && !existing.emotion) existing.emotion = incoming.emotion;
   // 被主人否定过的目标，除非新证据明显更强，否则不自动复活。
-  if (existing.status === 'rejected' && incoming.confidence < existing.confidence + 0.2) {
+  if (existing.status === 'rejected' && (existing.feedbackRefs || incoming.confidence < existing.confidence + 0.2)) {
     existing.status = 'rejected';
   } else {
     existing.confidence = Math.min(0.95, Math.max(existing.confidence, incoming.confidence) + 0.02);
@@ -1423,55 +1673,61 @@ function mergeGoal(goals, incoming, { fresh = true } = {}) {
   return goals;
 }
 
-const POSITIVE_REPLY_RE = /好|可以|一起|哈哈|笑死|行|来|试试|喜欢|想|当然|没问题|可爱|不错/;
-const NEGATIVE_REPLY_RE = /不要|不想|不用|没空|没兴趣|算了|下次吧|别|忙/;
-function classifyOwnerReply(text) {
-  const raw = String(text ?? '');
-  if (!raw) return 'none';
-  // 先判否定：否则「不想」会先命中正面的「想」。
-  if (NEGATIVE_REPLY_RE.test(raw)) return 'negative';
-  if (POSITIVE_REPLY_RE.test(raw)) return 'positive';
-  return 'neutral';
-}
+const CONFIRM_TOPIC_REPLY = /^(?:好[啊呀]?)?(?:一起聊聊|继续说吧|接着聊吧|这件事可以接着聊|我也想聊这件事)$/u;
+const STOP_TOPIC_REPLY = /^(?:以后)?(?:别再提这件事|别再聊这件事|我不想再聊这件事|这个话题以后别提了)(?:了|吧)?$/u;
 
-/** 目标反馈：主人对她主动消息的回复，会改置信度/状态，而不是让猜测永久变成欲望。 */
-export function applyGoalFeedback(goals, materials, now = Date.now()) {
-  const ownerTexts = (Array.isArray(materials) ? materials : [])
-    .filter((m) => m?.kind === 'owner' && Number(m.at) > 0)
-    .sort((a, b) => Number(a.at) - Number(b.at));
-  for (const goal of Array.isArray(goals) ? goals : []) {
-    if (!goal || !goal.attempts || !goal.lastActionAt) continue;
-    // 同一条主人回复只结算一次：上次反馈之后的才算新反馈。
-    const since = Math.max(Number(goal.lastActionAt) || 0, Number(goal.lastFeedbackAt) || 0);
-    const reply = ownerTexts.filter((m) => Number(m.at) > since && Number(m.at) - since <= 24 * HOUR)
-      .map((m) => String(m.text ?? '')).join(' ');
-    const cls = classifyOwnerReply(reply);
-    if (cls === 'positive') {
-      goal.status = 'confirmed';
-      goal.confidence = Math.min(0.95, Number(goal.confidence) + 0.15);
-      goal.value = Math.min(1, Number(goal.value) + 0.05);
-      goal.lastFeedbackAt = now;
-    } else if (cls === 'negative') {
-      goal.status = 'rejected';
-      goal.confidence = Math.max(0.05, Number(goal.confidence) - 0.25);
-      goal.value = Math.max(0.05, Number(goal.value) - 0.1);
-      goal.lastFeedbackAt = now;
-    } else if (cls === 'neutral') {
-      goal.confidence = Math.min(0.95, Number(goal.confidence) + 0.02);
-      goal.lastFeedbackAt = now;
-    } else if (Number(goal.attempts) >= 2 && now - since > 24 * HOUR) {
-      // 问过两次都没回音：别追了，慢慢降（记下检查点，避免每轮重复扣）。
-      goal.confidence = Math.max(0.05, Number(goal.confidence) - 0.08);
-      goal.lastFeedbackAt = now;
-      if (goal.confidence < 0.15) goal.status = 'expired';
+function applyGoalFeedback(goals, ownerFeedback, history, access, now) {
+  const delivered = new Map();
+  for (const row of history) {
+    if (row?.outcome !== 'sent' || row.carrier !== 'qq' || !row.goalId ||
+        !purposeSourcesAllowed(purposeSourceRefs(row),access)) continue;
+    for (const {ref,at} of purposeDeliveryReceipts(row.deliveryReceipts)) {
+      delivered.set(ref,delivered.has(ref) ? null : { at, goalId:row.goalId });
     }
   }
-  return goals;
+  const goalsById = new Map(goals.map(goal=>[goal.id,goal]));
+  const usedReplies = new Set();
+  for (const reply of [...ownerFeedback].sort((a,b)=>a.at-b.at)) {
+    const receipt = delivered.get(reply.target);
+    const goal = receipt && goalsById.get(receipt.goalId);
+    if (!goal || reply.at <= receipt.at || reply.at > now || reply.at - receipt.at > DAY ||
+        reply.sourceRefs?.length !== 2 || reply.sourceRefs[1] !== reply.target || !purposeSourcesAllowed(reply.sourceRefs,access)) continue;
+    const text = reply.text.trim().replace(/[\s，,。！!]+/gu,'');
+    const accepted = CONFIRM_TOPIC_REPLY.test(text);
+    if (!accepted && !STOP_TOPIC_REPLY.test(text)) continue;
+    usedReplies.add(reply.sourceRefs[0]);
+    if (reply.at <= goal.lastFeedbackAt) continue;
+    goal.status = accepted ? 'confirmed' : 'rejected';
+    goal.confidence = Math.min(0.95,Math.max(0.05,goal.confidence + (accepted ? 0.15 : -0.25)));
+    goal.value = Math.min(1,Math.max(0.05,goal.value + (accepted ? 0.05 : -0.10)));
+    goal.lastFeedbackAt = reply.at;
+    goal.feedbackRefs = reply.sourceRefs;
+    goal.sourceRefs = purposeSourceRefs(goal,reply.sourceRefs);
+  }
+  return usedReplies;
+}
+
+export function findPurposeGoalRefusal({state, goalId, ownerKey, recentMessages, access, deliveryReceipts = [], sourceRefs, now = Date.now()}) {
+  const raw = goalId && Array.isArray(state?.goals) && state.goals.find(goal=>goal?.id===goalId);
+  const goal = normalizeGoal(raw,now);
+  if (!goal || !purposeSourcesAllowed(goal.sourceRefs,access)) return null;
+  const feedback = collectPurposeOwnerFeedback(ownerKey,recentMessages,access);
+  const history = Array.isArray(state.history) ? state.history : [];
+  const receipts = deliveryReceipts.length ? [
+    ...history,{outcome:'sent',carrier:'qq',goalId,deliveryReceipts,sourceRefs},
+  ] : history;
+  applyGoalFeedback([goal],feedback,receipts,access,now);
+  return goal.status === 'rejected' ? goal : null;
 }
 
 export function pruneGoals(goals, now = Date.now()) {
-  const sorted = (Array.isArray(goals) ? goals : [])
+  const entries = Array.isArray(goals) ? goals : [];
+  const refused = entries.filter(g=>g?.status==='rejected' && g.feedbackRefs?.length===2)
+    .sort((a,b)=>b.lastFeedbackAt-a.lastFeedbackAt);
+  const refusedIds = new Set(refused.map(goal=>goal.id));
+  const sorted = entries
     .filter((g) => g && g.intent && g.status !== 'expired')
+    .filter(g=>!refusedIds.has(g.id))
     .filter((g) => !g.expiresAt || g.expiresAt > now || (g.attempts > 0 && now - (g.lastActionAt || 0) < 14 * DAY))
     .sort((a, b) => (b.confidence * b.value) - (a.confidence * a.value));
   // 每个需要最多留 5 个：记忆卡里 8 条「和主人有关」的记忆不该把候选全挤成 connect。
@@ -1484,7 +1740,7 @@ export function pruneGoals(goals, now = Date.now()) {
     kept.push(goal);
     if (kept.length >= 30) break;
   }
-  return kept;
+  return [...kept,...refused.slice(0,10)];
 }
 
 /**
@@ -1527,6 +1783,9 @@ function personaGoalSpec(need, persona, { now = Date.now(), lastMasterAt = 0, ho
 
 export function formGoalHypotheses({
   materials = [],
+  ownerFeedback = [],
+  history = [],
+  sourceAccess,
   goals = [],
   observations = [],
   drives = DEFAULT_DRIVES,
@@ -1543,13 +1802,15 @@ export function formGoalHypotheses({
   for (const o of Array.isArray(observations) ? observations : []) {
     for (const id of Array.isArray(o?.seenIds) ? o.seenIds : []) seenIds.add(String(id));
   }
-  const obs = updateObservations(observations, materials, now, query);
-  const obsMap = new Map(obs.map((o) => [o.key, o]));
   let list = normalizeGoals(goals, now);
-  list = applyGoalFeedback(list, materials, now);
+  const usedReplies = applyGoalFeedback(list,ownerFeedback,history,sourceAccess,now);
+  const { withheldMessages } = declinedPurposeSources(list,history);
+  const goalMaterials = materials.filter(row=>!purposeSourceRefs(row).some(ref=>usedReplies.has(ref)||withheldMessages.has(ref)));
+  const obs = updateObservations(observations, goalMaterials, now, query);
+  const obsMap = new Map(obs.map((o) => [o.key, o]));
   const hoursSinceMaster = lastMasterAt > 0 ? Math.max(0, (now - lastMasterAt) / HOUR) : 24;
   let memoryGoals = 0;
-  for (const material of materials) {
+  for (const material of goalMaterials) {
     // 记忆卡只取最强的 4 条做目标；其余仍进提示词背景，但不再各生成一个目标。
     if (material?.kind === 'memory') {
       memoryGoals += 1;
@@ -1558,9 +1819,11 @@ export function formGoalHypotheses({
     const id = String(material?.id ?? '');
     const fresh = !id || !seenIds.has(id);
     const base = analyzeEvent(material, { drives: query, roleName });
-    const persistence = obsMap.get(observationKey(base))?.count ?? 1;
+    const observation = obsMap.get(observationKey(base));
+    const persistence = observation?.count ?? 1;
     const event = analyzeEvent(material, { drives: query, persistence, roleName });
     for (const goal of hypothesesForEvent(event, { drives: query, now, lastMasterAt, hoursSinceMaster })) {
+      goal.sourceRefs = purposeSourceRefs(goal,observation);
       list = mergeGoal(list, goal, { fresh });
     }
   }
@@ -1605,6 +1868,7 @@ export function goalToCandidate(goal) {
     text: goal.intent,
     source: 'goal',
     sourceId: goal.id,
+    sourceRefs: purposeSourceRefs(goal),
     at: goal.lastSeenAt,
     evidence: goal.evidence?.find(item => item?.source !== 'persona' && item?.id !== 'persona' && item?.text)?.text || '',
     nextStep: goal.nextStep,
@@ -1708,6 +1972,7 @@ export function minePurposeSeeds({
       text: clean,
       source: material?.source || '',
       sourceId: material?.id || '',
+      sourceRefs: purposeSourceRefs(material),
       at: Number(material?.at) || now,
       weight: Math.max(0.2, Number(weight) || 1),
       evidence: clip(material?.text || material?.title || '', 120),
@@ -1815,12 +2080,13 @@ export function selectPurpose({
   const query = normalizeDrives(drives);
   const hoursSinceMaster = lastMasterAt > 0 ? Math.max(0, (now - lastMasterAt) / HOUR) : 24;
   const candidates = [];
+  const rejected = new Set(goals.filter(goal=>goal?.status==='rejected').map(goal=>goal.id));
   const add = (item, weight, fromPending) => {
     const text = clip(item?.text, 120);
-    if (!text) return;
+    if (!text || rejected.has(item.goalId)) return;
     if (isDuplicateText(text, recent)) return;
     // 同一个目标已经主动说过：就算换了措辞也不重复。
-    if (item?.goalId && recent.some((h) => h && h.goalId === item.goalId)) return;
+    if (!fromPending && item?.goalId && recent.some((h) => h && h.goalId === item.goalId)) return;
     // 同一件 B站 视频 / 同一条记忆已经用过：就算措辞不同也换一个，别复读。
     if (item?.sourceId && recent.some((h) => h && h.sourceId && h.sourceId === item.sourceId)) return;
     if (candidates.some((c) => textSimilarity(c.text, text) >= 0.8)) return;
@@ -1848,6 +2114,7 @@ export function selectPurpose({
       text,
       source: String(item.source || '').slice(0, 20),
       sourceId: String(item.sourceId || '').slice(0, 80),
+      sourceRefs: purposeSourceRefs(item),
       at: Number(item.at) || 0,
       weight: Math.max(0.1, Number(weight) || 1),
       evidence: clip(item.evidence || '', 120),
@@ -2005,6 +2272,7 @@ export function buildPurposePrompt({
   ownerUin = '',
   ownerName = '主人',
   token = '',
+  managedCredential = false,
   canSendSticker = false,
   canLookAtScreen = false,
   contextBlocks = [],
@@ -2122,7 +2390,8 @@ export function buildPurposePrompt({
   if (String(mode) === 'reserved2') {
     if (canLookAtScreen) lines.push('如果是在好奇他眼前的事，可以自己用 qq_look_at_screen 看一眼，再决定想不想说什么。');
     if (canSendSticker) lines.push('一张收藏表情也可以是你主动找他的全部，用 qq_send_sticker 发到同一私聊。');
-    lines.push(`4) 想发文字时，必须真的用工具发出去 —— 调用 qq_send_private_message，参数 userId 填 ${uin || '<主人QQ>'}、${token ? `token 填 ${token}、` : 'token 必填、'}message 填你要说的话；也可以用 qq_send_message，key 填 private:${uin || '<主人QQ>'}。只输出文字不会发到 QQ。`);
+    const credential = managedCredential ? '' : token ? `token 填 ${token}、` : 'token 必填、';
+    lines.push(`4) 想发文字时，必须真的用工具发出去 —— 调用 qq_send_private_message，参数 userId 填 ${uin || '<主人QQ>'}、${credential}message 填你要说的话；也可以用 qq_send_message，key 填 private:${uin || '<主人QQ>'}。只输出文字不会发到 QQ。`);
   } else {
     lines.push('4) 直接输出你要发的话（当前模式会自动转发），不要解释、不要加引号。');
   }
@@ -2190,30 +2459,36 @@ export function addPendingPurpose(state, {
   need = '',
   action = '',
   emotion = '',
+  goalId = '',
+  sourceRefs,
   now = Date.now(),
   config = DEFAULT_PURPOSE_CONFIG,
 } = {}) {
   const clean = clip(text, 120);
   if (!clean || clean === '无') return null;
+  const linkedGoal = clip(goalId,24);
   const existing = (Array.isArray(state.pending) ? state.pending : [])
-    .find((p) => textSimilarity(p.text, clean) >= 0.7);
+    .find(p=>(p.goalId || '')===linkedGoal && textSimilarity(p.text,clean)>=0.7);
   if (existing) {
     existing.hits = Math.min(99, (Number(existing.hits) || 0) + 1);
     existing.createdAt = existing.createdAt || now;
     if (need) existing.need = need;
     if (action) existing.action = action;
     if (emotion) existing.emotion = emotion;
+    if (Array.isArray(sourceRefs)) existing.sourceRefs = purposeSourceRefs(existing,sourceRefs);
     return existing;
   }
   const ttl = Math.max(1, Number(config.pendingTtlDays) || DEFAULT_PURPOSE_CONFIG.pendingTtlDays) * DAY;
   const entry = {
-    id: `p-${hashId(clean)}`,
+    id: `p-${hashId(linkedGoal ? JSON.stringify([linkedGoal,clean]) : clean)}`,
     text: clean,
     kind: kind || 'curiosity',
     need: PURPOSE_NEEDS.includes(need) ? need : '',
     action: String(action || '').slice(0, 20),
     emotion: String(emotion || '').slice(0, 20),
     source: 'memo',
+    goalId: linkedGoal,
+    ...(Array.isArray(sourceRefs) ? {sourceRefs:purposeSourceRefs(sourceRefs)} : {}),
     createdAt: now,
     expiresAt: now + ttl,
     hits: 0,
@@ -2222,13 +2497,19 @@ export function addPendingPurpose(state, {
   return entry;
 }
 
-export function resolvePendingPurpose(state, text = '') {
+export function resolvePendingPurpose(state, text = '', { goalId = '', pendingId = '' } = {}) {
   const clean = String(text ?? '').trim();
-  if (!clean) return null;
   const list = Array.isArray(state.pending) ? state.pending : [];
+  if (pendingId) {
+    const exact = list.find(row=>row.id===pendingId);
+    if (exact) state.pending = list.filter(row=>row!==exact);
+    return exact ?? null;
+  }
+  if (!clean) return null;
   let best = null;
   let bestScore = 0;
   for (const p of list) {
+    if ((p.goalId || '') !== goalId) continue;
     const score = textSimilarity(p.text, clean);
     if (score > bestScore) { best = p; bestScore = score; }
   }
@@ -2281,6 +2562,7 @@ export function summarizePurposeState(state, { config = DEFAULT_PURPOSE_CONFIG, 
     })),
     history: (Array.isArray(state.history) ? state.history : []).slice(-10).map((h) => ({
       at: h.at, outcome: h.outcome, kind: h.kind, need: h.need || '', action: h.action || '',
+      ...purposeRunAttribution(h),
       emotion: h.emotion || '', purpose: h.purpose, text: h.text,
     })),
     lastSkip: state.lastSkip,

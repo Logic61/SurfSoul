@@ -1,0 +1,603 @@
+diff --git a/tools/bili.mjs b/tools/bili.mjs
+index 51bd996..9d96f7f 100644
+--- a/tools/bili.mjs
++++ b/tools/bili.mjs
+@@ -22,7 +22,7 @@ const map = {
+   recon: ['verify/dryrun.mjs', '发评论前的侦查：BV→aid + 评论区状态 + WBI 材料'],
+   video: ['commands/video-content.mjs', '不点开视频也能还原它讲什么（读文字：简介/字幕/弹幕/评论）'],
+   memory: ['commands/memory.mjs', '查本角色的跨平台记忆：find <关键词>'],
+-  subtitles: ['commands/subtitles.mjs', '拉官方字幕全文（WBI 签名，带时间戳）：<BV> [--lan ai-zh] [--print N] —— 看视频最省的一条腿'],
++  subtitles: ['commands/subtitles.mjs', '读取带时间戳的字幕：<BV> [--lan ai-zh] [--print N]；用 --quote 原话 或 --at m:ss [--part N] 定点查证'],
+   'watch-video': ['commands/bili-watch.mjs', '真"看"视频：取直链 → 下载 → ffmpeg 抽帧拼九宫格 → 交给 read_image：<BV> [3x3|4x4] [--uniform]'],
+   debrief: ['commands/debrief.mjs', '看懂一条视频（一条龙）：封面+简介+官方字幕+弹幕热区(对齐字幕)+热评+画面抽帧：<BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames]'],
+   'ai-share': ['commands/ai-share.mjs', '分享前评论抽样与模型评估：sample <BV> [--more] / record <BV> <结果.json>'],
+diff --git a/tools/commands/subtitles-full.mjs b/tools/commands/subtitles-full.mjs
+new file mode 100644
+index 0000000..0e1d62d
+--- /dev/null
++++ b/tools/commands/subtitles-full.mjs
+@@ -0,0 +1,107 @@
++import { guardedFetch as fetch } from '../lib/traffic.mjs'
++import { apiGet } from '../lib/bili-api.mjs'
++// 拉 B 站官方字幕（带时间戳）——"看视频"里最省的一条腿：先拿文字，再决定要不要抽帧看画面。
++//
++// 用法: node subtitles.mjs <BV> [--lan ai-zh] [--out 目录] [--print 12]
++//   产物: <out>/<BV>-<lan>.json（原始）/ .txt（带 [mm:ss] 时间戳）/ -plain.txt（纯文本，适合直接喂模型）
++//
++// ⚠️ 关键（2026-10-14 从 BiliSub / bilibili-video-summary 的实测笔记里学到的）：
++//   1. 必须走 WBI 签名的 `/x/player/wbi/v2`。用旧的 `/x/player/v2` 也能拿到 subtitle_url，
++//      但那个 URL **缺 auth_key** → CDN 会返回 403 或错误内容（本仓库 video-content.mjs 原来就踩这个）。
++//   2. subtitle_url 里的 auth_key 是**分钟级有效** → 拿到就得马上下载，且 **URL 不能截断**
++//      （尾部还有 `-0-<32位hex>`，截了同样 403）。
++//   3. 匿名拿不到 AI 字幕（返回 0 条）→ 必须带登录 cookie。
++import fs from 'node:fs'
++import path from 'node:path'
++import crypto from 'node:crypto'
++import { dshPath } from '../lib/paths.mjs'
++
++
++const argv = process.argv.slice(2)
++const bvid = argv.find((a) => !a.startsWith('--'))
++if (!bvid) { console.error('用法: node subtitles.mjs <BV> [--lan ai-zh] [--out 目录] [--print 12]'); process.exit(2) }
++const opt = {}
++for (let i = 0; i < argv.length; i += 1) {
++  if (argv[i].startsWith('--')) opt[argv[i].slice(2)] = argv[i + 1]?.startsWith('--') ? true : argv[++i] ?? true
++}
++const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`
++
++const cred = JSON.parse(fs.readFileSync(path.join((process.env.USERPROFILE || process.env.HOME || '/'), '.bili-ai', 'credentials.json'), 'utf8'))
++const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
++const cookie = `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct}; buvid3=${cred.buvid3}`
++const H = { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid}/`, cookie }
++// ⚠️ 不能直接 `.json()`：B 站有些端点（尤其没字幕时的兜底 /x/v2/subtitle/web/view）会回 HTML，
++//    一旦 parse 失败就抛 SyntaxError，整个命令崩掉 —— 明明只是"这条视频没有字幕"。
++//    这里统一兜成 JSON：非 JSON 就返回 { code: -1, message: 'non-JSON …' }，让下游按"没有"处理。
++const jget = u => apiGet(u, H)
++
++// WBI 签名（各脚本里重复了一份，保持一致；要改就一起改）
++const MIXIN_TAB = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52]
++const keyOf = (u) => u.slice(u.lastIndexOf('/') + 1, u.lastIndexOf('.'))
++const nav = await jget('https://api.bilibili.com/x/web-interface/nav')
++const raw = keyOf(nav.data?.wbi_img?.img_url ?? '') + keyOf(nav.data?.wbi_img?.sub_url ?? '')
++const mixin = MIXIN_TAB.map((i) => raw[i]).join('').slice(0, 32)
++const clean = (v) => String(v).replace(/[!'()*]/g, '')
++function wbi(params) {
++  const wts = Math.round(Date.now() / 1000)
++  const q = Object.keys({ ...params, wts }).sort()
++    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(clean(k === 'wts' ? wts : params[k]))}`).join('&')
++  return `${q}&w_rid=${crypto.createHash('md5').update(q + mixin).digest('hex')}`
++}
++
++const view = await jget(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`)
++if (view.code !== 0) { console.error(`view 失败 code=${view.code} ${view.message}`); process.exit(3) }
++const { aid, cid, title, duration } = view.data
++console.log(`标题: ${title}`)
++console.log(`UP: ${view.data.owner.name}   时长: ${duration}s   aid=${aid} cid=${cid}`)
++
++// ① 主端点：WBI 签名（这一步决定 subtitle_url 里有没有 auth_key）
++const p1 = await jget(`https://api.bilibili.com/x/player/wbi/v2?${wbi({ bvid, cid })}`)
++let subs = p1?.data?.subtitle?.subtitles ?? []
++let src = 'x/player/wbi/v2'
++const aiStatus = p1?.data?.subtitle?.ai_status
++
++// ② 兜底：播放器实际调用的那个端点（同样要 cookie）
++if (!subs.length) {
++  const ext = encodeURIComponent(JSON.stringify({ video_type: 1 }))
++  const p2 = await jget(`https://api.bilibili.com/x/v2/subtitle/web/view?oid=${aid}&pid=${aid}` +
++    `&context_ext=${ext}&type=1&cur_production_type=0&preferred_language=ai-zh&playlist_switch=0`)
++  const s2 = p2?.data?.subtitle?.subtitles ?? []
++  if (s2.length) { subs = s2; src = 'x/v2/subtitle/web/view' }
++  else console.log(`两个端点都没字幕：wbi/v2 code=${p1?.code} ai_status=${aiStatus ?? '-'}；web/view code=${p2?.code}`)
++}
++console.log(`字幕来源: ${src}   轨道数=${subs.length}   ai_status=${aiStatus ?? '-'}（0=无AI字幕 1=有 2=生成中）`)
++for (const s of subs) {
++  console.log(`   ${String(s.lan).padEnd(6)} ${String(s.lan_doc ?? '').padEnd(10)} auth_key=${String(s.subtitle_url).includes('auth_key') ? '有' : '无(会403)'}`)
++}
++
++const pick = subs.find((s) => s.lan === (typeof opt.lan === 'string' ? opt.lan : 'ai-zh'))
++  ?? subs.find((s) => s.lan === 'zh-CN')
++  ?? subs.find((s) => String(s.lan).startsWith('zh'))
++  ?? subs[0]
++if (!pick) { console.log('\n没有可用字幕轨道——这视频大概率只把字幕烧进了画面（那种要走 watch-video + SUBS）'); process.exit(0) }
++console.log(`选定: ${pick.lan} (${pick.lan_doc ?? ''})`)
++
++const url = String(pick.subtitle_url).startsWith('http') ? pick.subtitle_url : 'https:' + pick.subtitle_url
++const r = await fetch(url, { headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid}/` } })
++if (!r.ok) { console.error(`下载字幕失败 HTTP ${r.status}——auth_key 分钟级过期，重跑一次即可`); process.exit(4) }
++const rawText = await r.text()
++let body = []
++try { body = JSON.parse(rawText).body ?? [] } catch { console.error('字幕不是 JSON: ' + rawText.slice(0, 120)); process.exit(5) }
++if (!body.length) { console.error('字幕 JSON 里 body 是空的'); process.exit(5) }
++console.log(`字幕行数: ${body.length}   覆盖 ${fmt(body[0].from)} → ${fmt(body.at(-1).to ?? body.at(-1).from)}`)
++
++const outDir = typeof opt.out === 'string' ? opt.out : dshPath('shots', 'subs')
++fs.mkdirSync(outDir, { recursive: true })
++const base = path.join(outDir, `${bvid}-${pick.lan}`)
++fs.writeFileSync(base + '.json', rawText)
++fs.writeFileSync(base + '.txt', `${title}\n${view.data.owner.name}  ${bvid}  ${duration}s\n\n` +
++  body.map((l) => `[${fmt(l.from)}] ${l.content}`).join('\n'))
++fs.writeFileSync(base + '-plain.txt', body.map((l) => l.content).join('\n'))
++console.log(`\nJSON : ${base}.json（原始）`)
++console.log(`TXT  : ${base}.txt（带 [mm:ss] 时间戳，适合复述成时间线）`)
++console.log(`PLAIN: ${base}-plain.txt（纯文本，适合直接喂模型）`)
++
++const n = Number(opt.print ?? 12)
++console.log(`\n--- 前 ${n} 行 ---`)
++for (const l of body.slice(0, n)) console.log(`[${fmt(l.from)}] ${l.content}`)
+diff --git a/tools/commands/subtitles.mjs b/tools/commands/subtitles.mjs
+index 0e1d62d..43eca2b 100644
+--- a/tools/commands/subtitles.mjs
++++ b/tools/commands/subtitles.mjs
+@@ -1,107 +1,57 @@
+-import { guardedFetch as fetch } from '../lib/traffic.mjs'
+-import { apiGet } from '../lib/bili-api.mjs'
+-// 拉 B 站官方字幕（带时间戳）——"看视频"里最省的一条腿：先拿文字，再决定要不要抽帧看画面。
+-//
+-// 用法: node subtitles.mjs <BV> [--lan ai-zh] [--out 目录] [--print 12]
+-//   产物: <out>/<BV>-<lan>.json（原始）/ .txt（带 [mm:ss] 时间戳）/ -plain.txt（纯文本，适合直接喂模型）
+-//
+-// ⚠️ 关键（2026-10-14 从 BiliSub / bilibili-video-summary 的实测笔记里学到的）：
+-//   1. 必须走 WBI 签名的 `/x/player/wbi/v2`。用旧的 `/x/player/v2` 也能拿到 subtitle_url，
+-//      但那个 URL **缺 auth_key** → CDN 会返回 403 或错误内容（本仓库 video-content.mjs 原来就踩这个）。
+-//   2. subtitle_url 里的 auth_key 是**分钟级有效** → 拿到就得马上下载，且 **URL 不能截断**
+-//      （尾部还有 `-0-<32位hex>`，截了同样 403）。
+-//   3. 匿名拿不到 AI 字幕（返回 0 条）→ 必须带登录 cookie。
+ import fs from 'node:fs'
+-import path from 'node:path'
+-import crypto from 'node:crypto'
+-import { dshPath } from '../lib/paths.mjs'
+-
+-
+-const argv = process.argv.slice(2)
+-const bvid = argv.find((a) => !a.startsWith('--'))
+-if (!bvid) { console.error('用法: node subtitles.mjs <BV> [--lan ai-zh] [--out 目录] [--print 12]'); process.exit(2) }
+-const opt = {}
+-for (let i = 0; i < argv.length; i += 1) {
+-  if (argv[i].startsWith('--')) opt[argv[i].slice(2)] = argv[i + 1]?.startsWith('--') ? true : argv[++i] ?? true
++import { parseArgs } from 'node:util'
++import { credentialsPath } from '../lib/paths.mjs'
++import { guardedFetch } from '../lib/traffic.mjs'
++import { readBiliSubtitleTrack } from '../lib/bili-subtitle-source.mjs'
++import { isBiliSubtitleSelector, locateBiliSubtitle, parseBiliSubtitleTime } from '../lib/bili-subtitle-lookup.mjs'
++
++function output(status) {
++  console.log(JSON.stringify({ status }))
+ }
+-const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`
+-
+-const cred = JSON.parse(fs.readFileSync(path.join((process.env.USERPROFILE || process.env.HOME || '/'), '.bili-ai', 'credentials.json'), 'utf8'))
+-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+-const cookie = `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct}; buvid3=${cred.buvid3}`
+-const H = { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid}/`, cookie }
+-// ⚠️ 不能直接 `.json()`：B 站有些端点（尤其没字幕时的兜底 /x/v2/subtitle/web/view）会回 HTML，
+-//    一旦 parse 失败就抛 SyntaxError，整个命令崩掉 —— 明明只是"这条视频没有字幕"。
+-//    这里统一兜成 JSON：非 JSON 就返回 { code: -1, message: 'non-JSON …' }，让下游按"没有"处理。
+-const jget = u => apiGet(u, H)
+ 
+-// WBI 签名（各脚本里重复了一份，保持一致；要改就一起改）
+-const MIXIN_TAB = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52]
+-const keyOf = (u) => u.slice(u.lastIndexOf('/') + 1, u.lastIndexOf('.'))
+-const nav = await jget('https://api.bilibili.com/x/web-interface/nav')
+-const raw = keyOf(nav.data?.wbi_img?.img_url ?? '') + keyOf(nav.data?.wbi_img?.sub_url ?? '')
+-const mixin = MIXIN_TAB.map((i) => raw[i]).join('').slice(0, 32)
+-const clean = (v) => String(v).replace(/[!'()*]/g, '')
+-function wbi(params) {
+-  const wts = Math.round(Date.now() / 1000)
+-  const q = Object.keys({ ...params, wts }).sort()
+-    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(clean(k === 'wts' ? wts : params[k]))}`).join('&')
+-  return `${q}&w_rid=${crypto.createHash('md5').update(q + mixin).digest('hex')}`
++function invalid() {
++  output('invalid-input')
++  process.exitCode = 2
+ }
+ 
+-const view = await jget(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`)
+-if (view.code !== 0) { console.error(`view 失败 code=${view.code} ${view.message}`); process.exit(3) }
+-const { aid, cid, title, duration } = view.data
+-console.log(`标题: ${title}`)
+-console.log(`UP: ${view.data.owner.name}   时长: ${duration}s   aid=${aid} cid=${cid}`)
+-
+-// ① 主端点：WBI 签名（这一步决定 subtitle_url 里有没有 auth_key）
+-const p1 = await jget(`https://api.bilibili.com/x/player/wbi/v2?${wbi({ bvid, cid })}`)
+-let subs = p1?.data?.subtitle?.subtitles ?? []
+-let src = 'x/player/wbi/v2'
+-const aiStatus = p1?.data?.subtitle?.ai_status
+-
+-// ② 兜底：播放器实际调用的那个端点（同样要 cookie）
+-if (!subs.length) {
+-  const ext = encodeURIComponent(JSON.stringify({ video_type: 1 }))
+-  const p2 = await jget(`https://api.bilibili.com/x/v2/subtitle/web/view?oid=${aid}&pid=${aid}` +
+-    `&context_ext=${ext}&type=1&cur_production_type=0&preferred_language=ai-zh&playlist_switch=0`)
+-  const s2 = p2?.data?.subtitle?.subtitles ?? []
+-  if (s2.length) { subs = s2; src = 'x/v2/subtitle/web/view' }
+-  else console.log(`两个端点都没字幕：wbi/v2 code=${p1?.code} ai_status=${aiStatus ?? '-'}；web/view code=${p2?.code}`)
++async function lookup(args) {
++  let parsed
++  try {
++    parsed = parseArgs({ args, allowPositionals: true, options: {
++      part: { type: 'string' }, lan: { type: 'string' }, quote: { type: 'string' }, at: { type: 'string' },
++    } })
++  } catch { return invalid() }
++  const { values, positionals: [bvid, ...extra] } = parsed
++  const part = values.part === undefined ? undefined : Number(values.part)
++  const at = values.at === undefined ? null : parseBiliSubtitleTime(values.at)
++  const quote = values.quote?.trim()
++  if (!/^BV[A-Za-z0-9]{10}$/u.test(bvid ?? '') || extra.length ||
++      (part !== undefined && (!/^[1-9]\d*$/u.test(values.part) || !Number.isSafeInteger(part))) ||
++      (values.at !== undefined && !Number.isSafeInteger(at)) || !isBiliSubtitleSelector({ quote, at })) return invalid()
++
++  let cred
++  try {
++    cred = JSON.parse(fs.readFileSync(credentialsPath, 'utf8'))
++    if (!cred || typeof cred.sessdata !== 'string' || !cred.sessdata) return output('credentials-unavailable')
++  } catch { return output('credentials-unavailable') }
++  const headers = { cookie: `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct ?? ''}; buvid3=${cred.buvid3 ?? ''}` }
++  const result = await readBiliSubtitleTrack({ bvid, part, language: values.lan, strict: true, headers, fetchImpl: guardedFetch })
++  if (result.status !== 'ok') return output(result.status)
++  const { aid, cid, page, duration } = result.video
++  const match = locateBiliSubtitle(result.body, { quote, at, duration })
++  if (match.status !== 'matched') return output(match.status)
++  const credentialInText = /(?:[?&](?:auth_key|w_rid|token|signature)=|(?:SESSDATA|bili_jct|api_key)\s*[:=])/iu
++  if (match.lines.some(line => credentialInText.test(line.text))) return output('subtitle-unavailable')
++
++  const url = new URL(`https://www.bilibili.com/video/${result.video.bvid}/`)
++  url.searchParams.set('p', String(page))
++  url.searchParams.set('t', String(Math.floor(match.range.from)))
++  const { language, source } = result.track
++  console.log(JSON.stringify({ status: match.status,
++    video: { bvid: result.video.bvid, aid, cid, page, url: url.href }, track: { language, source },
++    lines: match.lines, range: match.range, matchedBy: match.matchedBy }))
+ }
+-console.log(`字幕来源: ${src}   轨道数=${subs.length}   ai_status=${aiStatus ?? '-'}（0=无AI字幕 1=有 2=生成中）`)
+-for (const s of subs) {
+-  console.log(`   ${String(s.lan).padEnd(6)} ${String(s.lan_doc ?? '').padEnd(10)} auth_key=${String(s.subtitle_url).includes('auth_key') ? '有' : '无(会403)'}`)
+-}
+-
+-const pick = subs.find((s) => s.lan === (typeof opt.lan === 'string' ? opt.lan : 'ai-zh'))
+-  ?? subs.find((s) => s.lan === 'zh-CN')
+-  ?? subs.find((s) => String(s.lan).startsWith('zh'))
+-  ?? subs[0]
+-if (!pick) { console.log('\n没有可用字幕轨道——这视频大概率只把字幕烧进了画面（那种要走 watch-video + SUBS）'); process.exit(0) }
+-console.log(`选定: ${pick.lan} (${pick.lan_doc ?? ''})`)
+-
+-const url = String(pick.subtitle_url).startsWith('http') ? pick.subtitle_url : 'https:' + pick.subtitle_url
+-const r = await fetch(url, { headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid}/` } })
+-if (!r.ok) { console.error(`下载字幕失败 HTTP ${r.status}——auth_key 分钟级过期，重跑一次即可`); process.exit(4) }
+-const rawText = await r.text()
+-let body = []
+-try { body = JSON.parse(rawText).body ?? [] } catch { console.error('字幕不是 JSON: ' + rawText.slice(0, 120)); process.exit(5) }
+-if (!body.length) { console.error('字幕 JSON 里 body 是空的'); process.exit(5) }
+-console.log(`字幕行数: ${body.length}   覆盖 ${fmt(body[0].from)} → ${fmt(body.at(-1).to ?? body.at(-1).from)}`)
+-
+-const outDir = typeof opt.out === 'string' ? opt.out : dshPath('shots', 'subs')
+-fs.mkdirSync(outDir, { recursive: true })
+-const base = path.join(outDir, `${bvid}-${pick.lan}`)
+-fs.writeFileSync(base + '.json', rawText)
+-fs.writeFileSync(base + '.txt', `${title}\n${view.data.owner.name}  ${bvid}  ${duration}s\n\n` +
+-  body.map((l) => `[${fmt(l.from)}] ${l.content}`).join('\n'))
+-fs.writeFileSync(base + '-plain.txt', body.map((l) => l.content).join('\n'))
+-console.log(`\nJSON : ${base}.json（原始）`)
+-console.log(`TXT  : ${base}.txt（带 [mm:ss] 时间戳，适合复述成时间线）`)
+-console.log(`PLAIN: ${base}-plain.txt（纯文本，适合直接喂模型）`)
+ 
+-const n = Number(opt.print ?? 12)
+-console.log(`\n--- 前 ${n} 行 ---`)
+-for (const l of body.slice(0, n)) console.log(`[${fmt(l.from)}] ${l.content}`)
++const args = process.argv.slice(2)
++if (args.some(arg => /^(?:--quote|--at)(?:=|$)/u.test(arg))) await lookup(args)
++else await import('./subtitles-full.mjs')
+diff --git a/tools/lib/bili-subtitle-lookup.mjs b/tools/lib/bili-subtitle-lookup.mjs
+new file mode 100644
+index 0000000..19479c1
+--- /dev/null
++++ b/tools/lib/bili-subtitle-lookup.mjs
+@@ -0,0 +1,140 @@
++const maximumTime = 24 * 60 * 60 * 1000
++const videoQuestion = /(?:在(?:本片|这个视频|这条视频|片里|视频里)?(?:哪一段|哪一分|哪一秒|哪里出现)|(?:第几|哪一|哪)(?:分(?:钟)?|秒|个时间点)|哪(?:一)?段(?:出现|说到|提到)|几分几秒|(?:求|给|发)(?:个|一下)?时间戳|时间点(?:在哪|是啥|是什么)|(?:这句|那句|这段台词|这段话).{0,10}(?:哪儿说的|哪里说的|哪里出现|什么时候说的)|^(?:请问)?哪一段[啊呢呀?？]*$)/u
++const episodeQuestion = /^(?:请问[，, ]*)?(?:这个[ ]*)?(?:是[ ]*)?(?:第几|哪一)[集期][的啊呢呀?？。 ]*$/u
++const otherWork = /(?:原视频|原版视频|原投稿|原出处|原作|另一[条部个期]|上[一]?期|别的视频|哪(?:一)?首歌|歌名|背景音乐|配乐|BGM|曲名)/iu
++const timeMention = /(?<![\d:])(?:\d{1,2}:)?\d{1,3}:[0-5]\d(?:\.\d{1,3})?(?![\d:])|(?<!\d)\d{1,3}\s*分\s*\d{1,2}(?:\.\d{1,3})?\s*秒|(?<=[第在从到])\d{1,4}(?:\.\d{1,3})?\s*秒/gu
++const quoteMention = /“([^”\n]+)”|「([^」\n]+)」|『([^』\n]+)』|"([^"\n]+)"/gu
++const unsafeText = /(?:https?:\/\/\S+|\b(?:auth_key|SESSDATA|bili_jct|api[_-]?key)\s*[:=]|\bsk-[\w-]{16,})/iu
++const positiveId = /^[1-9]\d{0,19}$/u
++
++export function parseBiliSubtitleTime(value) {
++  if (typeof value !== 'number' && typeof value !== 'string') return null
++  const text = String(value).normalize('NFKC').trim()
++  let seconds
++  if (/^\d+(?:\.\d{1,3})?\s*秒?$/u.test(text)) {
++    seconds = Number(text.replace(/秒$/u, '').trim())
++  } else {
++    const colon = /^(?:(\d{1,2}):)?(\d{1,3}):([0-5]\d(?:\.\d{1,3})?)$/u.exec(text)
++    const written = /^(\d{1,3})\s*分\s*([0-5]?\d(?:\.\d{1,3})?)\s*秒$/u.exec(text)
++    if (colon && (!colon[1] || Number(colon[2]) < 60)) {
++      seconds = Number(colon[1] || 0) * 3600 + Number(colon[2]) * 60 + Number(colon[3])
++    } else if (written) {
++      seconds = Number(written[1]) * 60 + Number(written[2])
++    }
++  }
++  if (!Number.isFinite(seconds)) return null
++  const milliseconds = Math.round(seconds * 1000)
++  return milliseconds < maximumTime ? milliseconds : null
++}
++
++function compareText(text) {
++  return text.normalize('NFKC').toLowerCase().replace(/\s/gu, '')
++    .replace(/(?<!\d)[,.]|[,.](?!\d)|[。!?、，；;“”「」『』…]/gu, '')
++}
++
++function usableQuote(text) {
++  if (typeof text !== 'string' || text.length > 120 || unsafeText.test(text)) return ''
++  const normalized = compareText(text)
++  const han = normalized.match(/\p{Script=Han}/gu)?.length ?? 0
++  return han >= 6 || /[a-z]{4}/u.test(normalized) && normalized.length >= 12 ? normalized : ''
++}
++
++function commentText(row) {
++  return row?.verified === true && row.type === 1 && positiveId.test(row.id ?? '') && positiveId.test(row.oid ?? '') &&
++    Number.isSafeInteger(row.createdAt) && row.createdAt > 0 && typeof row.text === 'string' && row.text.length <= 2048
++    ? row.text.normalize('NFKC') : ''
++}
++
++export function chooseBiliSubtitleLookup({ reply, parent } = {}) {
++  const text = commentText(reply).trim()
++  const episode = episodeQuestion.test(text)
++  if (!text || (!episode && !videoQuestion.test(text)) || otherWork.test(text) || unsafeText.test(text)) {
++    return { status: 'skip', reason: 'not-current-video-location' }
++  }
++  const target = parent?.id === reply.parentId && parent?.oid === reply.oid && parent?.createdAt < reply.createdAt
++    ? commentText(parent) : ''
++  const quotes = new Map()
++  for (const source of [text, target]) for (const match of source.matchAll(quoteMention)) {
++    const original = match.slice(1).find(Boolean)
++    const key = usableQuote(original)
++    if (key) quotes.set(key, original)
++  }
++  const at = new Set([...text.matchAll(timeMention)].map(match => parseBiliSubtitleTime(match[0])).filter(value => value !== null))
++  // A parent's suggested timestamp may point elsewhere. Reuse it only when
++  // it was paired with an explicit quote and that pairing can be checked.
++  if (quotes.size === 1 && !at.size && target && !otherWork.test(target) && !unsafeText.test(target)) {
++    for (const match of target.matchAll(timeMention)) {
++      const time = parseBiliSubtitleTime(match[0])
++      if (time !== null) at.add(time)
++    }
++  }
++  if (quotes.size > 1 || at.size > 1) return { status: 'skip', reason: 'ambiguous-anchor' }
++  if (!quotes.size && !at.size) return { status: 'skip', reason: 'no-explicit-anchor' }
++  return { status: 'lookup', target: episode ? 'episode' : 'timestamp', oid: String(reply.oid), quote: quotes.values().next().value ?? null,
++    at: at.values().next().value ?? null }
++}
++
++function normalizeLine(row, end) {
++  if (!Number.isFinite(row?.from) || !Number.isFinite(row?.to) || typeof row.content !== 'string') return null
++  const from = Math.round(row.from * 1000)
++  const to = Math.round(row.to * 1000)
++  const text = row.content.trim()
++  if (from < 0 || to <= from || from >= end || to > end + 1000 || !text || text.length > 240 || unsafeText.test(text)) return null
++  return { from, to, text, key: compareText(text) }
++}
++
++function displayMatch(lines, matchedBy) {
++  const display = lines.map(({ from, to, text }) => ({ from: from / 1000, to: to / 1000, text }))
++  return { status: 'matched', matchedBy, range: { from: display[0].from, to: display.at(-1).to }, lines: display }
++}
++
++const intersectsTime = (from, to, at) => from < at + 1000 && to > at
++
++export function isBiliSubtitleSelector({ quote = null, at = null } = {}) {
++  return (quote != null || at != null) && (quote == null || Boolean(usableQuote(quote))) &&
++    (at == null || Number.isSafeInteger(at) && at >= 0 && at < maximumTime)
++}
++
++export function locateBiliSubtitle(body, { quote = null, at = null, duration } = {}) {
++  if (!isBiliSubtitleSelector({ quote, at })) return { status: 'invalid-selector' }
++  const needle = quote == null ? '' : usableQuote(quote)
++  const end = Number.isFinite(duration) && duration > 0 ? Math.round(duration * 1000) : maximumTime
++  if (at != null && at >= end) return { status: 'no-match' }
++  if (!Array.isArray(body) || body.length === 0 || body.length > 12000) return { status: 'no-match' }
++
++  const lines = body.map(row => normalizeLine(row, end))
++  const matches = new Map()
++  function collect(clip) {
++    const { from } = clip[0]
++    const { to } = clip.at(-1)
++    if (at == null || intersectsTime(from, to, at)) {
++      const key = JSON.stringify(clip.map(({ from: start, to: finish, key: text }) => [start, finish, text]))
++      matches.set(key, clip.slice())
++    }
++  }
++  for (const [index, line] of lines.entries()) {
++    if (!line?.key) continue
++    if (!needle) {
++      if (line.to - line.from <= 16000) collect([line])
++      continue
++    }
++    const clip = []
++    let joined = ''
++    for (const next of lines.slice(index, index + 3)) {
++      const previous = clip.at(-1)
++      if (!next?.key || next.to - line.from > 16000 || (previous &&
++        (next.from < previous.from || next.to <= previous.to || next.from - previous.to > 1400))) break
++      const beforeAppend = joined.length
++      clip.push(next)
++      joined += next.key
++      const found = joined.indexOf(needle)
++      if (found < 0) continue
++      // Count the smallest span containing the exact quote. Wider context
++      // around the same occurrence does not create a competing timestamp.
++      if (found < line.key.length && found + needle.length > beforeAppend) collect(clip)
++      break
++    }
++  }
++  if (matches.size !== 1) return { status: matches.size ? 'ambiguous-match' : 'no-match' }
++  return displayMatch(matches.values().next().value, needle ? at == null ? 'quote' : 'quote-and-time' : 'time')
++}
+diff --git a/tools/lib/bili-subtitle-source.mjs b/tools/lib/bili-subtitle-source.mjs
+new file mode 100644
+index 0000000..23a9eb5
+--- /dev/null
++++ b/tools/lib/bili-subtitle-source.mjs
+@@ -0,0 +1,163 @@
++import { createHash } from 'node:crypto'
++
++const apiBase = 'https://api.bilibili.com'
++const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
++const appOrigin = 'https://www.bilibili.com/'
++const wbiTable = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52]
++const bvPattern = /^BV[A-Za-z0-9]{10}$/u
++const languagePattern = /^[a-z]{2,8}(?:-[a-z0-9]{2,8}){0,3}$/iu
++const subtitleLimit = 16 * 1024 * 1024
++
++function exactId(value) {
++  if (typeof value !== 'string' && !Number.isSafeInteger(value)) return ''
++  const id = String(value)
++  return /^[1-9]\d{0,21}$/u.test(id) ? id : ''
++}
++
++function findVideo(data, { bvid, aid, part, strict }) {
++  const officialBvid = data?.bvid
++  const officialAid = exactId(data?.aid)
++  if (typeof officialBvid !== 'string' || !bvPattern.test(officialBvid) || !officialAid ||
++      (bvid && bvid !== officialBvid) || (aid && aid !== officialAid)) return { status: 'video-mismatch' }
++  const pages = Array.isArray(data.pages) ? data.pages : []
++  if (strict && part === undefined && (pages.length > 1 || Number(data.videos) > 1)) return { status: 'part-required' }
++  const pageNumber = part ?? 1
++  const matching = pages.filter(page => page?.page === pageNumber)
++  if ((strict || part !== undefined) && (!pages.length || matching.length !== 1 ||
++      (strict && Number(data.videos) > pages.length))) return { status: 'part-unavailable' }
++  const selected = matching[0]
++  const cid = exactId((strict || part !== undefined) ? selected?.cid : data.cid ?? selected?.cid)
++  const fullVideoDefault = !strict && part === undefined
++  const duration = Number(fullVideoDefault ? data.duration ?? selected?.duration
++    : selected?.duration ?? (pages.length === 1 ? data.duration : NaN))
++  if (!cid || !Number.isFinite(duration) || duration <= 0) return { status: 'part-unavailable' }
++  return { status: 'ok', video: { bvid: officialBvid, aid: officialAid, cid, page: pageNumber, duration,
++    title: typeof data.title === 'string' ? data.title : '', owner: typeof data.owner?.name === 'string' ? data.owner.name : '' } }
++}
++
++function wbiQuery(params, images) {
++  const stem = url => typeof url === 'string' ? /\/([a-f0-9]{32})\.[a-z]+$/iu.exec(url)?.[1] : undefined
++  const image = stem(images?.img_url)
++  const sub = stem(images?.sub_url)
++  if (!image || !sub) return null
++  const raw = image + sub
++  const mixin = wbiTable.map(index => raw[index]).join('').slice(0, 32)
++  const query = new URLSearchParams({ ...params, wts: String(Math.round(Date.now() / 1000)) })
++  query.sort()
++  query.set('w_rid', createHash('md5').update(query.toString() + mixin).digest('hex'))
++  return query
++}
++
++function subtitleUrl(value) {
++  if (typeof value !== 'string' || !value) return null
++  try {
++    const url = new URL(value.startsWith('//') ? `https:${value}` : value)
++    const allowed = ['hdslb.com', 'bilibili.com', 'bilivideo.com'].some(domain =>
++      url.hostname === domain || url.hostname.endsWith(`.${domain}`))
++    return url.protocol === 'https:' && !url.username && !url.password && !url.port && !url.hash && allowed ? url : null
++  } catch { return null }
++}
++
++function getTracks(player) {
++  const entries = player?.code === 0 && Array.isArray(player.data?.subtitle?.subtitles) ? player.data.subtitle.subtitles : []
++  return entries.filter(entry => typeof entry?.lan === 'string' && languagePattern.test(entry.lan))
++}
++
++function safeTrack(row) {
++  const language = row.lan
++  const automatic = /^ai-/iu.test(language) || row.ai_type === 1
++  return { language, source: automatic ? 'automatic' : 'unknown',
++    label: typeof row.lan_doc === 'string' ? row.lan_doc.slice(0, 100) : '',
++    temporaryAccess: typeof row.subtitle_url === 'string' && row.subtitle_url.includes('auth_key=') }
++}
++
++function chooseTrack(entries, language, strict) {
++  if (!strict) {
++    const pick = entries.find(row => row.lan === (language ?? 'ai-zh')) ?? entries.find(row => row.lan === 'zh-CN')
++      ?? entries.find(row => row.lan.startsWith('zh')) ?? entries[0]
++    return pick ? { status: 'ok', pick } : { status: 'no-track' }
++  }
++  const chinese = entries.filter(row => /^zh(?:-|$)/iu.test(row.lan) && safeTrack(row).source !== 'automatic')
++  const candidates = language ? entries.filter(row => row.lan.toLowerCase() === language.toLowerCase())
++    : chinese.length ? chinese : entries.filter(row => /^ai-zh$/iu.test(row.lan))
++  if (candidates.length !== 1) return { status: candidates.length ? 'ambiguous-track' : 'no-track' }
++  return { status: 'ok', pick: candidates[0] }
++}
++
++function validBody(value, strict) {
++  return Array.isArray(value) && value.length > 0 && value.every(row => row &&
++    typeof row.content === 'string' && Number.isFinite(row.from) && row.from >= 0 &&
++    (!strict && row.to == null || Number.isFinite(row.to) && row.to >= row.from))
++}
++
++export async function readBiliSubtitleTrack({ bvid, aid, part, language, strict = true, headers, signal, fetchImpl = fetch } = {}) {
++  const aidId = aid === undefined ? '' : exactId(aid)
++  if ((bvid !== undefined && (typeof bvid !== 'string' || !bvPattern.test(bvid))) ||
++      (aid !== undefined && !aidId) || (!bvid && !aidId) ||
++      (part !== undefined && (!Number.isSafeInteger(part) || part < 1)) ||
++      (language !== undefined && (typeof language !== 'string' || !languagePattern.test(language)))) return { status: 'invalid-input' }
++
++  const timer = AbortSignal.timeout(18_000)
++  const requestSignal = signal ? AbortSignal.any([signal, timer]) : timer
++  if (requestSignal.aborted) return { status: 'aborted' }
++  let video
++  const failed = status => ({ status: requestSignal.aborted ? 'aborted' : status, ...(video ? { video } : {}) })
++  try {
++    const received = new Headers(headers)
++    const readHeaders = { 'user-agent': received.get('user-agent') ?? userAgent,
++      referer: bvid ? `${appOrigin}video/${bvid}/` : appOrigin }
++    const apiHeaders = { ...readHeaders }
++    if (received.has('cookie')) apiHeaders.cookie = received.get('cookie')
++    const getJson = async (route, query) => {
++      requestSignal.throwIfAborted()
++      const url = new URL(route, apiBase)
++      if (query) url.search = query.toString()
++      const response = await fetchImpl(url, { headers: apiHeaders, credentials: 'omit', redirect: 'error', signal: requestSignal })
++      return response.ok === false ? null : response.json()
++    }
++
++    const query = new URLSearchParams(bvid ? { bvid } : { aid: aidId })
++    const view = await getJson('/x/web-interface/view', query)
++    if (view?.code !== 0) return failed('video-unavailable')
++    const found = findVideo(view.data, { bvid, aid: aidId, part, strict })
++    if (found.status !== 'ok') return failed(found.status)
++    video = found.video
++    readHeaders.referer = apiHeaders.referer = `${appOrigin}video/${video.bvid}/`
++
++    const nav = await getJson('/x/web-interface/nav')
++    const signed = wbiQuery({ bvid: video.bvid, cid: video.cid }, nav?.data?.wbi_img)
++    const player = signed ? await getJson('/x/player/wbi/v2', signed) : null
++    if (strict && (!signed || player?.code !== 0)) return failed('subtitle-unavailable')
++    const echoedCid = player?.data?.cid
++    if (strict && echoedCid !== undefined && exactId(echoedCid) !== video.cid) return failed('video-mismatch')
++
++    let entries = getTracks(player)
++    let api = 'x/player/wbi/v2'
++    if (!entries.length && !strict && part === undefined && !requestSignal.aborted) {
++      const fallback = new URLSearchParams({ oid: video.aid, pid: video.aid,
++        context_ext: JSON.stringify({ video_type: 1 }), type: '1', cur_production_type: '0',
++        preferred_language: 'ai-zh', playlist_switch: '0' })
++      const oldPlayer = await getJson('/x/v2/subtitle/web/view', fallback).catch(() => null)
++      entries = getTracks(oldPlayer)
++      if (entries.length) api = 'x/v2/subtitle/web/view'
++    }
++    const diagnostics = { api, aiStatus: Number.isSafeInteger(player?.data?.subtitle?.ai_status) ? player.data.subtitle.ai_status : null,
++      tracks: entries.map(safeTrack) }
++    const { status, pick } = chooseTrack(entries, language, strict)
++    if (status !== 'ok') return { ...failed(status), ...diagnostics }
++
++    const url = subtitleUrl(pick.subtitle_url)
++    if (!url) return failed('subtitle-unavailable')
++    requestSignal.throwIfAborted()
++    const response = await fetchImpl(url, { headers: readHeaders, credentials: 'omit', redirect: 'error', signal: requestSignal })
++    if (response.ok === false || Number(response.headers?.get?.('content-length')) > subtitleLimit) return failed('subtitle-unavailable')
++    const rawText = await response.text()
++    if (rawText.length > subtitleLimit) return failed('subtitle-unavailable')
++    const body = JSON.parse(rawText)?.body
++    if (!validBody(body, strict)) return failed('subtitle-unavailable')
++    if (requestSignal.aborted) return failed('aborted')
++    return { status: 'ok', video, track: safeTrack(pick), rawText, body, ...diagnostics }
++  } catch {
++    return failed(video ? 'subtitle-unavailable' : 'video-unavailable')
++  }
++}

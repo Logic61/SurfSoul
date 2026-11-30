@@ -2,7 +2,7 @@
           rfcore —— 客户端半边：DSH 设置里的「SurfCore」窗口。
  *
  * 这是合体后唯一的设置入口。它按标签页装下：
- *   概览 / 角色 / QQ / 语音 / 桌宠 / B站 / Token 额度 / 观看历史 / 记忆 / 对齐 / 扩展 / 全部参数 / 诊断
+ *   概览 / 角色 / QQ / 声音 / 桌宠 / B站 / Token 额度 / 观看历史 / 记忆 / 对齐 / 扩展 / 全部参数 / 诊断
  *
  * 数据流：本组件 ⇄ /dsh-surfcore/api/*（同源 fetch）⇄ 原生配置文件。
  * 不制造第二份配置：QQ 仍写 <surfcore>/config.json，B站仍写
@@ -77,6 +77,17 @@ window.__ModuleLoader__.load({
 .qbw-row{display:flex;justify-content:space-between;align-items:flex-start;gap:12px 20px;padding:9px 0;border-bottom:.5px solid var(--dsw-alias-border-l2);flex-wrap:wrap}
 .qbw-row:last-child{border-bottom:none}
 .qbw-row>div:first-child{flex:1;min-width:190px}
+.qbw-sound{display:grid;gap:8px}
+.qbw-sound h4{margin:0;font-size:13px;font-weight:650}
+.qbw-sound-section{padding:12px 0;border-bottom:1px solid var(--dsw-alias-border-l2)}
+.qbw-sound-section:first-child{padding-top:0}
+.qbw-sound-details{padding:10px 0}
+.qbw-sound-details>summary{cursor:pointer;color:var(--dsw-alias-label-secondary);font-weight:600}
+.qbw-sound-details[open]>summary{margin-bottom:12px}
+.qbw-sound-preview{width:min(100%,340px);height:34px;display:block;margin-top:6px}
+.qbw-sound-range{display:flex;align-items:center;gap:8px}
+.qbw-sound-range input{min-width:110px;max-width:min(180px,48vw);accent-color:var(--dsw-alias-brand-primary)}
+.qbw-sound-range output{min-width:3em;text-align:right;font-variant-numeric:tabular-nums}
 .qbw-label{font-size:12.5px;line-height:19px}
 .qbw-hint{color:var(--dsw-alias-label-tertiary);margin-top:2px;font-size:11px;line-height:17px}
 .qbw-input,.qbw-select,.qbw-textarea{background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;color:var(--dsw-alias-label-primary);font-size:12.5px;min-height:28px;padding:3px 8px;min-width:180px;outline:none;font-family:inherit}
@@ -1092,8 +1103,8 @@ F("sessionCwd", "会话工作目录", "留空用 surfcore 根目录", "text", { 
         F("fishGuard.failCooldownMinutes", "风控失败冷却（分钟）", "默认 60；遇到 -509/12015 等码自动停手", "number", { min: 1 }),
       ]},
       { group: "B站 会话权限", note: "只影响她自己的 DSH 会话（bili-whale-*），不影响 QQ 桥接；改完下一次 tick 生效", fields: [
-        F("agent.sandbox", "会话权限", "danger-full-access = 定时醒来能跑 bili.mjs（推荐；C:\\Users\\Mieksido 用 workspace-write 会因 WRITE_OWNER 起不了命令）；workspace-write = 更安全但可能什么都跑不了", "select", {
-          options: [["danger-full-access", "完全访问（推荐，能跑工具）"], ["workspace-write", "仅工作区（更安全，可能跑不了命令）"]],
+        F("agent.sandbox", "会话权限", "默认仅写入本角色的 B 站工作区。完全访问会扩大这个会话的本机权限。", "select", {
+          options: [["workspace-write", "仅工作区（默认）"], ["danger-full-access", "完全访问"]],
         }),
       ]},
       { group: "倾听（别人找她）", fields: [
@@ -1947,7 +1958,7 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
       return h("div", { className: "qbw-card" },
         h("h4", null, "桌宠对话",
           h("span", { className: "qbw-badge " + (proactive.online ? "ok" : "warn") }, proactive.online ? "桌宠在线" : "桌宠离线")),
-        h("p", null, "对话走 DSH 默认模型，人设卡 / 记忆卡来自当前角色；用量计入 token 额度「其他」。语音回复走「语音」页的 TTS 配置。"),
+        h("p", null, "对话走 DSH 默认模型，人设卡 / 记忆卡来自当前角色；用量计入 token 额度「其他」。语音回复走「声音」页的 TTS 配置。"),
         h("div", { className: "qbw-hint" },
           `角色：${status?.role?.name ?? "—"} · 模型：${llm.provider || "—"}/${llm.model || "—"} · 语音：${voice.enabled ? `${voice.route}（${voice.endpoint}）` : "未开启"} · 历史 ${chat.messages ?? 0} 条`),
         h("div", { style: { display: "flex", gap: "8px", alignItems: "center", marginTop: "8px", flexWrap: "wrap" } },
@@ -2131,7 +2142,9 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
         h("p",null,"仅二代 QQ 群聊和私聊。保存后，下一次模型调用读取设置，不自动重启桥接。"),
         h(FieldGroups,{groups:[group],cfg:{dsh:values},set,readOnly:f=>f.readOnly||busy}),
         engine==="openai-api"?h("p",{className:"qbw-hint"},"OpenAI API 独立计费；启用后，QQ 对话上下文（含模型可见图片）会发送到官方 API。"):null,
-        engine==="modelsnexus"?h("p",{className:"qbw-hint"},"启用后，QQ 模型可见上下文和图片会发往 modelsnexus.org，由所选模型的密钥计费。"):null,
+        engine==="modelsnexus" ? h("p",{className:"qbw-hint"},/(?:^|\/)gemini-/i.test(values.qqModelsNexusModel) ?
+          "Gemini 先轮询 Google 免费层模型（GEMINI_KEY），均不可用时调用所选的 ModelsNexus 模型。Google 免费层可使用提交的上下文和图片改进产品。" :
+          "启用后，QQ 模型可见上下文和图片会发往 modelsnexus.org，由所选模型的密钥计费。") : null,
         h("div",{className:"qbw-actions"},
           h(Btn,{onClick:save,disabled:busy||!dirty||(engine==="modelsnexus"&&!values.qqModelsNexusModel)},busy?"保存中…":"保存模型设置"),
           dirty?h("span",{className:"qbw-dirty"},"尚未保存"):h("span",{className:"qbw-ok"},"当前设置已保存"))),
@@ -2260,7 +2273,7 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
               h("select", { className: "qbw-select", value: overview?.mode?.effective ?? "reserved2", onChange: async (e) => {
                 try { await api("/mode", { method: "POST", body: { mode: e.target.value } }); toast(`✓ 模式已切到 ${e.target.value}`); await reload(); } catch (err) { toast(`✗ ${err.message}`); }
               } },
-                [["chat", "chat（一代普通）"], ["reserved", "reserved（一代仿真）"], ["reserved2", "reserved2（二代仿真）"], ["closed-agent", "closed-agent（封闭）"], ["simulation", "simulation（=reserved2）"]].map(([v, l]) => h("option", { key: v, value: v }, l)))) : null,
+                [["chat", "chat（一代普通）"], ["reserved", "reserved（一代仿真）"], ["reserved2", "reserved2（二代仿真）"], ["closed-agent", "closed-agent（封闭）"], ["simulation", "simulation（=reserved2）"]].filter(([v]) => !overview?.mode?.available || overview.mode.available.includes(v) || v === overview.mode.effective).map(([v, l]) => h("option", { key: v, value: v, disabled: overview?.mode?.available && !overview.mode.available.includes(v) }, l)))) : null,
           })),
         h("div", { className: "qbw-actions" },
           h(Btn, { kind: "qbw-btn2", onClick: async () => {
@@ -2479,7 +2492,9 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
         if (!n) return "—";
         return n >= 3600 ? `${Math.floor(n / 3600)}:${String(Math.floor((n % 3600) / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}` : `${Math.floor(n / 60)}:${String(n % 60).padStart(2, "0")}`;
       };
-      const modeText = (item) => item.mode === "memory" ? "旧记忆" : item.mode === "full" ? (item.frames ? "深看 · 有截图" : "深看") : item.mode === "frames" ? "抽帧" : "浅看";
+      const modeText = (item) => item.mode === "memory" ? "旧记忆"
+        : item.frames === true && item.mode === "full" ? "复盘素材（含抽帧）"
+        : item.frames === true && item.mode === "frames" ? "已取分镜" : "查资料";
       const timeText = (item) => {
         if (item.unknownDate) return "日期未知";
         if (item.dateOnly) return `${new Date(item.at).toLocaleDateString("zh-CN")}（旧记忆）`;
@@ -2496,7 +2511,7 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
       const actionCell = (item, rowKey) => {
         if (!actionsReady) return h("span", { className: "qbw-hint" }, "—");
         const list = Array.isArray(item.actions) ? item.actions : [];
-        if (!list.length) return h("span", { className: "qbw-hint" }, "仅看了");
+        if (!list.length) return h("span", { className: "qbw-hint" }, "无后续操作");
         const expanded = expandedRows.has(rowKey);
         const shown = expanded ? list : list.slice(0, 3);
         const rest = list.length - shown.length;
@@ -2508,20 +2523,20 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
             h("span", { className: "qbw-badge " + badgeOf(action.kind) }, action.label),
             action.text ? h("span", { className: "qbw-hint", style: { maxWidth: "240px" } }, action.text) : null,
             h("span", { className: "qbw-hint", style: { opacity: 0.7 } }, fmtTime(action.at).slice(5, 16)),
-            action.beforeFirstWatch ? h("span", { className: "qbw-hint", style: { opacity: 0.55 } }, "早于本地观看") : null)),
+            action.beforeFirstWatch ? h("span", { className: "qbw-hint", style: { opacity: 0.55 } }, "早于首条记录") : null)),
           rest > 0 ? h(Btn, { kind: "qbw-btn2", onClick: () => toggleRow(rowKey), style: { padding: "0 6px", fontSize: "10.5px" } }, `展开 +${rest}`) : null,
           expanded && list.length > 3 ? h(Btn, { kind: "qbw-btn2", onClick: () => toggleRow(rowKey), style: { padding: "0 6px", fontSize: "10.5px" } }, "收起") : null);
       };
       return h("div", null,
         h("div", { className: "qbw-infobox" },
-          "这里是她**真正看过**的视频历史（按当前角色隔离）：每次 ", h("code", { className: "qbw-code" }, "debrief"),
+          "记录当前角色查过资料或抽过帧的视频。每次 ", h("code", { className: "qbw-code" }, "debrief"),
           " / ", h("code", { className: "qbw-code" }, "watch-video"), " 都会自动记一笔；",
           "「操作」列来自评论记账 + 收藏 + 动态（旧评论只存前 40 字预览；聚拢回复会标「鱼群保护」）。",
-          "旧角色没有历史文件时，会从 B站 记忆里补出「看过」的视频。文件：", h("code", { className: "qbw-code" }, "watch-history.jsonl")),
+          "旧角色可从 B 站记忆补充视频记录。文件 ", h("code", { className: "qbw-code" }, "watch-history.jsonl")),
         h("div", { className: "qbw-grid", style: { marginTop: "10px" } },
           h("div", { className: "qbw-card" }, h("h4", null, "今天"), h("div", { className: "qbw-meter-head" }, h("b", null, stats.today ?? 0), h("span", { className: "qbw-hint" }, "条"))),
           h("div", { className: "qbw-card" }, h("h4", null, "最近 7 天"), h("div", { className: "qbw-meter-head" }, h("b", null, stats.last7d ?? 0), h("span", { className: "qbw-hint" }, "条"))),
-          h("div", { className: "qbw-card" }, h("h4", null, "深看 / 抽帧"), h("div", { className: "qbw-meter-head" }, h("b", null, stats.deep ?? 0), h("span", { className: "qbw-hint" }, "条"))),
+          h("div", { className: "qbw-card" }, h("h4", null, "含抽帧"), h("div", { className: "qbw-meter-head" }, h("b", null, stats.deep ?? 0), h("span", { className: "qbw-hint" }, "条"))),
           h("div", { className: "qbw-card" }, h("h4", null, "不同视频"), h("div", { className: "qbw-meter-head" }, h("b", null, stats.uniqueVideos ?? 0), h("span", { className: "qbw-hint" }, stats.backfilled ? `其中 ${stats.backfilled} 条来自旧记忆` : "条")))),
         h("div", { className: "qbw-search", style: { marginTop: "12px" } },
           h("input", { className: "qbw-input", placeholder: "搜标题 / UP / BV", value: q, onChange: (e) => setQ(e.target.value) }),
@@ -3047,6 +3062,23 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
     // ── 记忆卡（角色的长期记忆）────────────────────────────────────────────
     // 和下面「双向脱敏同步」分开：那边是 QQ⇄B站 搬运，这边是她自己的记忆 +
     // 清晰度 / 遗忘 / 容量规则。容量 80/90/100% 时主界面还会弹窗提醒。
+    function MemoryModelAccessButton({ record, role, busy, setBusy, toast, onChanged }) {
+      const excluded = record.modelExcluded === true;
+      const toggle = async () => {
+        setBusy("mc-model-access");
+        try {
+          const result = await api("/memory-card", {
+            method: "POST", body: { action: "model-access", id: record.id, role, allowed: excluded },
+          });
+          const message = result.modelExcluded ? "已停用模型使用，原文仍可在本机查看" : "已撤销手动停用，现有来源限制继续生效";
+          toast(result.warning ? `✓ ${message}。${result.warning}` : `✓ ${message}`);
+          await onChanged();
+        } catch (e) { toast(`✗ ${e.message}`); } finally { setBusy(""); }
+      };
+      return h(Btn, { kind: "qbw-btn2", disabled: !!busy || !role, onClick: toggle },
+        excluded ? "撤销手动停用" : "停用模型使用");
+    }
+
     function MemoryCardPanel({ data, reload, busy, setBusy, toast, unified, setUnified, onChanged, view = "all" }) {
       const [manual, setManual] = useState({ open: false, text: "", importance: 70, scope: "qq" });
       const [selected, setSelected] = useState([]);
@@ -3101,7 +3133,7 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
       };
       const pin = (record) => act("pin", { id: record.id, pinned: !record.pinned });
       const forget = (record) => {
-        if (!confirm(`确定忘掉「${record.title || record.text.slice(0, 20)}」？这是不可逆的（会先备份整张卡）。`)) return;
+        if (!confirm(`从日常记忆中移出「${record.title || record.text.slice(0, 20)}」？原文仍可在全量档查询，模型按现行权限可按需查找。`)) return;
         act("forget", { id: record.id });
       };
       const toggleSelect = (id) => setSelected((list) => list.includes(id) ? list.filter((item) => item !== id) : [...list, id]);
@@ -3309,14 +3341,17 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
                 record.tags?.includes("merged") ? h("span", { className: "qbw-chip on" }, "合并事件") : null,
                 record.isSelf ? h("span", { className: "qbw-chip" }, "她自己说的") : null,
                 record.isInitial ? h("span", { className: "qbw-chip on" }, record.firstMet ? "初次相遇" : `最初 ${record.initialTier ?? ""}`) : null,
+                record.modelExcluded ? h("span", { className: "qbw-chip" }, "手动停用") : null,
                 ` 重要 ${record.importance}`,
                 record.pinned ? h("span", { className: "qbw-chip on" }, "置顶") : null),
               h("div", { className: "qbw-rec-text" }, `${fmtDate(record.date)} · ${record.title || ""}`),
               h("div", { className: "qbw-rec-text" }, record.text),
-              record.botReply ? h("div", { className: "qbw-rec-text" }, `她回：${record.botReply}`) : null),
+              record.botReply ? h("div", { className: "qbw-rec-text" }, `${record.legacyReplyAssociation ? "旧卡附带发言（关联未核实）" : "她回"}：${record.botReply}`) : null),
             h("div", { className: "qbw-rec-actions" },
               h(Btn, { kind: "qbw-btn2", onClick: () => pin(record), disabled: !!busy }, record.pinned ? "取消置顶" : "置顶"),
-              h(Btn, { kind: "qbw-btn2", onClick: () => forget(record), disabled: !!busy || record.pinned }, "忘记"))))),
+              h(MemoryModelAccessButton, { record, role: data.modelAccessRole, busy, setBusy, toast,
+                onChanged: async () => { await reload(); onChanged?.(); } }),
+              h(Btn, { kind: "qbw-btn2", onClick: () => forget(record), disabled: !!busy || record.pinned }, "移出日常记忆"))))),
         h("div", { className: "qbw-cols" },
           h("div", null,
             h("div", { className: "qbw-group" }, "QQ 注入预览 ", h("small", null, `${status.promptChars?.qq ?? 0} 字`)),
@@ -3339,7 +3374,7 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
     }
 
     // ── 全量记忆卡（只存档，不参与日常提示词）──────────────────────────────
-    function FullMemoryCardPanel({ reloadKey = 0, busy, toast }) {
+    function FullMemoryCardPanel({ reloadKey = 0, busy, setBusy, toast, onChanged }) {
       const [data, setData] = useState(null);
       const [q, setQ] = useState("");
       const [err, setErr] = useState("");
@@ -3390,12 +3425,15 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
               h("span", { className: "qbw-chip on" }, "清晰"),
               h("span", { className: "qbw-chip" }, platformLabel[record.platform] ?? record.platform),
               record.isSelf ? h("span", { className: "qbw-chip" }, "她自己说的") : null,
+              record.modelExcluded ? h("span", { className: "qbw-chip" }, "手动停用") : null,
               ` 重要 ${record.importance}`,
               record.matchScore ? h("span", { className: "qbw-chip warn" }, `匹配 ${record.matchScore}`) : null),
             h("div", { className: "qbw-rec-text" }, `${fmtDate(record.date)} · ${record.title || ""}`),
             h("div", { className: "qbw-rec-text" }, record.text),
-            record.botReply ? h("div", { className: "qbw-rec-text" }, `她回：${record.botReply}`) : null),
+            record.botReply ? h("div", { className: "qbw-rec-text" }, `${record.legacyReplyAssociation ? "旧卡附带发言（关联未核实）" : "她回"}：${record.botReply}`) : null),
           h("div", { className: "qbw-rec-actions" },
+            h(MemoryModelAccessButton, { record, role: data.modelAccessRole, busy, setBusy, toast,
+              onChanged: async () => { await load(q); await onChanged(); } }),
             h("span", { className: "qbw-hint" }, record.archivedAt ? `归档 ${fmtDate(record.archivedAt)}` : ""))))) : h("div", { className: "qbw-hint" }, "（没有匹配的全量记忆）"),
         h(Section, { title: "全量卡原文（memory-card-full.md）", note: `${data?.markdownChars ?? 0} 字`, defaultOpen: false },
           h("div", { className: "qbw-scroll" }, h("pre", null, data?.markdownPreview || "（还没有归档）"))),
@@ -3435,17 +3473,10 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
           cell("当前模型", st.model || "—", st.speaker ? "音色 " + st.speaker : ""),
           cell("今日", st.todayChars + " 字", st.todayCalls + " 次"),
           cell("本月", st.monthChars + " 字", st.monthCalls + " 次"),
-          cell("估算费用", st.monthCost == null ? "未设单价" : "¥" + st.monthCost, st.pricePerKChar ? "¥" + st.pricePerKChar + "/千字" : "在下方填"),
-          cell("剩余额度", st.remainChars == null ? "未设额度" : st.remainChars + " 字", st.monthlyQuota ? "额度 " + st.monthlyQuota : "在下方填")) : null,
-        h("div", { style: { display: "flex", gap: "10px", alignItems: "center", marginTop: "8px", flexWrap: "wrap", fontSize: "12px" } },
-          "单价 ¥", h("input", { type: "number", step: "0.01", value: st ? st.pricePerKChar || "" : "", onChange: async (e) => {
-            await api("/voice/rules", { method: "POST", body: { pricePerKChar: Number(e.target.value) } }).catch(() => {});
-          }, style: { width: "80px" } }), "/千字",
-          "本月额度", h("input", { type: "number", value: st ? st.monthlyQuota || "" : "", onChange: async (e) => {
-            await api("/voice/rules", { method: "POST", body: { monthlyQuota: Number(e.target.value) } }).catch(() => {});
-          }, style: { width: "100px" } }), "字"),
+          cell("估算费用", st.monthCost == null ? "未设单价" : "¥" + st.monthCost, st.pricePerKChar ? "¥" + st.pricePerKChar + "/千字" : "在「音量与限制」设置"),
+          cell("剩余额度", st.remainChars == null ? "未设额度" : st.remainChars + " 字", st.monthlyQuota ? "额度 " + st.monthlyQuota : "在「音量与限制」设置")) : null,
         h("div", { style: { fontSize: "11px", opacity: 0.55, marginTop: "6px" } },
-          "费用/额度是按你填的数字估算的（火山不提供余额查询）；字数来自本机实际合成日志。"));
+          "费用和剩余额度按本机合成日志及已保存的设置估算。"));
     }
 
 
@@ -3506,13 +3537,12 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
     // 语音包目录也属于 qq 配置树，必须走根组件的全局草稿（setQqPath → 底部「保存」），
     // 不能在这里直接 POST /config：根组件草稿仍是旧值，之后任何一次底部保存都会把
     // 刚写入的目录覆盖回去（audit F2）。qq/setQqPath 由 renderTab 传入。
-    function VoiceTab({ toast, qq, setQqPath }) {
+    function VoicePackPanel({ toast, qq, setQqPath }) {
       const [packs, setPacks] = useState([]);
       const [packsDir, setPacksDir] = useState("");
       const [dirInput, setDirInput] = useState("");
       const [adoptInput, setAdoptInput] = useState("");
       const [mirror, setMirror] = useState("");
-      const [rules, setRules] = useState(null);
       const [err, setErr] = useState("");
       const [busyId, setBusyId] = useState("");
       const [pick, setPick] = useState("voice-local");
@@ -3526,7 +3556,6 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
           setPacksDir(r.packsDir || "");
           setDirInput((prev) => prev || r.packsDir || "");
           setErr("");
-          setRules(await api("/voice/rules"));
           const run = (r.packs || []).find((p) => p.running);
           if (run) setPick(run.id);
         } catch (e) { setErr(e.message); }
@@ -3565,6 +3594,10 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
             setSwitchMsg("已停止");
           } else {
             const r = await api("/voice/packs/activate", { method: "POST", body: { id: pick } });
+            if (r.ok) {
+              setQqPath(["socialV2", "voice", "tts", "route"], r.route ?? (pick === "voice-cloud" ? "cloud" : "local"));
+              setQqPath(["socialV2", "voice", "tts", "enabled"], true);
+            }
             setSwitchMsg(r.ok ? "已启动：" + (pick === "voice-cloud" ? "云端" : "本地") : ("启动失败：" + (r.error || "")));
           }
           await load();
@@ -3594,10 +3627,6 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
       };
 
       const fmt = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : Math.round(b / 1e6) + " MB");
-      const saveRules = async () => {
-        try { await api("/voice/rules", { method: "POST", body: rules }); toast("✓ 触发规则已保存"); }
-        catch (e) { toast("✗ " + e.message); }
-      };
 
       const card = (p) => h("div", {
         key: p.id,
@@ -3729,8 +3758,6 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
             } }, "存到草稿")),
           h("div", { style: { fontSize: "12px", opacity: 0.65, marginTop: "6px" } }, "当前已保存：", h("code", null, savedDir || "（读不到）"),
             dirDirty ? h("span", { style: { marginLeft: "8px", color: "var(--dsw-alias-brand-primary)" } }, `草稿：${draftDir || "（空）"} · 改完点底部保存生效`) : null)),
-        h("div", { className: "qbw-hint", style: { marginTop: "10px" } },
-          "⚠️ 改完语音总开关 / TTS / 发语音工具后，需要重启 DSH：工具列表在 MCP 进程启动时就固定了，不重启她还会说“没有语音入口”。"),
         h("div", { style: { marginTop: "10px", padding: "10px 12px", border: "1px solid var(--dsw-alias-border-l2)", borderRadius: "10px" } },
           h("div", { style: { fontSize: "13px", fontWeight: 600 } }, "已有安装？手动指定包目录"),
           h("div", { style: { fontSize: "12px", opacity: 0.75, marginTop: "2px" } },
@@ -3751,24 +3778,124 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
 
 
 
-        cloud && cloud.installed ? h(CloudForm, { toast }) : null,
+        cloud && cloud.installed ? h(CloudForm, { toast }) : null);
+    }
 
-        rules ? h("div", { style: { marginTop: "16px", paddingTop: "12px", borderTop: "1px solid var(--dsw-alias-border-l2)" } },
-          h("strong", null, "触发规则"),
-          h("div", { style: { display: "flex", gap: "10px", alignItems: "center", marginTop: "8px", flexWrap: "wrap", fontSize: "13px" } },
-            "允许谁触发",
-            h("select", { value: rules.triggerWho, onChange: (e) => setRules({ ...rules, triggerWho: e.target.value }), style: { width: "180px" } },
-              h("option", { value: "owner" }, "仅主人（推荐）"),
-              h("option", { value: "anyone" }, "任何人"),
-              h("option", { value: "list" }, "指定成员"))),
-          h("div", { style: { display: "flex", gap: "10px", alignItems: "center", marginTop: "8px", flexWrap: "wrap", fontSize: "13px" } },
-            "语音共用普通消息间隔，距本会话自己上一条发送成功的消息须超过本段时长。"),
-          h("label", { style: { display: "flex", gap: "6px", alignItems: "center", marginTop: "8px", fontSize: "13px" } },
-            h("input", { type: "checkbox", checked: !!rules.aiEnabled, onChange: (e) => setRules({ ...rules, aiEnabled: e.target.checked }) }),
-            "允许 AI 主动发语音（默认关；关着只有你手动试发才出声）"),
-          h("div", { style: { marginTop: "8px" } }, h(Btn, { onClick: saveRules }, "保存触发规则")),
-          h("div", { style: { fontSize: "12px", opacity: 0.7, marginTop: "6px" } },
-            "仅主人可触发：群聊里最后一条消息必须是你发的（5 分钟内），且一条消息最多换一条语音。")) : null);
+    const SOUND_LIMITS = [
+      F("defaultVolume", "默认音量倍数", "", "number", { min: 0.1, max: 4, step: 0.1 }),
+      F("loudness", "响度档位", "", "select", { options: [["quiet", "轻声"], ["normal", "正常"], ["loud", "响亮"]] }),
+      F("maxSeconds", "语音时长上限（秒）", "", "number", { min: 1 }),
+      F("maxBytes", "语音文件大小上限（字节）", "", "number", { min: 1 }),
+      F("autoReadback", "发送后自动回读确认", "", "switch"),
+      F("cloud.pricePerKChar", "云端单价（元/千字）", "用于语音包费用估算", "number", { min: 0, step: 0.01 }),
+      F("cloud.monthlyQuota", "云端月额度（字）", "用于语音包额度估算", "number", { min: 0 }),
+    ];
+
+    const SOUND_FILES = [
+      F("dir", "语音库目录", "相对 SurfCore 根目录，也可选绝对路径。", "text", { browse: "dir" }),
+      F("allowAbsolutePath", "允许绝对路径", "适用于手动发送语音文件。AI 仍只能读取语音库内的文件。", "switch"),
+      F("ffmpegPath", "FFmpeg 路径", "留空时使用 PATH。", "text", { wide: true, browse: "file" }),
+    ];
+    const SOUND_DEFAULTS = { defaultVolume: 1, loudness: "normal", maxSeconds: 300, maxBytes: 20 * 1024 * 1024, autoReadback: true };
+
+    function SoundTab({ toast, qq, setQqPath, voiceModels }) {
+      const [status, setStatus] = useState(null);
+      const [packOpened, setPackOpened] = useState(false);
+      const [previewFailed, setPreviewFailed] = useState(null);
+      const voice = qq?.socialV2?.voice ?? {};
+      const tts = voice.tts ?? {};
+      const rvc = tts.rvc ?? {};
+      const model = rvc.model || "woyanisha08";
+      const selected = voiceModels.find(item => item.id === model);
+      const setVoice = (keys, value) => setQqPath(["socialV2", "voice", ...keys], value);
+      const setRvc = (key, value) => setVoice(["tts", "rvc", key], value);
+      const selectModel = (id) => {
+        const next = voiceModels.find(item => item.id === id);
+        if (!next) return;
+        setPreviewFailed(null);
+        setVoice(["tts", "rvc"], { ...rvc, model: next.id, pitch: next.pitch, indexRate: next.indexRate });
+      };
+      useEffect(() => {
+        let active = true;
+        const refresh = async () => {
+          try {
+            const data = await api("/voice/rules");
+            if (active) setStatus(data.rvc ?? null);
+          } catch { if (active) setStatus(null); }
+        };
+        void refresh();
+        const timer = setInterval(refresh, 6000);
+        return () => { active = false; clearInterval(timer); };
+      }, []);
+
+      const label = (id) => voiceModels.find(item => item.id === id)?.label ?? id;
+      const activeVoice = status?.model ? label(status.model) : null;
+      const phase = { idle: "待启动", warming: "载入中", ready: "已就绪", retrying: "正在重试", disabled: "关闭" };
+      const pitch = rvc.pitch ?? 0;
+      const mix = rvc.indexRate ?? 0.45;
+      const toggle = (value, change, name) => h("input", {
+        type: "checkbox", checked: value, "aria-label": name, onChange: event => change(event.target.checked)
+      });
+      const select = (value, change, name, options, disabled) => h("select", {
+        className: "qbw-select", value, disabled, "aria-label": name, onChange: event => change(event.target.value)
+      }, options.map(([id, caption]) => h("option", { key: id, value: id }, caption)));
+      const renderFields = fields => h("div", { className: "qbw-rows" }, fields.map(f =>
+        h(Row, { key: f.path.join("."), label: f.label, hint: f.hint },
+          h(Field, { f, value: getPath(voice, f.path) ?? getPath(SOUND_DEFAULTS, f.path),
+            onChange: value => setVoice(f.path, value) }))));
+
+      return h("div", { className: "qbw-sound" },
+        h("section", { className: "qbw-sound-section" },
+          h("h4", null, "QQ 换声音色"),
+          h(Row, { label: "启用 RVC 换声", hint: "底部保存并重启 QQ 桥接后生效。" },
+            toggle(rvc.enabled === true, value => setRvc("enabled", value), "启用 RVC 换声")),
+          h(Row, {
+            label: "音色",
+            hint: !voiceModels.length ? "本机暂无成对的权重与索引。"
+              : status ? `桥接：${activeVoice ? activeVoice + " · " : ""}${phase[status.phase] ?? "状态未知"}`
+              : "桥接暂不可达，仍可保存声音设置。"
+          }, select(model, selectModel, "QQ 换声音色",
+            [...(!selected ? [[model, `${model}（未找到）`]] : []), ...voiceModels.map(item => [item.id, item.label])],
+            !voiceModels.length)),
+          selected?.preview ? h(Row, { label: "换声试听", hint: previewFailed === model ? "试听文件暂不可用。" : "播放已生成的换声样本。" },
+            h("audio", { key: model, className: "qbw-sound-preview", controls: true, preload: "none",
+              src: `${API}/voice/rvc-preview?model=${encodeURIComponent(model)}`,
+              onError: () => setPreviewFailed(model), "aria-label": `${label(model)}试听` })) : null,
+          h(Row, { label: "音高（半音）" },
+            select(String(pitch), value => setRvc("pitch", Number(value)), "音高（半音）",
+              Array.from({ length: 25 }, (_, i) => String(i - 12))
+                .map(value => [value, Number(value) > 0 ? "+" + value : value]), rvc.enabled !== true)),
+          h(Row, { label: "索引强度", hint: "调高可让音色更贴近训练素材，设为 0 则关闭检索。" },
+            h("div", { className: "qbw-sound-range" },
+              h("input", { type: "range", min: 0, max: 1, step: 0.05, value: mix,
+                disabled: rvc.enabled !== true, "aria-label": "索引强度",
+                onChange: event => setRvc("indexRate", Number(event.target.value)) }),
+              h("output", null, Number(mix).toFixed(2))))),
+        h("section", { className: "qbw-sound-section" },
+          h("h4", null, "QQ 语音回复"),
+          h(Row, { label: "启用语音发送" },
+            toggle(voice.enabled !== false, value => setVoice(["enabled"], value), "启用语音发送")),
+          h(Row, { label: "文字转语音", hint: "如果对话里的发语音工具尚未出现，保存后重启 DSH。" },
+            toggle(tts.enabled === true, value => setVoice(["tts", "enabled"], value), "文字转语音")),
+          h(Row, { label: "默认合成线路" },
+            select(tts.route === "cloud" ? "cloud" : "local", value => setVoice(["tts", "route"], value),
+              "默认合成线路", [["local", "本地线路"], ["cloud", "云端线路"]])),
+          h(Row, { label: "允许谁触发", hint: "群聊的主人模式需要主人在最近 10 分钟内发过消息。" },
+            select(voice.trigger?.who ?? "owner", value => setVoice(["trigger", "who"], value),
+              "允许谁触发", [["owner", "仅主人"], ["anyone", "任何人"], ["list", "指定成员"]])),
+          voice.trigger?.who === "list" ? h(Row, { label: "成员 QQ 号" },
+            h(ListInput, { value: voice.trigger?.members, onChange: value => setVoice(["trigger", "members"], value) })) : null),
+        h("details", { className: "qbw-sound-details" },
+          h("summary", null, "音量与限制"),
+          renderFields(SOUND_LIMITS)),
+        h("details", { className: "qbw-sound-details" },
+          h("summary", null, "语音库与转码"),
+          renderFields(SOUND_FILES)),
+        h("details", { className: "qbw-sound-details", onToggle: event => {
+          if (event.currentTarget.open) setPackOpened(true);
+        } },
+        h("summary", null, "语音包管理"),
+        packOpened ? h(VoicePackPanel, { toast, qq, setQqPath }) : null));
     }
 
     function MemoryTab({ qq, unified, setUnified, overview, busy, setBusy, toast, reload }) {
@@ -3848,7 +3975,7 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
               h(Btn, { kind: "qbw-btn2", onClick: purge, disabled: !!busy }, busy === "purge" ? "清理中…" : "清空 QQ→B站 记忆")))),
         h(AdvancedSettings, { note: "记忆卡规则 / 最近记忆 / 全量卡 / 同步范围 / 注入预览 / 审计：展开后同样可改" },
           h(MemoryCardPanel, { view: "details", data: card, reload: loadCard, busy, setBusy, toast, unified, setUnified, onChanged: () => setFullVersion((v) => v + 1) }),
-          h(FullMemoryCardPanel, { reloadKey: fullVersion, busy, toast }),
+          h(FullMemoryCardPanel, { reloadKey: fullVersion, busy, setBusy, toast, onChanged: loadCard }),
           h(Section, { title: "同步范围与隐私参数", note: "QQ → B站", collapsible: false },
             h(Row, { label: "回看天数", hint: "只读最近 N 天的公开群消息" },
               h("input", { className: "qbw-input", type: "number", min: 1, max: 90, value: qqToBili.lookbackDays ?? 7, onChange: (e) => setQqToBili("lookbackDays", Number(e.target.value)) })),
@@ -4936,7 +5063,7 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
       ["characters", "角色"],
       ["purpose", "目的"],
       ["qq", "QQ"],
-      ["voice", "语音"],
+      ["voice", "声音"],
       ["pet", "桌宠"],
       ["bili", "B站"],
       ["tokens", "Token 额度"],
@@ -4954,6 +5081,7 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
       const [tab, setTab] = useState("overview");
       const [overview, setOverview] = useState(null);
       const [qq, setQq] = useState(null);
+      const [voiceModels, setVoiceModels] = useState([]);
       const [bili, setBili] = useState(null);
       const [unified, setUnified] = useState(null);
       const [saved, setSaved] = useState("");
@@ -5005,6 +5133,7 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
         try {
           const r = await api("/config");
           setQq(r.qq ?? {});
+          setVoiceModels(Array.isArray(r.voiceModels) ? r.voiceModels : []);
           setBili(r.bili ?? {});
           setUnified(r.unified ?? {});
           setSaved(JSON.stringify({ qq: r.qq ?? {}, bili: r.bili ?? {}, unified: r.unified ?? {} }));
@@ -5155,7 +5284,7 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
         if (tab === "bili") return h(BiliTab, { cfg: bili, set: setBiliPath, qq: normalizedQq, setQqPath, admin: unified?.admin ?? {}, setAdmin, unified, setUnified: setUnifiedPath, qqPrivate: normalizedQq?.allow?.private ?? [], qqAllowAll: normalizedQq?.allowAllWhenEmpty === true, overview, busy, setBusy, toast: notify, reload });
         if (tab === "tokens") return h(TokenTab, { budget, limits: limitDraft, onChange: setLimitDraft, disabled: !!busy, alertedToday: tokenAlerted, onSave: () => save(false), busy, toast: notify });
         if (tab === "watch") return h(WatchTab, { busy, setBusy, toast: notify, goTab: setTab });
-        if (tab === "voice") return h(VoiceTab, { toast: notify, qq, setQqPath });
+        if (tab === "voice") return h(SoundTab, { toast: notify, qq, setQqPath, voiceModels });
         if (tab === "pet") return h(PetTab, { toast: notify, unified, setUnified: setUnifiedPath, cfg: qq, set: setQqPath });
         if (tab === "memory") return h(MemoryTab, { qq: normalizedQq, unified, setUnified: setUnifiedPath, overview, busy, setBusy, toast: notify, reload });
         if (tab === "align") return h(AlignTab, { busy, setBusy, toast: notify, reload });
@@ -5243,8 +5372,8 @@ F("toolsPath", "bili.mjs 路径", "留空 = 用合体插件自带的 tools/", "t
     exports.mergeOpenAiCatalog = mergeOpenAiCatalog;
     exports.BILI_FIELDS = BILI_FIELDS;
     exports.QQ_BILI_SHARE_FIELDS = QQ_BILI_SHARE_FIELDS;
-    // 仅供 Node 契约测试验证路径归一化；浏览器运行时不使用。
-    exports.__test = { pathKeys, setPath };
+    // 仅供 Node 契约测试；浏览器运行时不使用。
+    exports.__test = { pathKeys, setPath, SoundTab };
     return module.exports;
   },
 });

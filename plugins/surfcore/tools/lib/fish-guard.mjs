@@ -537,6 +537,7 @@ export async function likeFishComments({
   config = DEFAULT_BILI_FISH_GUARD,
   dry = false,
   fetchImpl = fetch,
+  canSend = () => true,
 } = {}) {
   const cfg = normalizeBiliFishGuard(config)
   const result = { ok: true, liked: [], failed: [], skipped: [], attempted: 0 }
@@ -611,10 +612,14 @@ export async function likeFishComments({
     }
     // 两次点赞之间随机停顿：连续快速 POST 很像脚本，B站 会直接 -509。
     if (result.attempted > 0) await sleep(randomBetween(cfg.likeGapMinMs, cfg.likeGapMaxMs))
-    result.attempted += 1
     const body = new URLSearchParams({
       type: String(type), oid: String(oid), rpid: String(target.rpid), action: '1', csrf: String(cred.bili_jct ?? ''),
     })
+    if (!canSend()) {
+      result.skipped.push('B站任务的角色或代次已过期，停止继续点赞')
+      return finish(false)
+    }
+    result.attempted += 1
     try {
       const response = await fetchImpl('https://api.bilibili.com/x/v2/reply/action', {
         method: 'POST',

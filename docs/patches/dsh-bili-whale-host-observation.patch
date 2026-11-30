@@ -1,0 +1,200 @@
+diff --git a/lib/scheduler.js b/lib/scheduler.js
+index 5a26776..f794453 100644
+--- a/lib/scheduler.js
++++ b/lib/scheduler.js
+@@ -1,6 +1,6 @@
+ import { inspectSessionContext, inspectSessionHandoff, inspectSessionPromptReceipt } from './session-context.js'
+ import { createSessionDelivery, roleToolGate } from './session-delivery.js'
+-import { sharedApi } from './shared-memory.js'
++import { sharedApi, sharedMemoryStatus } from './shared-memory.js'
+ import { mentionSummaryLines } from './mention-summary.js'
+ import { trafficGuard } from '../tools/lib/traffic.mjs'
+ import { pollDelay } from '../tools/lib/poll-policy.mjs'
+@@ -685,15 +685,9 @@ export function startScheduler(ctx, opts) {
+   let listenerConfig = listenerKeys(readCfgNow())
+   return {
+     async contextStatus() {
+-      const threshold = readCfgNow().contextRotateTokens ?? 0
+-      const binding = readCfgNow().sharedMemory
+-      let sharedMemory = { enabled:!!binding }
+-      if (binding) {
+-        try {
+-          const view = await sharedView(binding)
+-          sharedMemory = { enabled:true, ready:true, personaChars:view.persona.length, memoryChars:view.memory.length }
+-        } catch { sharedMemory.ready = false }
+-      }
++      const {contextRotateTokens,sharedMemory:binding} = readCfgNow()
++      const threshold = contextRotateTokens ?? 0
++      const sharedMemory = await sharedMemoryStatus(dshHome,binding)
+       try {
+         const result = await inspectSessionContext(ctx,activeSessionId,threshold,lifecycle.signal)
+         return {threshold,tokens:result.tokens ?? null,reason:delivery.rotationHold() ?? result.reason,sharedMemory}
+diff --git a/lib/session-context.js b/lib/session-context.js
+index 94302b5..ca85b29 100644
+--- a/lib/session-context.js
++++ b/lib/session-context.js
+@@ -22,8 +22,16 @@ function quiet(values) {
+     !openItems(values.todos) && !openItems(values.agentTeam?.tasks) && !values.userQuestions?.active?.length
+ }
+ 
+-// All reads use the host's current projection for this exact session. A cold session
+-// is inspected through its cache without activating it or copying its message log.
++// The host owns cold replay and the resulting observation lease.
++async function readColdProjection(query, id, signal) {
++  const observation = await query.observeSession(id, {signal,projectionMode:'all'})
++  try {
++    return observation.header?.id === id ? observation.projections : undefined
++  } finally {
++    observation[Symbol.dispose]()
++  }
++}
++
+ export async function inspectSessionContext(ctx, id, threshold, signal) {
+   if (!Number.isSafeInteger(threshold) || threshold < 32768 || threshold > 1048576) return {reason:'disabled'}
+   return inspectHandoff(ctx,id,signal,threshold)
+@@ -63,18 +71,28 @@ export async function inspectSessionPromptReceipt(ctx, id, requestId, signal) {
+ }
+ 
+ async function inspectHandoff(ctx, id, signal, threshold) {
++  if (signal?.aborted) return {reason:'unstable-snapshot'}
+   const service = name => ctx.get(name)
+   const agents = service('agents'), sessions = service('sessions'), jobs = service('jobs')
+   if (!agents?.get || !sessions?.get || !jobs?.list) return {reason:'host-unavailable'}
+   const runtimeQuiet = () => {
+     const agent = agents.get(id)
+-    return (!agent || agent.status === 'idle') && !jobs.list().some(job =>
+-      job.ownerSession === id && (job.status === 'running' || job.status === 'stopping' || job.reported === false))
++    return (!agent || agent.status === 'idle') && !jobs.list(id).some(job =>
++      (job.owner ?? job.ownerSession) === id &&
++      (job.status === 'running' || job.status === 'stopping' || job.reported === false))
+   }
+   if (!runtimeQuiet()) return {reason:'active-work'}
+   const live = sessions.get(id)
+-  const snap = live ? service('sessionProjections')?.snapshot(live)
+-    : await service('sessionProjectionCache')?.coldSnapshot(id, signal)
++  const reader = service(live ? 'sessionProjections' : 'sessionQuery')
++  if (typeof reader?.[live ? 'snapshot' : 'observeSession'] !== 'function') return {reason:'host-unavailable'}
++  let snap
++  try {
++    snap = live ? reader.snapshot(live) : await readColdProjection(reader,id,signal)
++  } catch (error) {
++    if (signal?.aborted || error?.code === 'SESSION_QUERY_ABORTED') return {reason:'unstable-snapshot'}
++    if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return {reason:'session-not-found'}
++    throw error
++  }
+   if (signal?.aborted || !runtimeQuiet() || sessions.get(id) !== live || !Number.isSafeInteger(snap?.asOfSeq)) return {reason:'unstable-snapshot'}
+   const values = snap.values, tokens = rotationPressure(values)
+   if (threshold !== null && (!tokens || tokens < threshold)) return {reason:'below-threshold',tokens}
+diff --git a/lib/shared-memory.js b/lib/shared-memory.js
+index 4c84ecb..cbdea56 100644
+--- a/lib/shared-memory.js
++++ b/lib/shared-memory.js
+@@ -8,6 +8,21 @@ export function sharedApi(home = DSH_HOME) {
+   return import(pathToFileURL(path.join(home,'plugins','surfcore','lib','whale-memory.js')).href)
+ }
+ 
++export async function sharedMemoryStatus(home, binding) {
++  if (!binding) return {enabled:false}
++  let api
++  try { api = await sharedApi(home) }
++  catch { return {enabled:true,ready:false,reason:'module-unavailable'} }
++  if (typeof api.sharedView !== 'function') return {enabled:true,ready:false,reason:'api-unavailable'}
++  try {
++    const view = await api.sharedView(binding)
++    if (typeof view?.persona === 'string' && typeof view.memory === 'string') {
++      return {enabled:true,ready:true,personaChars:view.persona.length,memoryChars:view.memory.length}
++    }
++  } catch { /* The exception can contain local paths or role data. */ }
++  return {enabled:true,ready:false,reason:'view-unavailable'}
++}
++
+ export async function beginInteraction({ publishing = false } = {}) {
+   try {
+     const binding = config().sharedMemory
+diff --git a/tests/session-context.test.mjs b/tests/session-context.test.mjs
+index 2850687..c0f6a3c 100644
+--- a/tests/session-context.test.mjs
++++ b/tests/session-context.test.mjs
+@@ -5,13 +5,15 @@ import os from 'node:os'
+ import path from 'node:path'
+ import {createSessionDelivery} from '../lib/session-delivery.js'
+ import {inspectSessionContext, recoveryNote} from '../lib/session-context.js'
++import {sharedMemoryStatus} from '../lib/shared-memory.js'
+ 
+ const model = {provider:'sample',model:'main',reasoningEffort:'high'}
+ function host() {
+   const live = {}, summary = {asOfSeq:18,values:{contextPressure:{pressureTokens:457149,projectedTokens:457881},
+     inbox:{'next-turn':[],'next-step':[]},modelSelection:{next:{...model}},agentPreset:'standard'}}
+   const services = {sessions:{get:()=>live},agents:{get:()=>({status:'idle'})},jobs:{list:()=>[]},
+-    sessionProjections:{snapshot:()=>summary},sessionProjectionCache:{coldSnapshot:async()=>summary},
++    sessionProjections:{snapshot:()=>summary},
++    sessionQuery:{observeSession:async id=>({header:{id},projections:summary,[Symbol.dispose](){}})},
+     agentDefaultModel:{currentSelection:()=>model}}
+   return {services,summary,get:name=>services[name]}
+ }
+@@ -25,6 +27,56 @@ test('uses exact-session context pressure including warm reads, with live and co
+   h.summary.values.tokenUsage={cacheReadTokens:90000000}
+   assert.equal((await inspect(h)).reason,'below-threshold')
+ })
++test('uses the host cold observation lease and releases it even when the session becomes live',async()=>{
++  const h=host()
++  const signal=new AbortController().signal
++  let reads=0, releases=0
++  h.services.sessions.get=()=>undefined
++  h.services.sessionProjectionCache={coldSnapshot:()=>assert.fail('cache requires a header and a complete log')}
++  h.services.sessionQuery={async observeSession(id,options){
++    assert.equal(id,'bili-whale')
++    assert.deepEqual(options,{signal,projectionMode:'all'})
++    if (++reads===2) h.services.sessions.get=()=>({})
++    return {header:{id},projections:h.summary,[Symbol.dispose](){releases++}}
++  }}
++  const inspectWithSignal=()=>inspectSessionContext(h,'bili-whale',128000,signal)
++  assert.equal((await inspectWithSignal()).reason,'eligible')
++  assert.equal((await inspectWithSignal()).reason,'unstable-snapshot')
++  assert.equal(releases,2)
++})
++test('passes the session to the host job registry and ignores unowned or foreign jobs',async()=>{
++  const h=host()
++  let owned=true
++  h.services.jobs.list=caller=>[
++    {status:'running'},
++    {owner:'another-session',status:'running'},
++    ...(owned&&caller==='bili-whale'?[{owner:caller,status:'running'}]:[]),
++  ]
++  assert.equal((await inspect(h)).reason,'active-work')
++  owned=false
++  assert.equal((await inspect(h)).reason,'eligible')
++})
++test('shared-memory status separates module, API and read failures without exposing text',async t=>{
++  const f=fixture(t)
++  const binding={character:'fixture'}
++  const expected={enabled:true,ready:false}
++  assert.deepEqual(await sharedMemoryStatus(f.dir,null),{enabled:false})
++  assert.deepEqual(await sharedMemoryStatus(f.dir,binding),{...expected,reason:'module-unavailable'})
++  const createModule=(name,source)=>{
++    const home=path.join(f.dir,name)
++    const dir=path.join(home,'plugins','surfcore','lib')
++    fs.mkdirSync(dir,{recursive:true})
++    fs.writeFileSync(path.join(dir,'package.json'),'{"type":"module"}')
++    fs.writeFileSync(path.join(dir,'whale-memory.js'),source)
++    return home
++  }
++  const noApi=createModule('no-api','export const revision=1')
++  assert.deepEqual(await sharedMemoryStatus(noApi,binding),{...expected,reason:'api-unavailable'})
++  const failure=createModule('failure','export function sharedView(){throw Error("PRIVATE-CANARY")}')
++  assert.deepEqual(await sharedMemoryStatus(failure,binding),{...expected,reason:'view-unavailable'})
++  const ready=createModule('ready','export function sharedView(){return {persona:"角色",memory:"共享事实"}}')
++  assert.deepEqual(await sharedMemoryStatus(ready,binding),{enabled:true,ready:true,personaChars:2,memoryChars:4})
++})
+ test('running jobs, pending work, model overrides, missing host and concurrent activation defer rotation',async()=>{
+   for(const edit of [
+     h=>h.services.agents.get=()=>({status:'running'}),
+@@ -36,7 +88,7 @@ test('running jobs, pending work, model overrides, missing host and concurrent a
+     h=>h.summary.values.userQuestions={active:[{}]},
+     h=>h.summary.values.modelSelection.next.model='different',
+     h=>delete h.services.jobs,
+-    h=>{h.services.sessions.get=()=>undefined;h.services.sessionProjectionCache.coldSnapshot=async()=>{h.services.sessions.get=()=>({});return h.summary}},
++    h=>{h.services.sessions.get=()=>undefined;h.services.sessionQuery.observeSession=async id=>{h.services.sessions.get=()=>({});return {header:{id},projections:h.summary,[Symbol.dispose](){}}}},
+   ]) {const h=host();edit(h);assert.notEqual((await inspect(h)).reason,'eligible')}
+ })
+ function fixture(t) {

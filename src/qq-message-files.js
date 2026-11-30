@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { safeFetchFileBuffer } from './safe-fetch.js';
+import { prepareQqVisionImage } from './qq-gif-preview.js';
 
 // Only the main document XML is read. Never extract zip paths to disk or follow relationships.
 const wordReader = `import sys, io, zipfile
@@ -23,7 +24,7 @@ function extractText(exe, args, bytes) {
   });
 }
 
-export async function readQqMessageFiles({bot,kind,peer,messageId,maxCount,maxBytes,acceptImage,imagesEnabled,download = safeFetchFileBuffer}) {
+export async function readQqMessageFiles({bot,kind,peer,messageId,maxCount,maxBytes,maxPixels,acceptImage,imagesEnabled,download = safeFetchFileBuffer}) {
   const raw = await bot.getMessage(Number(messageId));
   const group = raw?.group_id ?? raw?.groupId;
   const sender = raw?.user_id ?? raw?.userId ?? raw?.sender?.user_id;
@@ -54,8 +55,12 @@ export async function readQqMessageFiles({bot,kind,peer,messageId,maxCount,maxBy
       if (image) {
         const valid = acceptImage(buffer);
         if (!valid) throw Error('invalid image');
-        file.mimeType = valid.mimeType;
-        file.data = buffer.toString('base64');
+        const preview = await prepareQqVisionImage({...valid,buffer}, maxPixels);
+        if (preview.text) file.note = preview.text;
+        if (preview.buffer) {
+          file.mimeType = preview.mimeType;
+          file.data = preview.buffer.toString('base64');
+        }
       } else {
         let text;
         if (ext === 'pdf') {

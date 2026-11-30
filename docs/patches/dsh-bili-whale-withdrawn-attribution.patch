@@ -1,0 +1,48 @@
+diff --git a/tools/commands/comment-digest.mjs b/tools/commands/comment-digest.mjs
+index 5a80445..4f013ce 100644
+--- a/tools/commands/comment-digest.mjs
++++ b/tools/commands/comment-digest.mjs
+@@ -113,2 +113,3 @@ for (const x of all) {
+     ...(showContext && real.selfCorrection ? { selfCorrection:true } : {}),
++    ...(showContext && real.withdrawnScope ? { withdrawnScope:real.withdrawnScope } : {}),
+     id: x.id, kind: x.kind, who: x.who, mid: String(x.mid ?? ''),
+@@ -129,3 +130,7 @@ for (const x of all) {
+     say(`    正文出处：${real.provenance}${real.exact ? '' : '，未核实楼层'}`)
+-    if (parent) {
++    if (real.withdrawnScope) {
++      const scope = /^(?:出处|作者)$/u.test(real.withdrawnScope) ? `有关${real.withdrawnScope}的说法` : `${real.withdrawnScope}的归属`
++      say(`    同一人已撤回${scope}（楼层核实）`)
++      if (parent?.text) say(`    同一人的其他上文：${parent.text}`)
++    } else if (parent) {
+       const label = real.selfCorrection ? '同一人正在更正上文（楼层核实，以下是旧说法）' :
+diff --git a/tools/lib/msgfeed.mjs b/tools/lib/msgfeed.mjs
+index 4eeb613..b5f884b 100644
+--- a/tools/lib/msgfeed.mjs
++++ b/tools/lib/msgfeed.mjs
+@@ -161,3 +161,3 @@ export async function resolveLatestReply({
+   }
+-  let selfCorrection = false
++  let correction = null
+   if (parent && author(parent) === sender) {
+@@ -165,5 +165,12 @@ export async function resolveLatestReply({
+       const api = await sharedApi()
+-      selfCorrection = api.confirmedBiliSelfCorrection?.({ type, oid:subject }, anchor, parent) === true
++      const context = { type, oid:subject }
++      correction = typeof api.biliSelfCorrectionContext === 'function'
++        ? api.biliSelfCorrectionContext(context, anchor, parent)
++        : api.confirmedBiliSelfCorrection?.(context, anchor, parent) === true ? {} : null
+     } catch { /* The optional shared evidence integration does not block the inbox. */ }
+   }
++  const parentContext = excerpt(parent)
++  if (parentContext && correction?.withdrawnScope) parentContext.text = correction.text
++  const rootContext = correction?.withdrawnScope && parentContext?.rpid === replyId(rootReply)
++    ? parentContext : excerpt(rootReply)
+   return {
+@@ -171,4 +178,5 @@ export async function resolveLatestReply({
+     exact: true, thread, nested: source !== thread,
+-    parent: excerpt(parent), root: source !== thread ? excerpt(rootReply) : undefined,
+-    ...(selfCorrection ? { selfCorrection:true } : {}),
++    parent: parentContext, root: source !== thread ? rootContext : undefined,
++    ...(correction ? { selfCorrection:true } : {}),
++    ...(correction?.withdrawnScope ? { withdrawnScope:correction.withdrawnScope } : {}),
+   }

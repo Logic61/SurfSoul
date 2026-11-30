@@ -1,6 +1,6 @@
 // 「看懂视频」一条龙：封面 + 简介 + 官方字幕 + 弹幕热区 + 热评 + 画面抽帧，六路齐出。
 //
-// 用法: node debrief.mjs <BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames] [--substrip 每N秒] [--comments 8]
+// 用法: node debrief.mjs <BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames] [--substrip 每N秒] [--comments 8] [--no-history]
 // 产出: 终端摘要 + 封面图 + 字幕 TXT + 弹幕对齐表 + 九宫格/字幕带（后三者交给 read_image / 模型合成）
 //
 // 设计（2026-10-14，主人定义为「看懂视频」大模块）：
@@ -11,7 +11,7 @@
 //     热评           → "看完的人怎么看"（长文本、质量高）
 //     画面抽帧       → "长什么样"（界面/动作/梗；由模型看图补语义）
 //   最后一步（读图 + 合成结论）**必须由模型完成**，本脚本只负责把素材备齐、对齐、标好采样率与噪声。
-import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
+import { accountBili } from '../lib/state-paths.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -19,11 +19,12 @@ import zlib from 'node:zlib'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { config } from '../lib/config.mjs'
-import { appendWatch } from '../lib/watch-history.mjs'
+import { bindWatchHistory } from '../lib/watch-history.mjs'
+import { hasBiliFrameOutput } from '../lib/bili-experience.mjs'
 
 const argv = process.argv.slice(2)
 const bvid = argv.find((a) => !a.startsWith('--'))
-if (!bvid) { console.error('用法: node debrief.mjs <BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames]'); process.exit(2) }
+if (!bvid) { console.error('用法: node debrief.mjs <BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames] [--no-history]'); process.exit(2) }
 const opt = {}
 for (let i = 0; i < argv.length; i += 1) {
   if (!argv[i].startsWith('--')) continue
@@ -43,6 +44,7 @@ const BUCKET = Number(opt.bucket ?? 30)
 const TOP = Number(opt.top ?? 5)
 const GRID = String(opt.grid ?? '3x3')
 const NCOM = Number(opt.comments ?? 8)
+const watchHistory = bindWatchHistory()
 const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`
 
 // ── 防提示注入（2026-10-17 加，Kimi 评审指出：只靠 prompt 层不够）──────────
@@ -226,15 +228,22 @@ if (!opt['no-frames']) {
     // ⚠️ 必须用 fileURLToPath：用 URL.pathname 会把路径里的空格变成 %20（实测踩过）
     const watch = path.join(path.dirname(fileURLToPath(import.meta.url)), 'bili-watch.mjs')
     // 让 bili-watch 知道“这次由 debrief 统一记账”，避免同一次观看写两条历史。
-    const out = execFileSync(process.execPath, [watch, bvid, GRID], {
+    const watchArgs = [watch, bvid, GRID]
+    if (opt['no-history']) watchArgs.push('--no-history')
+    const out = execFileSync(process.execPath, watchArgs, {
       encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
-      env: { ...process.env, SURFCORE_WATCH_PARENT: 'debrief', SURFCORE_WATCH_SOURCE: 'debrief' },
+      env: { ...process.env, SURFCORE_WATCH_PARENT: 'debrief', SURFCORE_WATCH_SOURCE: 'debrief', SURFCORE_WATCH_ROLE: watchHistory.roleKey },
     })
-    for (const line of out.split('\n')) if (/^(SHEET|SUBS|实际画质|取帧方式)/.test(line)) console.log(line)
-    sheet = (out.split('\n').find((l) => l.startsWith('SHEET:')) || '').slice(6).trim() || null
+    const lines = out.split('\n')
+    const reported = (lines.find((line) => line.startsWith('SHEET:')) || '').slice(6).trim()
+    if (reported && hasBiliFrameOutput(reported)) sheet = reported
+    for (const line of lines) {
+      if (/^(SUBS|实际画质|取帧方式)/.test(line) || (sheet && line.startsWith('SHEET:'))) console.log(line)
+    }
+    if (!sheet) console.log('（抽帧未生成可用分镜，只保留资料）')
     watchRecord.frames = Boolean(sheet)
     watchRecord.sheet = sheet || ''
-    watchRecord.subs = (out.split('\n').find((l) => l.startsWith('SUBS:')) || '').slice(5).trim() || ''
+    watchRecord.subs = (lines.find((l) => l.startsWith('SUBS:')) || '').slice(5).trim()
   } catch (e) { console.log(`（抽帧失败：${String(e.message).slice(0, 200)}）`) }
 
   // ── ⑥b 字幕条拼图（--substrip [每N秒]）──────────────────────────────
@@ -278,10 +287,10 @@ if (opt.score) {
   console.log('  （填完写进日记：日期 + BV + 分数 + 一句理由）')
 }
 // ── 观看历史（2026-10-23 加）────────────────────────────────────────────
-// 设置页「观看历史」直接读这份 append-only JSONL；浅看/深看都记。
-// 失败不影响视频本身（appendWatch 内部吞错），history 坏了也不能让看视频失败。
+// 设置页「观看历史」直接读这份 append-only JSONL；查资料和取样复盘都记。
+// 观看历史的写入结果不影响已取得的视频素材。
 if (!opt['no-history']) {
-  const rec = appendWatch({
+  const rec = watchHistory.append({
     at: new Date().toISOString(),
     bvid,
     aid: String(aid),
@@ -290,14 +299,15 @@ if (!opt['no-history']) {
     upMid: d.owner?.mid ?? '',
     duration: dur,
     tname: d.tname ?? '',
-    mode: opt['no-frames'] ? 'meta' : 'full',
+    mode: watchRecord.frames ? 'full' : 'meta',
     frames: watchRecord.frames,
     source: 'debrief',
     sheet: watchRecord.sheet,
     subs: watchRecord.subs,
   })
-  if (rec.ok) console.log(`\n[观看历史] 已记一笔：${bvid}（${opt['no-frames'] ? '浅看' : '深看'}）`)
+  if (rec.ok) console.log(`\n[观看历史] 已记一笔：${bvid}（${watchRecord.frames ? '复盘素材（含抽帧）' : '查过资料'}）`)
+  else if (rec.reason === 'stale-role') console.log('\n[观看历史] 角色归属已变化或无法确认，跳过本次登记')
 }
 
 console.log('\n══════════ 下一步（交给模型）══════════')
-console.log('用 read_image 看封面与九宫格，再把上面五路合起来写成结论 —— 脚本只备素材，不作判断。')
+console.log('用 read_image 检查已生成的图片，结合取到的资料写结论。九宫格只覆盖抽取的画面。')

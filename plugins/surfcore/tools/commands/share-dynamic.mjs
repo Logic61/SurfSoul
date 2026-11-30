@@ -15,11 +15,12 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { config } from '../lib/config.mjs'
-import { biliState } from '../lib/state-paths.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 import { dynamicsGapMin } from '../lib/kinds.mjs'
 import { gate, record as recordQuota } from '../lib/quota-gate.mjs'
 import { assertOutboundIdentitySafe } from '../lib/outbound-guard.mjs'
 import { ownerOf, findVideoDynamic, createForward, verifyForward } from '../lib/forward.mjs'
+import { biliInteraction } from '../lib/interaction-feedback.mjs'
 import { readShareState, dynamicGapWait, mergeShareRecord } from '../lib/share-dynamic.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -74,7 +75,7 @@ if (reason.length < 8) {
 }
 
 // ── 和其它动态的 30 分钟间隔 ─────────────────────────────────────────────
-const stateFile = biliState('daily-dynamic.json')
+const stateFile = biliWrite.state('daily-dynamic.json')
 const gapMin = dynamicsGapMin(cfg)
 const gap = dynamicGapWait(readShareState(stateFile), gapMin, Date.now())
 if (!gap.ok) {
@@ -126,6 +127,7 @@ try {
   process.exit(9)
 }
 let dynId = ''
+const interaction = biliInteraction({ role: biliWrite.role, acceptedPublication: true })
 try {
   if (avDyn) {
     const r = await createForward(avDyn.id, finalText)
@@ -138,6 +140,7 @@ try {
       avDyn = null
     } else {
       dynId = r.id
+      interaction.published({code:0,id:dynId,subject:dynId,type:'dynamic',text:finalText,medium:'post'})
       console.log(`  ✓ 已转发视频卡片 → 新动态 ${dynId}`)
       try {
         const v = await verifyForward(dynId, bvid)
@@ -148,7 +151,7 @@ try {
   if (!dynId) {
     const dynamic = path.join(HERE, 'dynamic.mjs')
     const out = execFileSync(process.execPath, [dynamic, 'post', '--text', `${text}\nhttps://www.bilibili.com/video/${bvid}/`, '--go'], {
-      encoding: 'utf8', timeout: 180_000, windowsHide: true,
+      encoding: 'utf8', timeout: 180_000, windowsHide: true, env: biliWrite.childEnv,
     })
     process.stdout.write(out)
     dynId = (out.match(/dyn_id[=: ]+(\d+)/i) ?? out.match(/dynId[=: ]+(\d+)/i) ?? [])[1] ?? ''
@@ -181,7 +184,7 @@ recordQuota({ type: 'comment', target: `BV:${bvid}`, note: `动态分享 ${final
 try {
   const notify = path.join(HERE, 'notify.mjs')
   execFileSync(process.execPath, [notify, `【分享型·动态】${cardLabel}\n${finalText.slice(0, 120)}\nhttps://t.bilibili.com/${dynId}`, '--title', '分享型·动态'], {
-    encoding: 'utf8', timeout: 60_000, windowsHide: true,
+    encoding: 'utf8', timeout: 60_000, windowsHide: true, env: biliWrite.childEnv,
   })
 } catch (e) {
   console.log(`  （报备失败，不影响动态：${String(e?.message ?? e).slice(0, 80)}）`)

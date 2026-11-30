@@ -1,0 +1,262 @@
+diff --git a/tests/msgfeed-exact.test.mjs b/tests/msgfeed-exact.test.mjs
+index 6fd9f0e..47339c7 100644
+--- a/tests/msgfeed-exact.test.mjs
++++ b/tests/msgfeed-exact.test.mjs
+@@ -78,3 +78,29 @@ test('issue 39: rejected target stops preflight; exact ID and type preserved; no
+  assert.equal(requests[1].url.searchParams.get('oid'),'1262823889456594949')
+  assert.equal(requests[1].url.searchParams.get('type'),'17');assert.ok(requests.every(r=>r.method==='GET'))
+ })
++
++test('picture counts follow verified context and do not create an additional read', async () => {
++  const pictures=[{img_src:'//i0.hdslb.com/source.png'}]
++  const root={rpid:80,oid:42,type:1,ctime:1,content:{message:'root',pictures}}
++  const parent={rpid:81,root:80,oid:42,type:1,ctime:2,content:{message:'parent',pictures}}
++  const incoming={rpid:82,root:80,parent:81,oid:42,type:1,mid:222,ctime:3,content:{message:'incoming',pictures}}
++  const context={business:1,oid:'42',root:'80',mid:'222',sourceRpid:'82',targetId:'81',headers:{},reportConflict:true}
++  let requests=0
++  const read = async (previous, focus = incoming) => {
++    globalThis.fetch=async()=>{requests++;return Response.json({code:0,data:{root,replies:[previous,focus]}})}
++    const before=requests
++    const value=await resolveLatestReply(context)
++    assert.equal(requests,before+1)
++    return value
++  }
++  assert.deepEqual((await read(parent)).pictures,{source:1,parent:1,root:1})
++  for (const invalid of [{...parent,oid:43},{...parent,ctime:4},{...parent,type:17}]) {
++    const row=await read(invalid)
++    assert.equal(row.parent,undefined)
++    assert.deepEqual(row.pictures,{source:1,parent:0,root:1})
++  }
++  const legacy=await read(parent,{...incoming,oid:undefined,type:undefined})
++  assert.equal(legacy.text,'incoming')
++  assert.equal(legacy.pictures,undefined)
++  assert.deepEqual(await read(parent,{...incoming,oid:43}),{conflict:true})
++})
+diff --git a/tools/bili.mjs b/tools/bili.mjs
+index 1afa191..196e44a 100644
+--- a/tools/bili.mjs
++++ b/tools/bili.mjs
+@@ -19,6 +19,7 @@ const map = {
+   watch: ['verify/watch-replies.mjs', '盯一条评论的楼中楼等新回复：--aid --root --bvid [--uid 只认某人] [--minutes]'],
+   'comment-await': ['commands/comment-await.mjs', '评论版"叫我起床"：廉价进程守「回复我的」，命中即退出叫醒 agent（0 token）：--minutes --interval [--only-owner]'],
+   'comment-digest': ['commands/comment-digest.mjs', '今天谁找过人家（回复+@ 两个收件箱汇总，只读）：--hours 24 --pages 2 [--only-unread]'],
++  'comment-picture': ['commands/comment-picture.mjs', '读取指定来信所在楼层的一张附图：--type --oid --root --rpid --from <source|parent|root> [--index 1]'],
+   recon: ['verify/dryrun.mjs', '发评论前的侦查：BV→aid + 评论区状态 + WBI 材料'],
+   video: ['commands/video-content.mjs', '不点开视频也能还原它讲什么（读文字：简介/字幕/弹幕/评论）'],
+   memory: ['commands/memory.mjs', '显示本角色跨平台记忆工具的用法'],
+diff --git a/tools/commands/comment-digest.mjs b/tools/commands/comment-digest.mjs
+index 60f76c3..fec9c35 100644
+--- a/tools/commands/comment-digest.mjs
++++ b/tools/commands/comment-digest.mjs
+@@ -14,6 +14,7 @@
+ //     --raw          不核实正文，直接用收件箱字段（快，但可能不准）
+ //     --thread-context   附最近四条回复的短楼层语境，不增加监听轮询的调用
+ import fs from 'node:fs'
++import { formatCommentPictureNotice } from '../lib/bili-comment-picture.mjs'
+ import { config } from '../lib/config.mjs'
+ import path from 'node:path'
+ import { fileURLToPath } from 'node:url'
+@@ -120,6 +121,7 @@ for (const x of all) {
+     oid: x.oid, root: thread, business: x.business, uri: x.uri,
+     ...(THREAD_CONTEXT && replyTarget ? { replyTarget } : {}),
+     ...(showContext ? { provenance: real.provenance, verified: Boolean(real.exact), parent, threadRoot: root } : {}),
++    ...(showContext && real.pictures ? {pictures:real.pictures} : {}),
+     ...(subtitleLookup ? { subtitleLookup } : {}),
+   })
+   say(`· ${hhmm(real.ctime || x.t)} [${tag}] ${x.who}`)
+@@ -141,6 +143,7 @@ for (const x of all) {
+     }
+     else if (real.nested) say('    上一条：未读到')
+     if (root && root.rpid !== parent?.rpid) say(`    本楼根（B站楼层 API · rpid ${root.rpid} · ${root.who || '作者名缺失'}）：${root.text}`)
++    for (const line of formatCommentPictureNotice(real.pictures,{type:x.business,oid:x.oid,root:thread,rpid:real.rpid})) say('    '+line)
+     if (subtitleLookup) {
+       // The quote stays in data below rather than being spliced into a shell command.
+       const selectors = `${subtitleLookup.quote === undefined ? '' : ' --quote <引文参数>'}${subtitleLookup.at === undefined ? '' : ` --at ${subtitleLookup.at}`}`
+diff --git a/tools/commands/comment-picture.mjs b/tools/commands/comment-picture.mjs
+new file mode 100644
+index 0000000..8417e34
+--- /dev/null
++++ b/tools/commands/comment-picture.mjs
+@@ -0,0 +1,17 @@
++import { parseArgs } from 'node:util'
++import { pictureQuery, readCommentPicture } from '../lib/bili-comment-picture.mjs'
++
++const help = 'comment-picture --type <1|11|17> --oid <id> --root <id> --rpid <来信号> --from <source|parent|root> [--index 1]'
++const args = process.argv.slice(2)
++if (args.length === 1 && ['-h','--help'].includes(args[0])) { console.log(help); process.exit(0) }
++let query
++try {
++  const options = Object.fromEntries(['type','oid','root','rpid','from','index'].map(key => [key,{type:'string'}]))
++  query = pictureQuery(parseArgs({args,options}).values)
++} catch { /* Invalid command arguments. */ }
++if (!query) { console.error(help); process.exit(2) }
++const data = await readCommentPicture(query)
++console.log(JSON.stringify(data.status === 'downloaded'
++  ? {...data, 下一步:'交给 read_image。回复时把可辨画面与别人报告的内容分开。'}
++  : data))
++if (data.status !== 'downloaded') process.exitCode = 4
+diff --git a/tools/lib/bili-comment-picture.mjs b/tools/lib/bili-comment-picture.mjs
+new file mode 100644
+index 0000000..c31f2da
+--- /dev/null
++++ b/tools/lib/bili-comment-picture.mjs
+@@ -0,0 +1,129 @@
++import fs from 'node:fs/promises'
++import os from 'node:os'
++import path from 'node:path'
++import { guardedFetch as fetch } from './traffic.mjs'
++
++const api = 'https://api.bilibili.com/x/v2/reply/reply'
++const headers = { 'user-agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
++  referer:'https://www.bilibili.com/' }
++const scopes = ['source','parent','root']
++const maxBytes = 5 * 1024 * 1024
++const id = value => (typeof value === 'string' || Number.isSafeInteger(value)) &&
++  /^[1-9]\d{0,21}$/u.test(String(value)) ? String(value) : ''
++const field = (row, key) => id(row?.[key + '_str']) || id(row?.[key])
++
++export function pictureQuery({ type, oid, root, rpid, from, index = '1' }) {
++  if (!['1','11','17'].includes(type) || ![oid,root,rpid].every(id) ||
++      !scopes.includes(from) || !/^[1-9]$/u.test(index)) return null
++  return { type:Number(type), oid:id(oid), root:id(root), rpid:id(rpid), from, index:Number(index) }
++}
++
++function imageUrl(picture) {
++  const source = picture?.img_src || picture?.imgSrc
++  if (typeof source !== 'string' || !/^(?:https?:)?\/\//u.test(source)) return null
++  try {
++    const url = new URL(source, 'https://www.bilibili.com/')
++    if (!/^i\d+\.hdslb\.com$/u.test(url.hostname) || url.port || url.username || url.password) return null
++    url.protocol = 'https:'
++    url.hash = ''
++    return url
++  } catch { return null }
++}
++
++export function commentPictureUrls(row) {
++  const entries = row?.content?.pictures
++  return Array.isArray(entries) ? entries.map(imageUrl).filter(Boolean) : []
++}
++
++export function eligiblePictureRow(row, {type,oid}) {
++  return field(row,'oid') === oid && Number(row?.type) === type &&
++    Number.isSafeInteger(row.ctime) && row.ctime > 0
++}
++
++export function formatCommentPictureNotice(pictures, coordinates) {
++  const locations = [['source','来信'], ['parent','直接父评'], ['root','主楼']]
++    .filter(([scope]) => pictures?.[scope] > 0)
++  if (!locations.length) return []
++  const labels = locations.map(([scope,label]) => `${label} ${pictures[scope]} 张`)
++  const lines = [`附图（楼层核实）：${labels.join('，')}。`]
++  if (coordinates) {
++    const {type,oid,root,rpid} = coordinates
++    const roles = locations.map(([scope,label]) => `${label} ${scope}`).join('、')
++    const sample = locations[0][0]
++    lines.push(`附图状态：尚未读图。需要核实画面时先选择楼层（${roles}）。命令示例：comment-picture --type ${type} --oid ${oid} --root ${root} --rpid ${rpid} --from ${sample}。取得文件后用 read_image。评论转述和可辨画面分开说。`)
++  }
++  return lines
++}
++
++async function resolveThreadPicture(query, fetch, signal) {
++  const { type, oid, root, rpid, from, index } = query
++  const rows = new Map()
++  const matches = row => eligiblePictureRow(row,query)
++  for (let page = 1; page <= 6; page++) {
++    const params = new URLSearchParams({ type, oid, root, pn:String(page), ps:'20' })
++    const res = await fetch(api+'?'+params, { headers, signal, redirect:'error' })
++    if (!res.ok) return { status:'thread-unavailable' }
++    const json = JSON.parse(await res.text(), (key,value,context) => {
++      const raw = context?.source
++      return ['oid','rpid','root','parent'].includes(key) && typeof value === 'number' &&
++        !Number.isSafeInteger(value) && id(raw) ? raw : value
++    })
++    if (json.code !== 0) return { status:'thread-unavailable' }
++    const head = json.data?.root
++    if (matches(head) && field(head,'rpid') === root) rows.set(root,head)
++    const replies = Array.isArray(json.data?.replies) ? json.data.replies : []
++    for (const row of replies) {
++      const rowId = field(row,'rpid')
++      if (rowId && rowId !== root && matches(row) && field(row,'root') === root) rows.set(rowId,row)
++    }
++    const incoming = rows.get(rpid)
++    const parentId = field(incoming,'parent')
++    const selectedId = from === 'source' ? rpid : from === 'parent' ? parentId : root
++    if (rows.has(root) && incoming && rpid === root && from === 'parent') return { status:'no-parent' }
++    const selected = rows.get(selectedId)
++    if (rows.has(root) && incoming && selected && (from !== 'parent' || selectedId !== rpid)) {
++      if (selected.ctime > incoming.ctime) return { status:'unverified' }
++      const url = commentPictureUrls(selected)[index-1]
++      return url ? { url, comment:selectedId } : { status:'no-picture' }
++    }
++    if (replies.length < 20) break
++  }
++  return { status:'unverified' }
++}
++
++function fileExtension(bytes) {
++  if (bytes.subarray(0,3).toString('hex') === 'ffd8ff') return 'jpg'
++  if (bytes.subarray(0,8).toString('hex') === '89504e470d0a1a0a') return 'png'
++  if (bytes.length >= 12 && bytes.toString('ascii',0,4) === 'RIFF' && bytes.toString('ascii',8,12) === 'WEBP') return 'webp'
++  return ''
++}
++
++export async function readCommentPicture(query, { fetch:request = fetch, tempDir = os.tmpdir() } = {}) {
++  try {
++    const signal = AbortSignal.timeout(9000)
++    const { status, url, comment } = await resolveThreadPicture(query,request,signal)
++    if (status) return { status }
++    const res = await request(url, { headers, signal, redirect:'error' })
++    if (!res.ok || !res.body) return { status:'image-unavailable' }
++    if (Number(res.headers.get('content-length')) > maxBytes) {
++      await res.body.cancel()
++      return { status:'image-too-large' }
++    }
++    const chunks = []
++    let size = 0
++    for await (const chunk of res.body) {
++      size += chunk.byteLength
++      if (size > maxBytes) return { status:'image-too-large' }
++      chunks.push(chunk)
++    }
++    const bytes = Buffer.concat(chunks)
++    const extension = fileExtension(bytes)
++    if (!extension) return { status:'image-unavailable' }
++    const dir = await fs.mkdtemp(path.join(tempDir,'bili-comment-picture-'))
++    const file = path.join(dir,'attachment.'+extension)
++    await fs.writeFile(file,bytes,{flag:'wx', mode:0o600})
++    return { status:'downloaded', kind:'comment-picture', ...query, comment, file }
++  } catch {
++    return { status:'unavailable' }
++  }
++}
+diff --git a/tools/lib/msgfeed.mjs b/tools/lib/msgfeed.mjs
+index cff2bed..f672a19 100644
+--- a/tools/lib/msgfeed.mjs
++++ b/tools/lib/msgfeed.mjs
+@@ -1,5 +1,6 @@
+ import { sharedApi } from '../../lib/shared-memory.js'
+ import { exactJson } from './json-exact.mjs'
++import { commentPictureUrls, eligiblePictureRow } from './bili-comment-picture.mjs'
+ import { guardedFetch as fetch } from './traffic.mjs'
+ import { beginInteraction } from '../../lib/shared-memory.js'
+ // lib/msgfeed.mjs —— B 站两个"收件箱"的共用读法（回复我的 / @我的）
+@@ -187,10 +188,18 @@ export async function resolveLatestReply({
+   if (parentContext && correction?.withdrawnScope) parentContext.text = correction.text
+   const rootContext = correction?.withdrawnScope && parentContext?.rpid === replyId(rootReply)
+     ? parentContext : excerpt(rootReply)
++  const pictureSubject = {type,oid:subject}
++  const countPictures = row => eligiblePictureRow(row,pictureSubject) ? commentPictureUrls(row).length : 0
++  const pictures = eligiblePictureRow(anchor,pictureSubject) && {
++    source:countPictures(anchor),
++    parent:countPictures(parent),
++    root:nested && replyId(parent) !== thread ? countPictures(rootReply) : 0,
++  }
+   return {
+     rpid: source, text: String(anchor.content?.message ?? ''), ctime: Number(anchor.ctime ?? 0),
+     exact: true, thread, nested,
+     parent: parentContext, root: nested ? rootContext : undefined,
++    ...(pictures && Object.values(pictures).some(Boolean) ? {pictures} : {}),
+     ...(correction ? { selfCorrection:true } : {}),
+     ...(correction?.withdrawnScope ? { withdrawnScope:correction.withdrawnScope } : {}),
+   }

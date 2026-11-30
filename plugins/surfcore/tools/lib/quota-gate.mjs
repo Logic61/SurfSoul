@@ -6,12 +6,13 @@
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { biliWrite } from './write-role.mjs'
 
 const QUOTA = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'commands', 'quota.mjs')
 
 function run(args) {
   try {
-    return { code: 0, out: execFileSync(process.execPath, [QUOTA, ...args], { encoding: 'utf8' }).trim() }
+    return { code: 0, out: execFileSync(process.execPath, [QUOTA, ...args], { encoding: 'utf8', env: biliWrite.childEnv }).trim() }
   } catch (e) {
     return { code: e.status ?? 1, out: String(e.stdout ?? e.message).trim() }
   }

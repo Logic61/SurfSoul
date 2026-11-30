@@ -33,10 +33,27 @@ import { StringDecoder } from 'node:string_decoder';
 import path from 'node:path';
 // `?rev=` 和插件 lib 的引用保持同一取值：插件热重载时，只有 specifier 变了才会
 // 重新求值；本模块 import 的叙事层也必须挂同一个 rev，否则「引擎新、叙事旧」。
-import { coveredRecordIds, formatEpisodeLine, formatEpisodeTitleLine, loadNarrative, splitEpisodesForPrompt, resolveNarrativePath, saveNarrative, memoryNarrativeSummary } from './memcard-narrative.js?rev=memfix-26a980c2b3';
+import { coveredRecordIds, formatEpisodeLine, formatEpisodeTitleLine, loadNarrative, selectEpisodesForPrompt,
+  splitEpisodesForPrompt, resolveNarrativePath, saveNarrative, memoryNarrativeSummary } from './memcard-narrative.js?rev=memfix-1f4f73aa7b';
 // 场合作用域的标记字面量只维护一份（src/scene-scope.js）。渲染侧把标记写进行首，
 // 桥接注入时按当前场合整行过滤；这里用常量而不是再抄一遍字符串，避免两边漂移。
 import { AUDIENCE_GROUP_ONLY_TAG, AUDIENCE_PRIVATE_ONLY_TAG } from './scene-scope.js';
+
+import { applyRecallFeedback } from './role-growth.js';
+import { BILI_FRAME_SAMPLE_LABEL, SAMPLED_BILI_REVIEW_LABEL, biliEntryExcerpt, biliMemoryCardPresentation,
+  generatedBiliVideoLabel, normalizeLegacyBiliVideoLabel, quoteBiliExcerpt, setGeneratedBiliVideoLabel,
+  videoRecordLabel } from './bili-memory-evidence.js';
+import { confirmedQqReplyTarget, hasRestrictedMemorySource, localOnlyMemory, memoryRecordSourceIds, memoryReplyForPrompt, memorySourceFileRevision, narrativeInputsAllowed,
+  memorySourceOwnerAllowed, restrictedMemorySourceRefs, retainMemorySourceRestrictions } from './memory-source-policy.js';
+import { findArchivedRecords, findEffectiveMemorySources, withFullArchiveMutation } from './memory-source-index.js';
+import { qqMemoryWithdrawalSnapshot } from './qq-memory-withdrawals.js';
+import { memoryExportsComplete, memoryExportStateFile, setMemoryExportState, writeTextAtomic } from './memory-card-exports.js';
+import { boundPetStatement, findPetMemoryReplyOwner } from './pet-memory-provenance.js';
+import { narrativeSourceVersion } from './memory-narrative-source.js';
+import { biliFrameReceiptVideo, biliFrameSourceId, missingBiliFrameInboxLines } from './bili-frame-receipts.js';
+
+export { localOnlyMemory };
+export { setMemoryExportState };
 
 export const MEMORY_CARD_VERSION = 1;
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -50,6 +67,9 @@ export const MEMORY_CAPACITY_THRESHOLDS = Object.freeze([0.8, 0.9, 1.0]);
  * 只调 priority，避免以后加新分区时又把它挤下去。
  */
 const PROMPT_PROTECTED_SECTIONS = Object.freeze(new Set(['firstMet', 'anchors', 'pet', 'today']));
+const PROMPT_SOURCE_BOUNDARY = '按每条来源区分原话、资料和实际动作。';
+const PROMPT_FOOTER_BILI = '（'+PROMPT_SOURCE_BOUNDARY+'QQ 群、QQ 号和群昵称留在原场合。）';
+const PROMPT_FOOTER_CHAT = '（'+PROMPT_SOURCE_BOUNDARY+'「我回」是自己当时的答复。和主人的记忆最重要。）';
 
 /** 清晰度阶梯：只允许按这个顺序一格一格地变。 */
 export const CLARITY_ORDER = Object.freeze(['vivid', 'clear', 'fuzzy', 'trace', 'forgotten']);
@@ -295,6 +315,18 @@ export function redactForMemory(text, { scope = 'qq', maxChars = 600 } = {}) {
   return s.length > limit ? `${safeSlice(s, limit)}…` : s;
 }
 
+export function cloudMemoryText(row, maxChars=512) {
+  if (localOnlyMemory(row) || row.sensitive || !row.text || row.text.length>4000 || SENSITIVE_TOPIC_RE.test(row.text) ||
+      /仅(?:限)?(?:本机|本地)|不要上云|不得上云|local[-_ ]only|\[CQ:|合并转发|\[转发记录\]|(?:^|\n)>\s/u.test(row.text)) return '';
+  // Check the whole event before cutting an excerpt: a sensitive declaration
+  // or a masked credential in the omitted middle disqualifies the whole row.
+  const safe = redactForMemory(row.text, {scope:'shared', maxChars:4000});
+  if (/\[[^\]]*已隐藏\]|[A-Za-z]:[\\/]|\/(?:home|Users)\//u.test(safe)) return '';
+  if (safe.length<=maxChars) return safe;
+  const head=Math.floor((maxChars-1)*0.65),tail=maxChars-head-1;
+  return safe.slice(0,head).replace(/[\uD800-\uDBFF]$/u,'')+'…'+safe.slice(-tail).replace(/^[\uDC00-\uDFFF]/u,'');
+}
+
 /** 情绪浓度 0-24。越高越可能是「重要记忆」。 */
 export function detectEmotionScore(text) {
   const s = String(text ?? '');
@@ -393,6 +425,11 @@ export function normalizeCard(raw) {
       offset: Math.max(0, Number(cursor.offset)),
       size: Math.max(0, Number(cursor.size) || 0),
       rotatedAt: Math.max(0, Number(cursor.rotatedAt) || 0),
+      ...(typeof cursor.fileId === 'string' ? { fileId: cursor.fileId } : {}),
+      ...(cursor.segments && typeof cursor.segments === 'object' ? {
+        segments: Object.fromEntries(Object.entries(cursor.segments).filter(([id, offset]) =>
+          /^[0-9]+:[0-9]+:[0-9]+$/.test(id) && Number.isSafeInteger(offset) && offset >= 0)),
+      } : {}),
     }
     : null;
   card.meta.firstMetRecordIds = asArray(card.meta.firstMetRecordIds).map(String).filter(Boolean).slice(0, 20);
@@ -401,6 +438,7 @@ export function normalizeCard(raw) {
     const rec = normalizeRecord(item);
     if (rec) card.records.push(rec);
   }
+  retainMemorySourceRestrictions(card);
   if (card.records.length > 2000) {
     // 超大手写/迁移卡：先保 pinned（最早的事、主人锚点），再留最近的部分。
     const pinned = card.records.filter((record) => record.pinned);
@@ -424,28 +462,33 @@ function normalizeAudience(value) {
 function normalizeEvidence(value) {
   const raw = asObject(value);
   const out = {};
-  for (const key of ['messageId', 'messageSeq', 'at', 'conversationKey', 'senderId', 'platform']) {
+  for (const key of ['messageId', 'messageSeq', 'at', 'conversationKey', 'senderId', 'platform', 'reason']) {
     const v = String(raw[key] ?? '').trim();
     if (v) out[key] = v.slice(0, 80);
   }
+  const target = raw.platform === 'qq' && raw.reason === 'sent-reply' ? confirmedQqReplyTarget(raw.messageId, raw.replyToMessageId) : '';
+  if (target) out.replyToMessageId = target;
   return Object.keys(out).length ? out : null;
 }
 
-function normalizeRecord(item) {
+function normalizeRecord(item, {textLimit = 1200} = {}) {
   const raw = asObject(item);
-  const text = String(raw.text ?? '').trim();
-  const title = String(raw.title ?? '').trim();
-  if (!text && !title) return null;
+  const record = {text:String(raw.text ?? '').trim(),title:String(raw.title ?? '').trim()};
+  if (!record.text && !record.title) return null;
   const createdAt = timeOf(raw.createdAt, Date.now());
+  const id = String(raw.id ?? `mem_${hash(`${createdAt}|${record.title}|${record.text}`)}`);
+  // Old generated cards had no indication that a review produced any frames.
+  normalizeLegacyBiliVideoLabel(raw, record);
+  const {text,title} = record;
   return {
-    id: String(raw.id ?? `mem_${hash(`${createdAt}|${title}|${text}`)}`),
+    id,
     source: String(raw.source ?? 'system'),
     sourceId: String(raw.sourceId ?? ''),
     platform: ['qq', 'bili', 'shared', 'pet'].includes(raw.platform) ? raw.platform : (SOURCE_PLATFORM[raw.source] ?? 'shared'),
     scope: ['qq', 'bili', 'shared', 'pet'].includes(raw.scope) ? raw.scope : 'qq',
     kind: String(raw.kind ?? 'event'),
     title: short(title, 80),
-    text: safeSlice(String(text), 1200),
+    text: safeSlice(text, textLimit),
     detail: safeSlice(String(raw.detail ?? ''), 600),
     tags: asArray(raw.tags).map(String).slice(0, 12),
     importance: clampInt(raw.importance, 20, 1, 100),
@@ -458,13 +501,16 @@ function normalizeRecord(item) {
     lastSeenAt: iso(timeOf(raw.lastSeenAt, createdAt)),
     decaySteps: clampInt(raw.decaySteps, 0, 0, 999),
     recallCount: clampInt(raw.recallCount, 0, 0, 999),
+    ...(raw.useCounts && typeof raw.useCounts === 'object' ? {useCounts:Object.fromEntries(
+      ['quoted','retrieved','verified'].filter(k => Number.isSafeInteger(raw.useCounts[k]) && raw.useCounts[k] >= 0).map(k => [k,raw.useCounts[k]]))} : {}),
     speaker: short(String(raw.speaker ?? ''), 40),
     groupId: String(raw.groupId ?? ''),
     private: raw.private === true,
     manual: raw.manual === true,
     sensitive: raw.sensitive === true,
+    ...(localOnlyMemory(raw) ? {localOnly:true} : {}),
     fullArchivedAt: String(raw.fullArchivedAt ?? ''),
-    // QQ 对话另一侧：主人记录里存“她是怎么回的”；self 记录表示这条是她自己说的。
+    // 旧 QQ 卡和桌宠记录可能另有附带答复。新 QQ 发言单独保存原始出处。
     botReply: safeSlice(String(raw.botReply ?? ''), 600),
     isSelf: raw.isSelf === true,
     conversationKey: String(raw.conversationKey ?? ''),
@@ -761,7 +807,9 @@ export function createEmptyFullStats(now = Date.now()) {
     records: 0,
     chars: 0,
     bytes: 0,
-    counts: { owner: 0, bili: 0, qq: 0, other: 0 },
+    archiveFileId: '',
+    archiveMtimeMs: null,
+    counts: { owner: 0, bili: 0, qq: 0, pet: 0, other: 0 },
     lastArchiveAt: null,
     lastMigratedAt: null,
   };
@@ -782,6 +830,18 @@ export function loadFullStats(paths) {
 
 function writeFullStats(paths, stats) {
   writeTextAtomic(paths.fullStats, `${JSON.stringify(stats, null, 2)}\n`);
+}
+
+const archiveFileId = stat => `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+
+function currentFullStats(stats, stat) {
+  if (!stats || !stat?.isFile() || stats.archiveFileId !== archiveFileId(stat) ||
+      stats.bytes !== stat.size || stats.archiveMtimeMs !== stat.mtimeMs ||
+      !Number.isSafeInteger(stats.records) || stats.records < 0 ||
+      !Number.isSafeInteger(stats.chars) || stats.chars < 0) return false;
+  const counts = Object.values(stats.counts);
+  return counts.every(n => Number.isSafeInteger(n) && n >= 0) &&
+    counts.reduce((sum,n) => sum+n, 0) === stats.records;
 }
 
 function fullSectionOf(record) {
@@ -806,75 +866,67 @@ function archivedLine(record, now) {
   return JSON.stringify(archived);
 }
 
-function statsFromJsonl(paths, now = Date.now()) {
+function statsFromJsonl(paths, now = Date.now(), {strict = false} = {}) {
   const stats = createEmptyFullStats(now);
-  // 2026-10-30（P2-9）：stats 丢失/损坏时，旧实现把整份 JSONL 读进内存再 split；
-  // 10GB 档案会直接打爆宿主。改为按 4MB 块流式读、只保留未结束的最后一行。
   let fd;
-  try { fd = fs.openSync(paths.fullJsonl, 'r'); } catch { return stats; }
-  const chunk = Buffer.alloc(4 * 1024 * 1024);
-  let carry = '';
   try {
+    fd = fs.openSync(paths.fullJsonl, 'r');
+    const stamp = fs.fstatSync(fd);
+    const chunk = Buffer.alloc(1024 * 1024);
+    const decoder = new StringDecoder('utf8');
+    let carry = '';
+    function count(line) {
+      if (!line.trim()) return;
+      let record;
+      try { record = JSON.parse(line); } catch { return; }
+      if (!record || typeof record !== 'object' || !(record.text || record.title)) return;
+      stats.records += 1;
+      stats.chars += String(record.text ?? '').length;
+      stats.counts[fullSectionOf(record)] += 1;
+    }
     let bytesRead = 0;
     while ((bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
-      const text = carry + chunk.toString('utf8', 0, bytesRead);
-      const lines = text.split('\n');
+      const lines = (carry + decoder.write(chunk.subarray(0,bytesRead))).split('\n');
       carry = lines.pop() ?? '';
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        stats.records += 1;
-        try {
-          const record = JSON.parse(line);
-          stats.chars += String(record.text ?? '').length;
-          const section = fullSectionOf(record);
-          stats.counts[section] = (stats.counts[section] ?? 0) + 1;
-        } catch {}
-      }
+      for (const line of lines) count(line);
     }
-    if (carry.trim()) {
-      stats.records += 1;
-      try {
-        const record = JSON.parse(carry);
-        stats.chars += String(record.text ?? '').length;
-        const section = fullSectionOf(record);
-        stats.counts[section] = (stats.counts[section] ?? 0) + 1;
-      } catch {}
-    }
-    try { stats.bytes = fs.statSync(paths.fullJsonl).size; } catch {}
-    stats.updatedAt = iso(now);
-  } catch {
-    // 读失败就返回已统计到的部分；调用方只用于展示，不会反向写坏档案。
+    count(carry + decoder.end());
+    const after = fs.fstatSync(fd);
+    if (after.size !== stamp.size || after.mtimeMs !== stamp.mtimeMs) throw Error('统计全量档时档案发生变化');
+    stats.bytes = stamp.size;
+    stats.archiveFileId = archiveFileId(stamp);
+    stats.archiveMtimeMs = stamp.mtimeMs;
+  } catch (error) {
+    if (strict) throw error;
   } finally {
-    try { fs.closeSync(fd); } catch {}
+    if (fd != null) fs.closeSync(fd);
   }
   return stats;
 }
 
-/** 首次使用/旧版升级：把 memory-card-full.json 迁移成 JSONL，并建立 stats。 */
-export function ensureFullArchive(paths, config = {}, now = Date.now()) {
-  fs.mkdirSync(paths.dir, { recursive: true });
-  let stats = loadFullStats(paths);
-  if (stats) {
-    try { stats.bytes = fs.statSync(paths.fullJsonl).size; } catch {}
-    return stats;
+// Repeated status reads of an unrepaired legacy stats file must not rescan its archive.
+const scannedFullStats = new Map();
+function fullStatsForStatus(paths, stat, now) {
+  const key = `${paths.fullJsonl}:${archiveFileId(stat)}:${stat.size}:${stat.mtimeMs}`;
+  const cached = scannedFullStats.get(key);
+  if (cached) return {...cached, counts:{...cached.counts}};
+  const stats = statsFromJsonl(paths, now);
+  if (currentFullStats(stats,stat)) {
+    if (scannedFullStats.size >= 4) scannedFullStats.delete(scannedFullStats.keys().next().value);
+    scannedFullStats.set(key, {...stats, counts:{...stats.counts}});
   }
+  return stats;
+}
+
+function ensureFullArchiveLocked(paths, now) {
   if (fs.existsSync(paths.fullJson) && !fs.existsSync(paths.fullJsonl)) {
-    let records = [];
-    try {
-      const raw = JSON.parse(fs.readFileSync(paths.fullJson, 'utf8'));
-      records = Array.isArray(raw) ? raw : asArray(raw?.records);
-    } catch {}
-    const lines = [];
-    for (const record of records) {
-      const line = archivedLine(record, now);
-      if (line) lines.push(line);
-    }
-    if (lines.length) {
-      fs.appendFileSync(paths.fullJsonl, `${lines.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
-    } else if (!fs.existsSync(paths.fullJsonl)) {
-      fs.writeFileSync(paths.fullJsonl, '', { encoding: 'utf8', mode: 0o600 });
-    }
-    stats = statsFromJsonl(paths, now);
+    const raw = JSON.parse(fs.readFileSync(paths.fullJson,'utf8'));
+    const records = Array.isArray(raw) ? raw : raw?.records;
+    if (!Array.isArray(records)) throw Error('旧全量卡缺少记忆列表');
+    const lines = records.map(record => archivedLine(record, now)).filter(Boolean);
+    setMemoryExportState(paths.fullMarkdown, false);
+    writeTextAtomic(paths.fullJsonl, lines.length ? `${lines.join('\n')}\n` : '');
+    const stats = statsFromJsonl(paths, now, {strict:true});
     stats.lastMigratedAt = iso(now);
     try {
       fs.renameSync(paths.fullJson, `${paths.fullJson}.legacy-${Date.now()}`);
@@ -882,14 +934,46 @@ export function ensureFullArchive(paths, config = {}, now = Date.now()) {
     writeFullStats(paths, stats);
     return stats;
   }
-  if (fs.existsSync(paths.fullJsonl)) {
-    stats = statsFromJsonl(paths, now);
-  } else {
-    stats = createEmptyFullStats(now);
-    try { fs.writeFileSync(paths.fullJsonl, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+  if (!fs.existsSync(paths.fullJsonl)) {
+    setMemoryExportState(paths.fullMarkdown, false);
+    fs.writeFileSync(paths.fullJsonl, '', { flag:'wx', mode:0o600 });
   }
+  const previous = loadFullStats(paths);
+  if (currentFullStats(previous, fs.statSync(paths.fullJsonl))) return previous;
+  const stats = statsFromJsonl(paths, now, {strict:true});
+  stats.createdAt = previous?.createdAt ?? stats.createdAt;
+  stats.lastArchiveAt = previous?.lastArchiveAt ?? null;
+  stats.lastMigratedAt = previous?.lastMigratedAt ?? null;
   writeFullStats(paths, stats);
   return stats;
+}
+
+/** 首次使用/旧版升级：把 memory-card-full.json 迁移成 JSONL，并建立 stats。 */
+export function ensureFullArchive(paths, config = {}, now = Date.now()) {
+  const prev = loadFullStats(paths);
+  if (currentFullStats(prev, fs.statSync(paths.fullJsonl, {throwIfNoEntry:false}))) return prev;
+  return withFullArchiveMutation(paths, () => ensureFullArchiveLocked(paths, now));
+}
+
+function appendFullLines(paths, stats, lines, now) {
+  let prefix = '';
+  if (stats.bytes) {
+    const fd = fs.openSync(paths.fullJsonl, 'r');
+    try {
+      const last = Buffer.alloc(1);
+      if (fs.readSync(fd,last,0,1,stats.bytes-1) !== 1) throw Error('写入前全量档发生变化');
+      if (last[0] !== 10) prefix = '\n';
+    } finally { fs.closeSync(fd); }
+  }
+  setMemoryExportState(paths.fullMarkdown, false);
+  fs.appendFileSync(paths.fullJsonl, `${prefix}${lines.join('\n')}\n`, { encoding:'utf8',mode:0o600,flush:true });
+  const stat = fs.statSync(paths.fullJsonl);
+  stats.bytes = stat.size;
+  stats.archiveFileId = archiveFileId(stat);
+  stats.archiveMtimeMs = stat.mtimeMs;
+  stats.updatedAt = iso(now);
+  stats.lastArchiveAt = stats.updatedAt;
+  writeFullStats(paths, stats);
 }
 
 /**
@@ -900,41 +984,39 @@ export function archiveDecayedToFull(paths, decayed, config = {}, now = Date.now
   if (!paths || !decayed) return 0;
   // 归档前先把「最初 / 初次相遇」标记算好，否则全量卡里的早期互动会缺这些字段。
   refreshInitialState(decayed);
-  const stats = ensureFullArchive(paths, config, now);
   const pending = asArray(decayed.records).filter((record) => record && record.id && !record.fullArchivedAt);
-  if (!pending.length) return 0;
-  const lines = [];
-  let chars = 0;
-  const counts = { owner: 0, bili: 0, qq: 0, other: 0 };
-  for (const record of pending) {
-    const line = archivedLine(record, now);
-    if (!line) continue;
-    lines.push(line);
-    chars += String(record.text ?? '').length;
-    counts[fullSectionOf(record)] += 1;
+  if (!pending.length) {
+    ensureFullArchive(paths, config, now);
+    return 0;
   }
-  if (lines.length) {
-    fs.appendFileSync(paths.fullJsonl, `${lines.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
-    stats.records += lines.length;
-    stats.chars += chars;
-    stats.bytes = fs.statSync(paths.fullJsonl).size;
-    for (const key of Object.keys(counts)) stats.counts[key] = (Number(stats.counts[key]) || 0) + counts[key];
-    stats.updatedAt = iso(now);
-    stats.lastArchiveAt = iso(now);
-    writeFullStats(paths, stats);
-  }
-  // 追加成功后才标记，避免「标记了但没写进去」。即使 normalize 失败也标记，避免反复重试同一条坏数据。
-  const stamp = iso(now);
-  for (const record of pending) record.fullArchivedAt = stamp;
-  return lines.length;
+  return withFullArchiveMutation(paths, findExisting => {
+    const stats = ensureFullArchiveLocked(paths, now);
+    const existing = findExisting(new Set(pending.map(record => record.id)));
+    const stamped = new Map([...existing].map(([id,record]) => [id,record.archivedAt || iso(now)]));
+    const lines = [];
+    for (const record of pending) {
+      if (stamped.has(record.id)) continue;
+      const line = archivedLine(record, now);
+      if (!line) continue;
+      lines.push(line);
+      stats.records += 1;
+      stats.chars += String(record.text ?? '').slice(0,4000).length;
+      stats.counts[fullSectionOf(record)] += 1;
+      stamped.set(record.id, iso(now));
+    }
+    if (lines.length) appendFullLines(paths,stats,lines,now);
+    for (const record of pending) {
+      const stamp = stamped.get(record.id);
+      if (stamp) record.fullArchivedAt = stamp;
+    }
+    return lines.length;
+  });
 }
 
 function normalizeArchivedRecord(raw) {
-  const record = normalizeRecord(raw);
+  const record = normalizeRecord(raw, {textLimit:4000});
   if (!record) return null;
   record.clarity = 'vivid';
-  // 全量卡保留 4000 字正文；normalizeRecord 为衰减卡只留 1200 字，这里显式恢复。
-  record.text = String(asObject(raw).text ?? record.text).slice(0, 4000);
   return record;
 }
 
@@ -1001,7 +1083,8 @@ export function renderFullMemoryCard(records, { now = Date.now(), truncated = fa
       const text = String(record.text ?? record.title ?? '').replace(/\s+/g, ' ').trim();
       const who = asArray(record.tags).includes('owner') ? '主人' : (record.speaker || '');
       const prefix = who ? `${who}：` : '';
-      const reply = record.botReply ? ` → 她回：${short(String(record.botReply), 600)}` : '';
+      const replyLabel = record.source === 'qq-owner' ? '旧卡附带发言（关联未核实）' : '她回';
+      const reply = record.botReply ? ` → ${replyLabel}：${short(String(record.botReply), 600)}` : '';
       lines.push(`- ${dateOnly(record.createdAt)} [清晰] ${prefix}${short(text, 1200)}${reply}（重要 ${record.importance}）`);
     }
   }
@@ -1011,30 +1094,30 @@ export function renderFullMemoryCard(records, { now = Date.now(), truncated = fa
 export function fullMemoryCardStatus(paths, config = {}, now = Date.now()) {
   const cfg = normalizeMemoryCardConfig(config);
   let stats = loadFullStats(paths);
-  if (!stats) {
-    if (fs.existsSync(paths.fullJsonl)) stats = statsFromJsonl(paths, now);
-    else if (fs.existsSync(paths.fullJson)) {
-      // 旧版还没迁移：读旧 JSON 算一次状态（只读，不写盘）。
-      try {
-        const raw = JSON.parse(fs.readFileSync(paths.fullJson, 'utf8'));
-        const records = Array.isArray(raw) ? raw : asArray(raw?.records);
-        stats = createEmptyFullStats(now);
-        stats.records = records.length;
-        for (const record of records) {
-          stats.chars += String(record?.text ?? '').length;
-          stats.counts[fullSectionOf(record ?? {})] += 1;
-        }
-        try { stats.bytes = fs.statSync(paths.fullJson).size; } catch {}
-      } catch {
-        stats = createEmptyFullStats(now);
-      }
-    } else {
-      stats = createEmptyFullStats(now);
+  let archive;
+  try { archive = fs.statSync(paths.fullJsonl, {throwIfNoEntry:false}); } catch {}
+  if (archive) {
+    if (!currentFullStats(stats, archive)) {
+      const previous = stats;
+      stats = fullStatsForStatus(paths, archive, now);
+      stats.lastArchiveAt = previous?.lastArchiveAt ?? null;
+      stats.lastMigratedAt = previous?.lastMigratedAt ?? null;
     }
-  }
-  try {
-    if (fs.existsSync(paths.fullJsonl)) stats.bytes = fs.statSync(paths.fullJsonl).size;
-  } catch {}
+    stats.bytes = archive.size;
+  } else if (fs.existsSync(paths.fullJson)) {
+    // 旧版还没迁移：读旧 JSON 算一次状态（只读，不写盘）。
+    stats = createEmptyFullStats(now);
+    try {
+      const raw = JSON.parse(fs.readFileSync(paths.fullJson,'utf8'));
+      const records = Array.isArray(raw) ? raw : asArray(raw?.records);
+      stats.records = records.length;
+      for (const record of records) {
+        stats.chars += String(record?.text ?? '').length;
+        stats.counts[fullSectionOf(record ?? {})] += 1;
+      }
+      stats.bytes = fs.statSync(paths.fullJson).size;
+    } catch {}
+  } else stats = createEmptyFullStats(now);
   const ratio = cfg.fullMaxBytes > 0 ? stats.bytes / cfg.fullMaxBytes : 0;
   let level = 0;
   if (ratio >= MEMORY_CAPACITY_THRESHOLDS[2]) level = 3;
@@ -1163,10 +1246,17 @@ export function saveFullMemoryCard(paths, config = {}, now = Date.now()) {
       '> 为避免再复制一份大文件，这里只保留占位；完整内容见 `memory-card-full.jsonl`，用控制台搜索或 `recallFullMemory()` 读取。',
     ].join('\n');
   } else {
-    const records = readAllFullRecords(paths, { maxBytes: cfg.fullMarkdownMaxBytes }) ?? [];
+    const records = readAllFullRecords(paths, { maxBytes: cfg.fullMarkdownMaxBytes });
+    if (records === null) throw Error('生成全量 Markdown 时无法读取档案');
     markdown = renderFullMemoryCard(records, { now });
   }
-  writeTextAtomic(paths.fullMarkdown, `${markdown}\n`);
+  // Do the bounded render outside the archive lock, then publish only for that exact archive.
+  withFullArchiveMutation(paths, () => {
+    if (!currentFullStats(stats, fs.statSync(paths.fullJsonl))) throw Error('生成全量 Markdown 时档案发生变化');
+    setMemoryExportState(paths.fullMarkdown, false);
+    writeTextAtomic(paths.fullMarkdown, `${markdown}\n`);
+    setMemoryExportState(paths.fullMarkdown, true);
+  });
   return { markdown, status: fullMemoryCardStatus(paths, cfg, now) };
 }
 
@@ -1311,6 +1401,7 @@ function makeRecord(input, config, now) {
     private: input.private === true,
     manual: input.manual === true,
     sensitive: input.sensitive === true || SENSITIVE_TOPIC_RE.test(`${cleanTitle} ${cleanText}`),
+    ...(localOnlyMemory(input) ? {localOnly:true} : {}),
     // 全量卡归档标记：有值 = 已追加进 memory-card-full.jsonl，维护器不再重复归档。
     fullArchivedAt: String(input.fullArchivedAt ?? ''),
     botReply: safeSlice(String(input.botReply ?? ''), 600),
@@ -1326,16 +1417,25 @@ function makeRecord(input, config, now) {
   };
 }
 
+function sameMemoryScene(a, b) {
+  if (a.platform !== b.platform || a.scope !== b.scope || a.private !== b.private || a.audience !== b.audience) return false;
+  if (a.conversationKey || b.conversationKey) return a.conversationKey === b.conversationKey;
+  return a.groupId === b.groupId;
+}
+
 function findDuplicate(card, record) {
   if (record.sourceId) {
-    const same = card.records.find((item) => item.sourceId && item.sourceId === record.sourceId);
+    const same = card.records.find((item) => item.sourceId === record.sourceId && sameMemoryScene(item, record));
     if (same) return same;
   }
+  if (record.source === 'pet-owner' && boundPetStatement(record.evidence)) return null;
   const windowMs = 2 * DAY_MS;
   const created = timeOf(record.createdAt, Date.now());
   return card.records.find((item) => item.source === record.source
+    && sameMemoryScene(item, record)
     && item.speaker === record.speaker
     && item.text === record.text
+    && !(item.evidence?.messageId && record.evidence?.messageId)
     && Math.abs(timeOf(item.createdAt, created) - created) <= windowMs) ?? null;
 }
 
@@ -1417,13 +1517,25 @@ export function touchMemories(card, text, now = Date.now()) {
   return touched;
 }
 
-/** 一批 QQ inbox 行 → 记忆记录。第一句主人消息会被钉成永久锚点。 */
+function biliExperienceSource(kind, messageId, text) {
+  const bvid = typeof messageId === 'string' && /^BV[0-9A-Za-z]{10}$/u.test(messageId) ? messageId : '';
+  if (kind === 'frames') return bvid ? {sourceId:biliFrameSourceId(bvid),bvid} : null;
+  if (kind === 'shared-thought') {
+    const identity = bvid ? JSON.stringify([bvid,text]) : text;
+    return {sourceId:`whale-thought:${hash(identity,20)}`,bvid};
+  }
+  return null;
+}
+
+/** 一批 inbox 行 → 记忆记录。第一句主人消息会被钉成永久锚点。 */
 export function ingestInboxLines(card, lines, config = {}, now = Date.now(), options = {}) {
   const cfg = normalizeMemoryCardConfig(config);
   let added = 0;
   let addedPet = 0;
+  let addedWhale = 0;
   let touched = 0;
   const seen = new Set(card.meta.inboxSeen);
+  const retainedBiliFrames = new Set(card.records.map(biliFrameReceiptVideo).filter(Boolean));
   for (const line of lines) {
     const raw = String(line ?? '').trim();
     if (!raw) continue;
@@ -1433,10 +1545,30 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
     const text = String(item.text ?? '').trim();
     if (!text || text.startsWith('/') || /^\[(图片|表情|转发消息|拍一拍)\]/.test(text)) continue;
     const at = timeOf(item.at, now);
-    const inboxKey = hash(`${dateOnly(at)}|${item.senderId ?? ''}|${text}`, 20);
-    if (seen.has(inboxKey)) continue;
-    seen.add(inboxKey);
-
+    if (item.platform === 'bili') {
+      if (item.private || item.audience === 'private-only' || item.isSelf !== true) continue;
+      const source = biliExperienceSource(item.kind,item.messageId,text);
+      if (!source) continue;
+      const { sourceId, bvid } = source;
+      const frames = item.kind === 'frames';
+      if (card.meta.sourceSeen.includes(sourceId) || (frames && retainedBiliFrames.has(bvid))) continue;
+      const memory = addMemoryRecord(card, {
+        source: frames ? 'bili-video' : 'bili-thought', sourceId, scope: 'bili', platform: 'bili',
+        title: frames ? `取过画面：《${short(text, 40)}》` : '在 B 站记下的感想',
+        text: frames ? `取过《${text}》的画面样本。` : text,
+        isSelf:true, conversationKey:'bili', audience:normalizeAudience(item.audience),
+        sensitive:item.sensitive === true, localOnly:localOnlyMemory(item),
+        evidence:{platform:'bili',conversationKey:'bili',reason:item.kind,messageId:bvid,at:iso(at),senderId:item.senderId},
+        createdAt: at, lastSeenAt: at, tags: ['bili', frames ? 'frames' : 'thought'],
+      }, cfg, now);
+      card.meta.sourceSeen = [...card.meta.sourceSeen, sourceId].slice(-5000);
+      if (memory.added) {
+        added++;
+        addedWhale++;
+        if (frames) retainedBiliFrames.add(bvid);
+      }
+      continue;
+    }
     const isOwner = item.isOwner === true;
     const isPrivate = item.private === true || item.kind === 'private';
     const direct = item.direct === true || item.quoteSelf === true || isOwner;
@@ -1444,7 +1576,15 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
     // 证据链（2026-11-01）：sourceId 指向 inbox 事件的稳定 id（有 messageId 优先，否则按时间+正文哈希）。
     const inboxMessageId = String(item.messageId ?? '').trim();
     const inboxMessageSeq = String(item.messageSeq ?? '').trim();
+    const quoted = item.isSelf === true && (item.platform == null || item.platform === 'qq') && item.reason === 'sent-reply'
+      ? confirmedQqReplyTarget(item.messageId, item.replyToMessageId) : '';
     const inboxRef = inboxMessageId || inboxMessageSeq || hash(`${iso(at)}|${text}`, 16);
+    const inboxKey = hash(JSON.stringify([
+      item.platform || 'qq', conversationKey || item.groupId || '', isPrivate, item.senderId || '',
+      inboxMessageId || inboxMessageSeq || [dateOnly(at), text],
+    ]), 20);
+    if (seen.has(inboxKey)) continue;
+    seen.add(inboxKey);
     const petSourceId = `pet:${inboxRef}`;
     const qqSourceId = `qq:${conversationKey}:${inboxRef}`;
     const inboxEvidence = {
@@ -1453,22 +1593,22 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
       at: iso(at),
       senderId: String(item.senderId ?? ''),
       platform: String(item.platform ?? 'qq'),
+      reason: item.reason || 'legacy-unspecified',
+      ...(quoted ? {replyToMessageId:quoted} : {}),
     };
 
     // ── 桌宠对话（2026-10-25）─────────────────────────────────────────────
     // 和 QQ / B站 共用同一张卡、同一条遗忘曲线；来源/平台/scope 独立：
     //   · scope='pet'：默认不进 B站 注入块（桌宠是私下的），但 QQ / 桌宠 都读得到；
-    //   · 主人的话 → pet-owner；她紧接着的回复并进 botReply，形成一问一答；
-    //   · 没有对应主人的主动搭话 → pet-self（重要度低一点，避免挤掉 QQ 的私聊）。
+    //   · 主人的话 → pet-owner；有明确来信的答复并进 botReply。旧事件沿旧配对方式。
+    //   · 没有对应来信的主动搭话 → pet-self。
     if (String(item.platform ?? '').toLowerCase() === 'pet') {
+      const localOnly = localOnlyMemory(item);
       if (item.isSelf === true) {
-        const cutoff = 30 * 60 * 1000;
-        const recent = card.records
-          .filter((record) => record.source === 'pet-owner'
-            && !record.botReply
-            && Math.abs(at - timeOf(record.createdAt, 0)) <= cutoff)
-          .sort((a, b) => timeOf(b.createdAt, 0) - timeOf(a.createdAt, 0))[0];
+        const recent = localOnly || item.sensitive === true ? undefined
+          : findPetMemoryReplyOwner(card.records, item.replyToMessageId, at);
         if (recent) {
+          if (recent.botReply) continue;
           recent.botReply = safeSlice(text, 600);
           recent.lastSeenAt = iso(at);
           recent.recallCount = Math.min(999, (Number(recent.recallCount) || 0) + 1);
@@ -1478,6 +1618,7 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
         const speaker = short(item.sender ?? '角色', 24) || '角色';
         const result = addMemoryRecord(card, {
           source: 'pet-self',
+          sensitive:item.sensitive === true, localOnly, audience:normalizeAudience(item.audience),
           sourceId: petSourceId,
           evidence: inboxEvidence,
           platform: 'pet',
@@ -1504,6 +1645,7 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
       }
       const result = addMemoryRecord(card, {
         source: 'pet-owner',
+        sensitive:item.sensitive === true, localOnly, audience:normalizeAudience(item.audience),
         sourceId: petSourceId,
         evidence: inboxEvidence,
         platform: 'pet',
@@ -1528,28 +1670,14 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
       continue;
     }
 
-    // 她自己的发言：优先并进最近一条“还没回话”的主人记录，形成一问一答；
-    // 找不到对应主人记录时，单独记一条 self 记忆（群聊里也能看到她说了什么）。
+    // QQ 的角色发言独立存原句和送达编号。先后相近无法确定回复对象，
+    // 群里插话和仅留本机的答复也不能继承另一条发言的记忆权限。
     if (item.isSelf === true) {
-      const cutoff = 30 * 60 * 1000;
-      const recent = card.records
-        .filter((record) => record.source === 'qq-owner'
-          && !record.botReply
-          && Math.abs(at - timeOf(record.createdAt, 0)) <= cutoff
-          && (conversationKey
-            ? record.conversationKey === conversationKey
-            : record.private === isPrivate))
-        .sort((a, b) => timeOf(b.createdAt, 0) - timeOf(a.createdAt, 0))[0];
-      if (recent) {
-        recent.botReply = text.slice(0, 600);
-        recent.lastSeenAt = iso(at);
-        recent.recallCount = Math.min(999, (Number(recent.recallCount) || 0) + 1);
-        touched += 1;
-        continue;
-      }
       const speaker = short(item.sender ?? '角色', 24) || '角色';
       const result = addMemoryRecord(card, {
         source: 'qq-self',
+        sensitive:item.sensitive === true,
+        localOnly:localOnlyMemory(item),
         sourceId: qqSourceId,
         evidence: inboxEvidence,
         text,
@@ -1597,6 +1725,7 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
       source,
       sourceId: qqSourceId,
       evidence: inboxEvidence,
+      sensitive:item.sensitive === true,
       text,
       title: isFirst ? '最早和主人说话' : (isOwner ? `和主人：${short(text, 24)}` : `${speaker}：${short(text, 24)}`),
       detail: '',
@@ -1631,7 +1760,8 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
   // inboxSeen/findDuplicate 会兜住重复，不会重复入库）。
   if (options?.inboxCursor) card.meta.inboxCursor = options.inboxCursor;
   if (added) {
-    const addedQq = Math.max(0, added - addedPet);
+    const addedQq = Math.max(0, added - addedPet - addedWhale);
+    if (addedWhale) card.stats.fromBili = (Number(card.stats.fromBili) || 0) + addedWhale;
     if (addedQq) card.stats.fromQq = (Number(card.stats.fromQq) || 0) + addedQq;
     if (addedPet) card.stats.fromPet = (Number(card.stats.fromPet) || 0) + addedPet;
     card.stats.lastIngestAt = iso(now);
@@ -1643,34 +1773,54 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now(), opt
 export function ingestBiliEntries(card, entries, config = {}, now = Date.now()) {
   const cfg = normalizeMemoryCardConfig(config);
   let added = 0;
+  let relabeled = 0;
   const seen = new Set(card.meta.sourceSeen);
   const list = asArray(entries);
+  const videos = new Map(list.length ? card.records.filter(record => generatedBiliVideoLabel(record)).map(record => [record.sourceId, record]) : []);
   for (const entry of list) {
     if (added >= 300) break;
     if (!entry || typeof entry !== 'object') continue;
     const sourceId = String(entry.id ?? '').trim();
-    if (!sourceId || seen.has(sourceId)) continue;
-    seen.add(sourceId);
+    if (!sourceId) continue;
     const type = String(entry.type ?? 'video');
+    const label = type === 'video' ? videoRecordLabel(entry) : '';
+    const videoLabel = label ? `【${label}】` : '';
+    if (seen.has(sourceId)) {
+      const legacy = label ? videos.get(sourceId) : undefined;
+      if (legacy) {
+        const oldLabel = generatedBiliVideoLabel(legacy);
+        const oldView = oldLabel.split('、')[0];
+        const view = label.split('、')[0];
+        const sampled = view === SAMPLED_BILI_REVIEW_LABEL || view === BILI_FRAME_SAMPLE_LABEL;
+        if (oldLabel !== label && (oldView === 'B站资料记录' || oldView === '看过' || oldView === '视频复盘' ||
+            (sampled && oldView !== SAMPLED_BILI_REVIEW_LABEL && oldView !== BILI_FRAME_SAMPLE_LABEL))) {
+          setGeneratedBiliVideoLabel(legacy, label);
+          relabeled++;
+        }
+      }
+      continue;
+    }
+    seen.add(sourceId);
     const title = redactForMemory(entry.title ?? entry.text ?? '', { scope: 'bili', maxChars: 100 });
-    const reason = redactForMemory(entry.reason ?? entry.quote ?? '', { scope: 'bili', maxChars: 220 });
     const anecdote = redactForMemory(entry.anecdote ?? '', { scope: 'bili', maxChars: 260 });
+    const excerpt = biliEntryExcerpt(entry, ['reason','anecdote','quote','text']);
+    const excerptText = redactForMemory(excerpt.text, { scope: 'bili', maxChars: 220 });
     const body = type === 'dynamic'
       ? redactForMemory(entry.text ?? entry.title ?? '', { scope: 'bili', maxChars: 400 })
       : (type === 'comment'
         ? `在 B 站评论：${redactForMemory(entry.note ?? entry.text ?? '', { scope: 'bili', maxChars: 300 })}`
-        : (reason || anecdote || redactForMemory(entry.text ?? '', { scope: 'bili', maxChars: 300 })));
+        : (type === 'video' ? quoteBiliExcerpt(excerpt.label, excerptText) : excerptText));
     if (!title && !body) continue;
-    const displayTitle = /^《.*》$/.test(title) ? title : `《${title}》`;
+    const displayTitle = !title || /^《.*》$/.test(title) ? title : `《${title}》`;
     const text = type === 'video'
-      ? `在 B 站看了${short(displayTitle, 60)}${body ? `：${short(body, 260)}` : ''}`
+      ? `${videoLabel}${short(displayTitle, 60)}${body ? `：${short(body, 260)}` : ''}`
       : body;
     const result = addMemoryRecord(card, {
       source: `bili-${type === 'dynamic' ? 'dynamic' : (type === 'comment' ? 'comment' : 'video')}`,
       sourceId,
       text,
-      title: type === 'dynamic' ? `B站动态：${short(body || title, 30)}` : (type === 'video' ? `看过《${short(title, 40)}》` : short(title || body, 40)),
-      detail: anecdote && body !== anecdote ? anecdote : '',
+      title: type === 'dynamic' ? `B站动态：${short(body || title, 30)}` : (type === 'video' ? videoLabel + short(displayTitle, 42) : short(title || body, 40)),
+      detail: anecdote && excerpt.label !== '日记自述' ? quoteBiliExcerpt('日记自述',anecdote) : '',
       score: entry.score,
       favorite: entry.favorite === true,
       anecdote: Boolean(anecdote),
@@ -1687,7 +1837,7 @@ export function ingestBiliEntries(card, entries, config = {}, now = Date.now()) 
     card.stats.fromBili = (Number(card.stats.fromBili) || 0) + added;
     card.stats.lastIngestAt = iso(now);
   }
-  return { added };
+  return { added, relabeled };
 }
 
 function ownerImportant(record, cfg) {
@@ -1702,10 +1852,13 @@ export function targetClarity(record, config = {}, now = Date.now()) {
   const sinceSeenDays = Math.max(0, (now - timeOf(record.lastSeenAt, now)) / DAY_MS);
   // 「最初」是独立于「重要」的保护：标记为最初的记忆不会被彻底遗忘，最差保持清楚。
   const protectedInitial = record.isInitial === true;
-  if (ageDays > cfg.forgetAfterDays && record.importance < 50 && !ownerImportant(record, cfg) && !protectedInitial) {
+  const use = record.useCounts || {};
+  // Repeated exposure has little weight. Confirmed or literally reused evidence gets a bounded retention bonus.
+  const useBonus = Math.min(2,use.retrieved || 0) + Math.min(8,3 * (use.quoted || 0)) + Math.min(12,6 * (use.verified || 0));
+  if (ageDays > cfg.forgetAfterDays && record.importance + useBonus < 50 && !ownerImportant(record, cfg) && !protectedInitial) {
     return 'forgotten';
   }
-  let retention = Number(record.importance) || 0;
+  let retention = (Number(record.importance) || 0) + useBonus;
   retention += Math.min(12, (Number(record.recallCount) || 0) * 2);
   if (ageDays <= cfg.recentDays) retention += 18;
   if (sinceSeenDays <= 2) retention += 8;
@@ -1860,19 +2013,24 @@ export function compactMemoryCard(card, config = {}, { targetRatio = 0.85, now =
 
 function recordLine(record, { platform = 'qq', full = false } = {}) {
   const scope = platform === 'bili' && record.scope === 'qq' ? 'bili' : record.scope;
-  const rawText = redactForMemory(record.text || record.title, { scope, maxChars: 260 });
+  const {text,title} = platform === 'all' ? record : biliMemoryCardPresentation(record);
+  const rawText = redactForMemory(text || title, { scope, maxChars: 260 });
   let body;
   if (record.clarity === 'fuzzy') {
     body = `${short(rawText, 42)}…（细节记不清了）`;
   } else if (record.clarity === 'trace') {
-    body = `${record.title ? `好像有「${short(record.title, 22)}」这件事` : '有一些模糊的印象'}…（想不起来了）`;
+    body = `${title ? `好像有「${short(title, 22)}」这件事` : '有一些模糊的印象'}…（想不起来了）`;
   } else {
     body = short(rawText, record.clarity === 'vivid' ? 200 : 130);
   }
   if (record.isSelf && record.speaker) body = `${record.speaker}：${body}`;
-  if (record.botReply) {
-    const reply = redactForMemory(record.botReply, { scope, maxChars: 160 });
+  const pairedReply = memoryReplyForPrompt(record);
+  if (pairedReply) {
+    const reply = redactForMemory(pairedReply, { scope, maxChars: 160 });
     body += ` → 我回：${short(reply, record.clarity === 'vivid' ? 160 : 100)}`;
+  } else if (full && platform === 'all' && record.botReply) {
+    const reply = redactForMemory(record.botReply, { scope, maxChars: 160 });
+    body += ` → 旧卡附带发言（关联未核实）：${reply}`;
   }
   const audienceTag = (platform === 'bili' || (record.scope !== 'qq' && record.platform !== 'qq'))
     ? ''
@@ -1902,10 +2060,14 @@ function conversationTag(record, platform = 'qq') {
   return '';
 }
 
-function visibleFor(card, platform, cfg) {
+function visibleFor(card, platform, cfg, restricted, ownerKey) {
+  if (platform === 'all') return card.records;
   return card.records.filter((record) => {
-    // 完整卡（platform='all'）保留敏感条目供管理员查看；注入提示词的 QQ / B站 两版都排除。
-    if (record.sensitive) return platform === 'all';
+    if (record.sensitive || localOnlyMemory(record) || hasRestrictedMemorySource(restricted, record)) return false;
+    if (!memorySourceOwnerAllowed(record.sourceId, ownerKey)) return false;
+    if (platform === 'pet' && record.audience === 'group-only') return false;
+    if ((platform === 'bili' || record.platform === 'bili' || record.scope === 'bili') &&
+        (record.private || (record.audience && record.audience !== 'any'))) return false;
     if (platform === 'bili') {
       if (record.scope === 'bili' || record.scope === 'shared') return true;
       return cfg.includeQqInBili && record.scope === 'qq';
@@ -1943,9 +2105,7 @@ function isSelfChatter(record) {
   return Array.isArray(record.tags) && record.tags.includes('self');
 }
 
-function sectionize(card, { platform = 'all', now = Date.now(), config = {} } = {}) {
-  const cfg = normalizeMemoryCardConfig(config);
-  const visible = visibleFor(card, platform, cfg);
+function sectionize(visible, now, cfg) {
   const firstMet = [];
   const anchors = [];
   const initial = [];
@@ -2014,6 +2174,7 @@ function sectionize(card, { platform = 'all', now = Date.now(), config = {} } = 
  */
 const PET_SECTION_ORDER = ['pet', 'today', 'owner', 'recent', 'anchors', 'episodes', 'earlier'];
 const PET_SECTION_PRIORITY = { pet: 98, today: 96, owner: 60, recent: 55, anchors: 80, episodes: 20, earlier: 18 };
+const PET_NARRATIVE_LIMITS = Object.freeze({ max: 8, maxTitles: 20 });
 function reorderSectionsForPet(sections) {
   const byKey = new Map(sections.map((section) => [section.key, section]));
   return PET_SECTION_ORDER
@@ -2028,6 +2189,16 @@ function reorderSectionsForPet(sections) {
  *   · platform='qq'|'bili'|'pet' + maxChars → 给提示词注入的裁剪版。
  */
 export function renderMemoryCard(card, options = {}) {
+  return renderMemoryCardView(card, options).text;
+}
+
+function narrativeExcerpt(episode, records, ownerKey) {
+  const eligible = (episode.covers ?? []).map(id => records.get(id)).filter(record =>
+    record?.text?.trim() && (!ownerKey || !record.conversationKey?.startsWith('private:') || record.conversationKey === ownerKey));
+  return eligible.sort((a,b) => (b.importance ?? 0) - (a.importance ?? 0) || timeOf(b.createdAt) - timeOf(a.createdAt))[0];
+}
+
+function renderMemoryCardView(card, options, { withSources = false, ownerKey = '' } = {}) {
   const platform = options.platform === 'bili' ? 'bili'
     : options.platform === 'qq' ? 'qq'
       : options.platform === 'pet' ? 'pet'
@@ -2038,19 +2209,41 @@ export function renderMemoryCard(card, options = {}) {
   const maxChars = full ? 0 : clampInt(options.maxChars, 0, 0, 20000);
   // 叙事层（「我们一起经历过的」）：被某条回忆覆盖的原记录不再逐条出现，
   // 于是这张卡会慢慢从「聊天记录」变成「经历」。叙事文件坏了就当没有（vis 原样返回）。
-  const narrative = options.narrative && typeof options.narrative === 'object' ? options.narrative : { episodes: [] };
+  const restricted = platform === 'all' ? new Set() : restrictedMemorySourceRefs(card,
+    { ownerAudience:platform === 'pet', qqWithdrawals:options.qqWithdrawals });
+  const visible = visibleFor(card, platform, cfg, restricted, ownerKey);
+  const episodes = options.narrative?.episodes ?? [];
+  const visibleIds = new Set(visible.map((record) => record.id));
+  const excludedIds = new Set(card.records.filter((record) => !visibleIds.has(record.id)).map((record) => record.id));
+  const excerptByEpisode = new Map();
+  const legacyCandidates = platform !== 'all' && platform !== 'bili' && episodes.some(episode => episode.inputRefs === undefined);
+  const archive = legacyCandidates && options.archivedNarrativeRecords?.length
+    ? visibleFor({ records: options.archivedNarrativeRecords }, platform, cfg, restricted, ownerKey) : [];
+  const visibleRecords = withSources || legacyCandidates ? new Map(visible.map(record => [record.id, record])) : null;
+  const archivedRecords = new Map(archive.map(record => [record.id, record]));
+  function acceptEpisode(episode) {
+    if (legacyCandidates && episode.inputRefs === undefined) {
+      const excerpt = narrativeExcerpt(episode, visibleRecords, ownerKey) ?? narrativeExcerpt(episode, archivedRecords, ownerKey);
+      if (excerpt) excerptByEpisode.set(episode, excerpt);
+      return !!excerpt;
+    }
+    return (!withSources || episode.covers?.length) &&
+      (platform === 'all' || narrativeInputsAllowed(episode.inputRefs, restricted, { ownerKey, excludedIds })) &&
+      !episode.covers?.some(id => restricted.has(id) || excludedIds.has(id) || !memorySourceOwnerAllowed(id, ownerKey));
+  }
+  const narrative = {
+    episodes: platform === 'bili' ? [] : episodes.filter(acceptEpisode),
+  };
   // 两档：最近的写全文，更早的只留标题（否则回忆一多，早期的被挤出预算，
   // 它们原来覆盖的记录又会变回逐条聊天记录）。两档都算「被覆盖」。
   // 桌宠注入块（2026-11-01）：叙事只当尾巴，条数比 QQ 少；预算留给「桌宠/今天/和主人/最近」。
-  const episodeSplit = platform === 'bili'
-    ? { full: [], compact: [], hidden: 0 }
-    : splitEpisodesForPrompt(narrative, platform === 'pet' ? { max: 8, maxTitles: 20 } : undefined);
+  const episodeSplit = splitEpisodesForPrompt(narrative, platform === 'pet' ? PET_NARRATIVE_LIMITS : undefined);
   // P1-2（2026-10-30 审计）：被回忆覆盖的记录要按**全部**回忆来抑制，包括 hidden 段
   // （第 57 条以后、只渲染标题的那批）。旧实现只取 full+compact → hidden 的 106 条 covers
   // 不抑制，原记录逐条冒回来，「从聊天记录变成经历」1–2 天内就失效。
   const covered = coveredRecordIds(narrative);
   const vis = (list) => (Array.isArray(list) ? list : []).filter((record) => record && !covered.has(String(record.id)));
-  const sections = sectionize(card, { platform, full, now, config: cfg });
+  const sections = sectionize(visible, now, cfg);
   const limits = full
     ? { firstMet: 9999, anchors: 9999, initial: 9999, owner: 9999, recent: 9999, bili: 9999, qq: 9999, pet: 9999, fuzzy: 9999, today: 9999 }
     : (platform === 'bili'
@@ -2068,7 +2261,7 @@ export function renderMemoryCard(card, options = {}) {
   // 用户可感知「一天之内说的话她又忘了」。现在叙事自己限 40% 预算，原始事实保留完整名额。
   // 「今天聊过的」：最近 24 小时、非置顶、非碎句的 QQ 往来，按发生时间倒序。
   const todayCut = now - DAY_MS;
-  const todayRecap = platform === 'bili' ? [] : (card.records ?? [])
+  const todayRecap = platform === 'bili' ? [] : visible
     .filter((record) => record && record.platform === 'qq' && record.scope === 'qq')
     .filter((record) => !isLowInfoRecord(record) && !isSelfChatter(record) && !record.pinned)
     .filter((record) => !covered.has(String(record.id)))
@@ -2077,23 +2270,39 @@ export function renderMemoryCard(card, options = {}) {
     .slice(0, limits.today);
   // 「我们一起经历过的」：压缩后的回忆，放在最前、优先级最高。
   // B站 那张卡不带它（里面基本是私聊的事，隐私边界和「QQ 不进 B站」一致）。
-  const episodeLines = episodeSplit.full.map((ep) => formatEpisodeLine(ep));
-  const earlierLines = episodeSplit.compact.map((ep) => formatEpisodeTitleLine(ep));
+  const episodeRow = (episode, compact) => {
+    const excerpt = excerptByEpisode.get(episode);
+    const text = excerpt
+      ? recordLine({ ...excerpt, text: compact ? safeSlice(excerpt.text, 48) : excerpt.text, title: '', botReply: '' }, { platform })
+      : (compact ? formatEpisodeTitleLine : formatEpisodeLine)(episode);
+    if (!withSources) return { text };
+    const records = excerpt ? [excerpt] : episode.covers.map(id => visibleRecords.get(id) ?? { id });
+    return { text, refs: [
+      ...(excerpt ? [] : ['narrative|' + narrativeSourceVersion(episode)]),
+      ...records.flatMap(memoryRecordSourceIds).map(id => 'memory|' + id),
+    ] };
+  };
+  const memoryRow = (record) => ({
+    text: recordLine(record, { platform, full }),
+    refs: withSources && memoryRecordSourceIds(record).map(id => 'memory|' + id),
+  });
+  const episodeLines = episodeSplit.full.map(ep => episodeRow(ep, false));
+  const earlierLines = episodeSplit.compact.map(ep => episodeRow(ep, true));
   const calls = [
     { key: 'episodes', title: '## 我们一起经历过的', priority: 96, lines: episodeLines },
     { key: 'earlier', title: '## 更早还记得的', priority: 94, lines: earlierLines },
-    { key: 'firstMet', title: '## 初次相遇（和主人）', priority: 120, lines: vis(sections.firstMet).slice(0, limits.firstMet).map((record) => recordLine(record, { platform, full })) },
-    { key: 'anchors', title: '## 永远不会忘的', priority: 100, lines: vis(sections.anchors).slice(0, limits.anchors).map((record) => recordLine(record, { platform, full })) },
+    { key: 'firstMet', title: '## 初次相遇（和主人）', priority: 120, lines: vis(sections.firstMet).slice(0, limits.firstMet).map(memoryRow) },
+    { key: 'anchors', title: '## 永远不会忘的', priority: 100, lines: vis(sections.anchors).slice(0, limits.anchors).map(memoryRow) },
     // 桌宠是「私下相处」的重要记忆（2026-10-25 用户要求，2026-10-30 红测 #25 钉住）：
     // 预算紧张时要最后才动它，优先级高于「今天/最初/和主人/最近」，并列入不可裁分区。
-    { key: 'pet', title: '## 桌宠（私下相处）', priority: 55, lines: vis(sections.petModule).slice(0, limits.pet).map((record) => recordLine(record, { platform, full })) },
-    { key: 'today', title: '## 今天聊过的（最近 24 小时）', priority: 90, lines: todayRecap.map((record) => recordLine(record, { platform, full })) },
-    { key: 'initial', title: '## 最初的日子（和主人）', priority: 45, lines: vis(sections.initial).slice(0, limits.initial).map((record) => recordLine(record, { platform, full })) },
-    { key: 'owner', title: '## 和主人的记忆', priority: 40, lines: vis(sections.owner).slice(0, limits.owner).map((record) => recordLine(record, { platform, full })) },
-    { key: 'recent', title: '## 最近记得的', priority: 35, lines: vis(sections.recent).slice(0, limits.recent).map((record) => recordLine(record, { platform, full })) },
-    { key: 'qq', title: '## QQ 与群里的记忆', priority: 25, lines: vis(sections.qqModule).slice(0, limits.qq).map((record) => recordLine(record, { platform, full })) },
-    { key: 'bili', title: '## B站（冲浪）', priority: 20, lines: vis(sections.biliModule).slice(0, limits.bili).map((record) => recordLine(record, { platform, full })) },
-    { key: 'fuzzy', title: '## 正在模糊的事', priority: 10, lines: vis(sections.fuzzy).slice(0, limits.fuzzy).map((record) => recordLine(record, { platform, full })) },
+    { key: 'pet', title: '## 桌宠（私下相处）', priority: 55, lines: vis(sections.petModule).slice(0, limits.pet).map(memoryRow) },
+    { key: 'today', title: '## 今天聊过的（最近 24 小时）', priority: 90, lines: todayRecap.map(memoryRow) },
+    { key: 'initial', title: '## 最初的日子（和主人）', priority: 45, lines: vis(sections.initial).slice(0, limits.initial).map(memoryRow) },
+    { key: 'owner', title: '## 和主人的记忆', priority: 40, lines: vis(sections.owner).slice(0, limits.owner).map(memoryRow) },
+    { key: 'recent', title: '## 最近记得的', priority: 35, lines: vis(sections.recent).slice(0, limits.recent).map(memoryRow) },
+    { key: 'qq', title: '## QQ 与群里的记忆', priority: 25, lines: vis(sections.qqModule).slice(0, limits.qq).map(memoryRow) },
+    { key: 'bili', title: '## B站（冲浪）', priority: 20, lines: vis(sections.biliModule).slice(0, limits.bili).map(memoryRow) },
+    { key: 'fuzzy', title: '## 正在模糊的事', priority: 10, lines: vis(sections.fuzzy).slice(0, limits.fuzzy).map(memoryRow) },
   ].filter((section) => section.lines.length);
 
   const limitText = cfg.maxChars > 0
@@ -2117,15 +2326,13 @@ export function renderMemoryCard(card, options = {}) {
     '（每条前面的 [私聊] / [群里] 是这件事发生在哪段对话里：私聊的事别主动搬到群里，群里的事在私聊里提起要先说一句「群里刚才…」，别让两边混成一锅。）',
   ].join('\n');
   const footerFull = '\n\n---\n\n（这张卡由 SurfCore 自动维护：每天模糊一点不重要的事，重要的事和最早的事不会丢。）';
-  const footerPrompt = platform === 'bili'
-    ? '\n\n（这些只是你自己的公开经历；不要在 B 站公开提到 QQ 群、QQ 号或群昵称。）'
-    : '\n\n（这些是你自己经历过的事，用「我」来读——「我回」后面那句话就是你自己当时说的；和主人的记忆最重要。）';
+  const footerPrompt = '\n\n' + (platform === 'bili' ? PROMPT_FOOTER_BILI : PROMPT_FOOTER_CHAT);
 
   const header = full ? headerFull : headerPrompt;
   const footer = full ? footerFull : footerPrompt;
   if (!calls.length) {
     // 空卡不往提示词里塞一个只有标题的空块；完整 md 仍给一句占位。
-    return full ? `${headerFull}\n\n（还没有记忆：B站 冲浪、QQ 聊天和桌宠对话会慢慢写进来。）` : '';
+    return { text: full ? `${headerFull}\n\n（还没有记忆：B站 冲浪、QQ 聊天和桌宠对话会慢慢写进来。）` : '', sourceRefs: [] };
   }
   const active = calls.map((section) => ({ ...section, lines: [...section.lines] }));
   // 桌宠注入块（2026-11-01）：小节顺序重排 + 重排优先级。
@@ -2141,7 +2348,7 @@ export function renderMemoryCard(card, options = {}) {
       const kept = [];
       let used = 0;
       for (const line of lines) {
-        const len = line.length + 1;
+        const len = line.text.length + 1;
         if (used + len > cap) break;
         kept.push(line);
         used += len;
@@ -2157,7 +2364,7 @@ export function renderMemoryCard(card, options = {}) {
     const parts = [header];
     for (const section of finalSections) {
       if (!section.lines.length) continue;
-      parts.push(`${section.title}\n${section.lines.join('\n')}`);
+      parts.push(`${section.title}\n${section.lines.map(line => line.text).join('\n')}`);
     }
     parts.push(footer);
     return parts.join('\n\n');
@@ -2175,9 +2382,22 @@ export function renderMemoryCard(card, options = {}) {
       trimmable[0].lines.pop();
       out = assemble();
     }
-    if (out.length > maxChars) out = `${out.slice(0, Math.max(0, maxChars - 1))}…`;
   }
-  return out;
+  const end = maxChars > 0 && out.length > maxChars ? maxChars - 1 : out.length;
+  const sourceRefs = new Set();
+  if (withSources) {
+    let offset = header.length;
+    for (const section of finalSections) {
+      if (!section.lines.length) continue;
+      offset += 2 + section.title.length;
+      for (const line of section.lines) {
+        offset += 1;
+        if (offset < end) for (const ref of line.refs) sourceRefs.add(ref);
+        offset += line.text.length;
+      }
+    }
+  }
+  return { text: end < out.length ? `${out.slice(0, end)}…` : out, sourceRefs: [...sourceRefs] };
 }
 
 /** 给桥接 / B站调度器 / 桌宠读的现成注入块。 */
@@ -2201,6 +2421,108 @@ export function readMemoryNarrative(memoryDir) {
   } catch {
     return { episodes: [] };
   }
+}
+
+function readLegacyMemoryPrompt(paths, platform) {
+  const file = platform === 'pet' ? paths.promptPet : platform === 'bili' ? paths.promptBili : paths.promptQq;
+  const read = name => fs.readFileSync(name,'utf8').trim()
+    .replace('（这些只是你自己的公开经历；不要在 B 站公开提到 QQ 群、QQ 号或群昵称。）',PROMPT_FOOTER_BILI)
+    .replace('（这些是你自己经历过的事，用「我」来读——「我回」后面那句话就是你自己当时说的；和主人的记忆最重要。）',PROMPT_FOOTER_CHAT);
+  try {
+    return read(file);
+  } catch (error) {
+    if (platform !== 'pet' || error.code !== 'ENOENT') return '';
+    try { return read(paths.promptQq).slice(0, 2600); }
+    catch { return ''; }
+  }
+}
+
+/** Prompt readers prefer current source policy over a potentially older Markdown export. */
+export function createMemoryCardPromptReader({ withSources = false } = {}) {
+  const knownCards = new Set();
+  const cache = new Map();
+  let archivedView;
+  const optionalRevision = (file) => {
+    try { return memorySourceFileRevision(file); }
+    catch { return ''; }
+  };
+  const output = (view) => withSources ? view : view.text;
+  const empty = output({ text: '', sourceRefs: [] });
+  return function readPrompt(paths, platform, config = {}, { ownerKey = '', includeNarrative = true } = {}) {
+    const cfg = normalizeMemoryCardConfig(config);
+    if (!cfg.enabled) return empty;
+    let withdrawals;
+    try { withdrawals = qqMemoryWithdrawalSnapshot(paths.dir); }
+    catch { return empty; }
+    let cardRevision;
+    try {
+      cardRevision = memorySourceFileRevision(paths.json);
+    } catch (error) {
+      return error.code === 'ENOENT' && !withdrawals.refs.size && !knownCards.has(paths.json) && !fs.existsSync(memoryExportStateFile(paths.markdown))
+        ? output({ text: readLegacyMemoryPrompt(paths, platform), sourceRefs: [] }) : empty;
+    }
+    knownCards.add(paths.json);
+    try {
+      const now = Date.now();
+      const useNarrative = includeNarrative && platform !== 'bili';
+      const narrativeFile = useNarrative ? resolveNarrativePath(paths.dir) : '';
+      const narration = narrativeFile ? optionalRevision(narrativeFile) : '';
+      const archiveFile = narration && platform === 'pet' ? paths.fullJsonl : '';
+      const archive = archiveFile ? optionalRevision(archiveFile) : '';
+      const maxChars = cfg.injectMaxChars[platform];
+      const key = JSON.stringify([paths.json, cardRevision, withdrawals.revision, narration, archive, Math.floor(now / 60000),
+        maxChars, cfg.ownerName, cfg.recentDays, cfg.includeQqInBili, ownerKey]);
+      const slot = includeNarrative ? platform : platform + ':records';
+      const hit = cache.get(slot);
+      if (hit?.key === key) return hit.value;
+      const raw = JSON.parse(fs.readFileSync(paths.json, 'utf8').replace(/^\uFEFF/u, ''));
+      if (!Array.isArray(raw?.records)) return empty;
+      const narrative = narration ? readMemoryNarrative(paths.dir) : undefined;
+      const card = normalizeCard(raw);
+      let archivedNarrativeRecords = [];
+      if (archive) {
+        const archiveKey = JSON.stringify([paths.json, cardRevision, withdrawals.revision, narration, archive, ownerKey]);
+        const view = archivedView?.key === archiveKey ? archivedView : readArchivedNarrativeRecords(paths, card, narrative, cfg, ownerKey, withdrawals.refs);
+        archivedNarrativeRecords = view.records;
+        if (view.complete) archivedView = { ...view, key: archiveKey };
+      }
+      const value = output(renderMemoryCardView(card,
+        { config: cfg, platform, maxChars, now, narrative, archivedNarrativeRecords, qqWithdrawals:withdrawals.refs }, { withSources, ownerKey }));
+      if (memorySourceFileRevision(paths.json) !== cardRevision ||
+          qqMemoryWithdrawalSnapshot(paths.dir).revision !== withdrawals.revision ||
+          (narrativeFile && optionalRevision(narrativeFile) !== narration) ||
+          (archiveFile && optionalRevision(archiveFile) !== archive)) return empty;
+      cache.set(slot, { key, value });
+      return value;
+    } catch {
+      return empty;
+    }
+  };
+}
+
+function readArchivedNarrativeRecords(paths, card, narrative, cfg, ownerKey, qqWithdrawals) {
+  const active = new Set(card.records.map(record => record.id));
+  const restricted = restrictedMemorySourceRefs(card, { ownerAudience:true, qqWithdrawals });
+  const visible = visibleFor(card, 'pet', cfg, restricted, ownerKey);
+  const byId = new Map(visible.map(record => [record.id, record]));
+  const missing = new Set();
+  let available = 0;
+  // Twenty-eight already resolvable, newer episodes exclude every older candidate from both display windows.
+  const limit = PET_NARRATIVE_LIMITS.max + PET_NARRATIVE_LIMITS.maxTitles;
+  for (const episode of selectEpisodesForPrompt(narrative, { max: Infinity })) {
+    if (episode.inputRefs !== undefined) continue;
+    if (narrativeExcerpt(episode, byId, ownerKey)) {
+      if (++available === limit) break;
+    } else {
+      for (const id of episode.covers) if (!active.has(id)) missing.add(id);
+    }
+  }
+  const resolved = findEffectiveMemorySources(paths, [...missing], { boundedArchive: true });
+  const records = [...resolved]
+    .filter(([id, record]) => record?.id === id)
+    .map(([, record]) => normalizeArchivedRecord(record))
+    .filter(Boolean);
+  return { records, complete: resolved.size === missing.size };
 }
 
 /** 写叙事层（插件侧删除单条回忆用）；失败返回 false，不影响记忆卡本体。 */
@@ -2282,10 +2604,16 @@ export function memoryCardStatus(card, config = {}, now = Date.now(), options = 
   };
 }
 
-/** 维护后写盘：json + 人看的 md + QQ/B站 两份注入块。原子写，失败不覆盖旧文件。 */
+export function writeMemoryCardSnapshot(paths, card) {
+  setMemoryExportState(paths.markdown, false);
+  writeTextAtomic(paths.json, `${JSON.stringify(card, null, 2)}\n`);
+}
+
+/** 提交主卡，或从已提交的卡补写给人看的 Markdown 和三端兼容提示。 */
 export function saveMemoryCardOutputs(paths, card, config = {}, now = Date.now(), options = {}) {
   const cfg = normalizeMemoryCardConfig(config);
   fs.mkdirSync(paths.dir, { recursive: true });
+  retainMemorySourceRestrictions(card);
   // 叙事层由桥接写、这里只读：读到就渲染「我们一起经历过的」并摘掉被覆盖的原记录。
   // 读失败一律当空（记忆本体不能因为叙事文件坏了而不写）。
   // options.narrative 由维护器传入（一次读取、多处复用），没传就自己读。
@@ -2293,15 +2621,18 @@ export function saveMemoryCardOutputs(paths, card, config = {}, now = Date.now()
     ? options.narrative
     : readMemoryNarrative(paths.dir);
   const full = renderMemoryCard(card, { config: cfg, full: true, now, narrative });
-  const promptQq = renderMemoryCard(card, { config: cfg, platform: 'qq', maxChars: cfg.injectMaxChars.qq, now, narrative });
-  const promptBili = renderMemoryCard(card, { config: cfg, platform: 'bili', maxChars: cfg.injectMaxChars.bili, now, narrative });
-  // 桌宠专用注入块（2026-11-01）：只给桌宠对话/主动搭话读，QQ 侧不碰。
-  const promptPet = renderMemoryCard(card, { config: cfg, platform: 'pet', maxChars: cfg.injectMaxChars.pet, now, narrative });
-  writeTextAtomic(paths.json, `${JSON.stringify(card, null, 2)}\n`);
+  let withdrawals;
+  try { withdrawals = qqMemoryWithdrawalSnapshot(paths.dir); } catch { /* Preserve the local export. */ }
+  const prompt = platform => withdrawals ? renderMemoryCard(card,
+    {config:cfg,platform,maxChars:cfg.injectMaxChars[platform],now,narrative,qqWithdrawals:withdrawals.refs}) : '';
+  const [promptQq,promptBili,promptPet] = ['qq','bili','pet'].map(prompt);
+  if (options.exportsOnly) setMemoryExportState(paths.markdown, false);
+  else writeMemoryCardSnapshot(paths, card);
   writeTextAtomic(paths.markdown, `${full}\n`);
   writeTextAtomic(paths.promptQq, promptQq ? `${promptQq}\n` : '');
   writeTextAtomic(paths.promptBili, promptBili ? `${promptBili}\n` : '');
   writeTextAtomic(paths.promptPet, promptPet ? `${promptPet}\n` : '');
+  setMemoryExportState(paths.markdown, true, withdrawals?.revision ?? 'unavailable');
   return {
     full,
     promptQq,
@@ -2310,18 +2641,6 @@ export function saveMemoryCardOutputs(paths, card, config = {}, now = Date.now()
     // 状态和写盘必须同一口径：status.chars 恰好是刚写下去的 memory-card.md 字符数。
     status: memoryCardStatus(card, cfg, now, { narrative }),
   };
-}
-
-function writeTextAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, file);
-  } catch (error) {
-    try { fs.unlinkSync(tmp); } catch {}
-    throw error;
-  }
 }
 
 /**
@@ -2346,22 +2665,35 @@ export function maintainMemoryCard({
   // P1-1 容量口径唯一：叙事层只读一次，状态/压缩/写盘共用（避免「一处含叙事一处不含」）。
   const narrative = readMemoryNarrative(paths.dir);
   const bili = ingestBiliEntries(card, biliEntries, cfg, now);
-  if (bili.added) changed = true;
-  const cursorBefore = card.meta?.inboxCursor?.offset ?? null;
-  const qq = ingestInboxLines(card, inboxLines, cfg, now, { inboxCursor });
-  if (qq.added) changed = true;
-  // L0 原文库：maintain 是唯一读 inbox 的写者，顺带把本批原文落到 events/（只追加、id 幂等）。
+  if (bili.added || bili.relabeled) changed = true;
+  // L0 原文落盘确认后，才允许把同批 inbox 的游标写到卡里。
   const events = archiveInboxToEvents(paths, inboxLines, now);
+  if (events.error) throw new Error('归档本批记忆原文失败，保留 inbox 水位供下次重试');
+  if (card.meta.biliFrameReceiptRepair !== 1) {
+    try {
+      const repair = missingBiliFrameInboxLines(card, paths.dir, fullPaths && (refs=>findArchivedRecords(fullPaths,refs)));
+      if (repair.length) ingestInboxLines(card, repair, cfg, now);
+      card.meta.biliFrameReceiptRepair = 1;
+      changed = true;
+    } catch { /* Retry the legacy receipt repair next maintenance. */ }
+  }
+  const cursorBefore = JSON.stringify(card.meta?.inboxCursor ?? null);
+  const qq = ingestInboxLines(card, inboxLines, cfg, now, { inboxCursor });
+  // Feedback is optional. A locked or damaged learning store must not interrupt L0 archiving.
+  try { if (applyRecallFeedback(paths.dir,card.records)) changed = true; } catch {}
+  if (qq.added) changed = true;
   if (events.added) changed = true;
   // 水位推进本身要落盘，否则下一轮会重复读同一段（即使这批全是重复、0 条新增）。
-  if (inboxCursor && cursorBefore !== (card.meta?.inboxCursor?.offset ?? null)) changed = true;
+  if (inboxCursor && cursorBefore !== JSON.stringify(card.meta?.inboxCursor ?? null)) changed = true;
   // **先归档再衰减**：刚进来的旧记忆/冷门记忆也可能在同一次补跑里被忘掉。
-  // 全量卡是 JSONL：这里只 append 新行，不读整个档案、也不重写。
+  // 只追加尚未归档的 ID。上一次全量写成、但主卡未提交时也要补写归档标记。
+  const pendingFull = fullPaths ? card.records.filter(record => !record.fullArchivedAt) : [];
   const fullAdded = fullPaths ? archiveDecayedToFull(fullPaths, card, fullCfg, now) : 0;
-  if (fullAdded) changed = true;
+  if (pendingFull.some(record => record.fullArchivedAt)) changed = true;
   // 归档之后再淘汰（P1-4）：这时被删的记录一定已经进了全量档。
   let trimmed = 0;
   if (fullPaths) {
+    retainMemorySourceRestrictions(card);
     trimmed = trimMemoryCard(card, cfg, now);
     if (trimmed) changed = true;
   }
@@ -2395,44 +2727,35 @@ export function maintainMemoryCard({
     card.alerts.at = null;
     changed = true;
   }
-  // P2-19（2026-10-30）：没有变化时不重写 6 次渲染 + 5 个文件；只在输出缺失时强制写一次。
-  const outputsMissing = (() => {
-    try {
-      return !fs.existsSync(paths.json) || !fs.existsSync(paths.markdown) || !fs.existsSync(paths.promptQq) || !fs.existsSync(paths.promptPet);
-    } catch {
-      return true;
-    }
-  })();
-  if (!changed && !outputsMissing) {
-    return {
-      card,
-      changed: false,
-      noop: true,
-      bili: bili.added,
-      qq: Math.max(0, (qq.added || 0) - (qq.addedPet || 0)),
-      pet: qq.addedPet || 0,
-      events: events.added,
-      trimmed,
-      status,
-      full: fullPaths
-        ? { added: fullAdded, status: fullMemoryCardStatus(fullPaths, fullCfg, now), markdown: '' }
-        : null,
-    };
+  const commitCard = changed || !fs.existsSync(paths.json);
+  let withdrawalRevision = 'unavailable';
+  try { withdrawalRevision = qqMemoryWithdrawalSnapshot(paths.dir).revision; } catch { /* Mark model exports as unavailable. */ }
+  const refreshExports = commitCard || !memoryExportsComplete(paths.markdown,
+    [paths.promptQq, paths.promptBili, paths.promptPet],withdrawalRevision);
+  const refreshFull = fullPaths && (commitCard || !memoryExportsComplete(fullPaths.fullMarkdown));
+  if (commitCard) {
+    card.lastMaintenanceAt = iso(now);
+    card.updatedAt = iso(now);
   }
-  card.lastMaintenanceAt = iso(now);
-  card.updatedAt = iso(now);
-  const saved = saveMemoryCardOutputs(paths, card, cfg, now, { narrative });
-  const fullSaved = fullPaths ? saveFullMemoryCard(fullPaths, fullCfg, now) : null;
+  const saved = refreshExports
+    ? saveMemoryCardOutputs(paths, card, cfg, now, { narrative, exportsOnly: !commitCard }) : null;
+  const fullSaved = refreshFull ? saveFullMemoryCard(fullPaths, fullCfg, now) : null;
   return {
     card,
     changed,
+    ...(!refreshExports && !refreshFull ? { noop: true } : {}),
     bili: bili.added,
     qq: Math.max(0, (qq.added || 0) - (qq.addedPet || 0)),
     pet: qq.addedPet || 0,
     events: events.added,
     trimmed,
+    status,
     ...saved,
-    full: fullSaved ? { added: fullAdded, status: fullSaved.status, markdown: fullSaved.markdown } : null,
+    full: fullPaths ? {
+      added: fullAdded,
+      status: fullSaved?.status ?? fullMemoryCardStatus(fullPaths, fullCfg, now),
+      markdown: fullSaved?.markdown ?? '',
+    } : null,
   };
 }
 
@@ -2464,59 +2787,75 @@ export function addManualMemory(card, { text, title = '', importance, scope = 'q
  * 现在按字节水位读，返回 { lines, nextCursor }；调用方把 nextCursor 存进
  * card.meta.inboxCursor（maintainMemoryCard 落盘）。
  *
- * 轮转（桥接把当前文件 rename 成 .1，并写 `.rotated` 标记）：
- *   · 游标还在旧文件 → 把 .1 + 新文件一起读（取最后 maxLines 行），重复交给
- *     inboxSeen/findDuplicate 去重。宁可重读，不能漏读。
- *   · 旧版本留下的 .1（没有标记）用「当前文件比游标短」兜底识别。
+ * 轮转仅改文件名。按物理文件身份追踪各段已经提交的字节，不依赖可能被并发覆盖的标记。
+ * 旧版本的 .1 仍会读取；`.rotated` 只用于判断旧游标能否继续应用于当前文件。
  */
 export function readInboxSince(paths, cursor = null, { maxLines = 4000 } = {}) {
-  const limit = Math.max(1, Number(maxLines) || 4000);
-  const readBuffer = (file) => { try { return fs.readFileSync(file); } catch { return null; } };
+  const limit = Math.max(1, Math.trunc(Number(maxLines)) || 4000);
+  const basename = path.basename(paths.inbox);
+  const dir = path.dirname(paths.inbox);
+  let pending;
+  try {
+    pending = fs.readdirSync(dir).filter(name => name.startsWith(`${basename}.queued-`)
+      && /^\d+-\d+-[\da-f-]{36}$/.test(name.slice(basename.length + 8))).sort();
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    pending = [];
+  }
   const marker = (() => {
     try { return JSON.parse(fs.readFileSync(`${paths.inbox}.rotated`, 'utf8')); } catch { return null; }
   })();
-  const current = readBuffer(paths.inbox) ?? Buffer.alloc(0);
-  const hasCursor = cursor && Number.isFinite(Number(cursor.offset));
-  const offset = hasCursor ? Math.max(0, Math.min(Number(cursor.offset), current.length)) : 0;
-  const cursorRotatedAt = Number(hasCursor ? cursor.rotatedAt : 0) || 0;
+  const cursorRotatedAt = Number(cursor?.rotatedAt) || 0;
   const markerAt = Number(marker?.at) || 0;
-  const rotated = Boolean(markerAt > cursorRotatedAt) || Boolean(hasCursor && current.length < Number(cursor.offset));
-  if (rotated) {
-    const previous = readBuffer(`${paths.inbox}.1`);
-    const all = [];
-    for (const buffer of [previous, current]) {
-      if (!buffer) continue;
-      for (const line of buffer.toString('utf8').split('\n')) {
-        const text = line.trim();
-        if (text) all.push(text);
-      }
-    }
-    return {
-      lines: all.slice(-limit),
-      rotated: true,
-      nextCursor: { offset: current.length, size: current.length, rotatedAt: markerAt || cursorRotatedAt },
-    };
-  }
-  const buffer = current.subarray(offset);
-  const text = buffer.toString('utf8');
+  const hasTrackedFiles = Boolean(cursor?.segments);
+  const segments = { ...cursor?.segments };
   const lines = [];
-  let position = 0;
-  while (position < text.length && lines.length < limit) {
-    const newline = text.indexOf('\n', position);
-    if (newline < 0) break; // 半行（桥接正在写）：留到下一轮，不推进游标
-    const line = text.slice(position, newline).trim();
-    position = newline + 1;
-    if (line) lines.push(line);
+  const visited = new Set();
+  let fileId = '';
+  let size = 0;
+  let rotated = markerAt > cursorRotatedAt;
+  const files = [`${paths.inbox}.1`, ...pending.map(name => path.join(dir, name)), paths.inbox];
+  for (const file of files) {
+    let fd;
+    try { fd = fs.openSync(file, 'r'); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    try {
+      const stat = fs.fstatSync(fd, { bigint: true });
+      const id = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+      const bytes = Number(stat.size);
+      const active = file === paths.inbox;
+      if (active) {
+        fileId = id;
+        size = bytes;
+        if (cursor?.fileId && cursor.fileId !== fileId) rotated = true;
+      }
+      if (visited.has(id)) continue;
+      visited.add(id);
+      let offset = Number(segments[id]) || 0;
+      if (active && !hasTrackedFiles && !rotated && !pending.length) offset = Number(cursor?.offset) || 0;
+      if (offset < 0 || offset > bytes) {
+        offset = 0;
+        if (active) rotated = true;
+      }
+      if (offset < bytes && lines.length < limit) {
+        const buffer = fs.readFileSync(fd).subarray(0, bytes);
+        while (offset < buffer.length && lines.length < limit) {
+          const end = buffer.indexOf(10, offset);
+          if (end === -1) break;
+          const line = buffer.toString('utf8', offset, end).trim();
+          offset = end + 1;
+          if (line) lines.push(line);
+        }
+      }
+      segments[id] = offset;
+    } finally {
+      fs.closeSync(fd);
+    }
   }
-  const consumed = Buffer.byteLength(text.slice(0, position), 'utf8');
   return {
     lines,
-    rotated: false,
-    nextCursor: {
-      offset: offset + consumed,
-      size: current.length,
-      rotatedAt: cursorRotatedAt,
-    },
+    rotated,
+    nextCursor: { offset: segments[fileId] ?? 0, size, rotatedAt: Math.max(markerAt, cursorRotatedAt), fileId, segments },
   };
 }
 
@@ -2532,34 +2871,43 @@ export function archiveInboxToEvents(paths, lines, now = Date.now()) {
   const dir = path.join(paths.dir, 'events');
   const indexDir = path.join(dir, 'index');
   const idsPath = path.join(indexDir, 'ids.txt');
+  if (!Array.isArray(lines) || !lines.length) return { added: 0, skipped: 0, dir };
   let added = 0;
   let skipped = 0;
   try {
     fs.mkdirSync(indexDir, { recursive: true });
-    const seen = new Set();
-    try {
-      for (const line of fs.readFileSync(idsPath, 'utf8').split('\n')) {
-        const id = line.trim();
-        if (id) seen.add(id);
-      }
-    } catch {}
+    let storedIds = '';
+    try { storedIds = fs.readFileSync(idsPath, 'utf8'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    // Legacy append-only index files could end in a partial id.
+    const committedIds = storedIds.slice(0, storedIds.lastIndexOf('\n') + 1);
+    const seen = new Set(committedIds.split('\n').filter(Boolean));
     const fresh = [];
-    for (const line of Array.isArray(lines) ? lines : []) {
+    for (const line of lines) {
       let item;
       try { item = JSON.parse(String(line ?? '').trim()); } catch { continue; }
       if (!item || typeof item !== 'object') continue;
       const text = String(item.text ?? '').trim();
       if (!text) continue;
       const at = timeOf(item.at, now);
-      const platform = String(item.platform ?? '').toLowerCase() === 'pet' ? 'pet' : 'qq';
+      const rawPlatform = String(item.platform ?? '').toLowerCase();
+      const platform = ['pet', 'bili'].includes(rawPlatform) ? rawPlatform : 'qq';
       const key = platform === 'pet' ? 'pet' : String(item.conversationKey ?? '');
       const messageId = String(item.messageId ?? '').trim();
       const messageSeq = String(item.messageSeq ?? '').trim();
-      const id = `${platform}:${key}:${messageId || messageSeq || hash(`${iso(at)}|${text}`, 16)}`;
+      const replyTo = platform === 'qq' && item.isSelf === true && item.reason === 'sent-reply'
+        ? confirmedQqReplyTarget(item.messageId,item.replyToMessageId) : '';
+      const biliSource = platform === 'bili' && item.isSelf === true ? biliExperienceSource(item.kind,item.messageId,text) : null;
+      // Frames and thoughts can refer to the same video. Their source IDs
+      // distinguish the thought text and keep the existing frame ID intact.
+      const reference = item.kind === 'shared-thought' && biliSource?.bvid ? biliSource.sourceId
+        : (messageId || messageSeq || hash(`${iso(at)}|${text}`, 16));
+      const id = `${platform}:${key}:${reference}`;
       if (seen.has(id)) { skipped += 1; continue; }
       seen.add(id);
       fresh.push({
         id,
+        ...(biliSource ? {sourceId:biliSource.sourceId} : {}),
         v: 1,
         at,
         platform,
@@ -2570,8 +2918,15 @@ export function archiveInboxToEvents(paths, lines, now = Date.now()) {
         senderId: String(item.senderId ?? ''),
         isOwner: item.isOwner === true,
         isSelf: item.isSelf === true,
+        private: item.private === true || item.kind === 'private',
+        audience: normalizeAudience(item.audience),
+        sensitive: item.sensitive === true || SENSITIVE_TOPIC_RE.test(text),
+        ...(localOnlyMemory(item) ? {localOnly:true} : {}),
+        reason: String(biliSource ? item.kind : (item.reason || 'legacy-unspecified')).slice(0,64),
         messageId,
         messageSeq,
+        ...(platform === 'pet' && typeof item.replyToMessageId === 'string' ? {replyToMessageId:item.replyToMessageId} : {}),
+        ...(replyTo ? {replyToMessageId:replyTo} : {}),
         text: text.slice(0, 4000),
       });
     }
@@ -2584,38 +2939,61 @@ export function archiveInboxToEvents(paths, lines, now = Date.now()) {
       byShard.get(shard).push(rec);
     }
     for (const [shard, recs] of byShard) {
-      fs.appendFileSync(path.join(dir, `${shard}.jsonl`), `${recs.map((r) => JSON.stringify(r)).join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
+      const file = path.join(dir, `${shard}.jsonl`);
+      let raw = '';
+      try { raw = fs.readFileSync(file, 'utf8'); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      // The shard may already contain this event if a previous pass failed before writing ids.txt.
+      const remaining = new Set(recs.map(record => record.id));
+      for (const line of raw.split('\n')) {
+        if (!remaining.size) break;
+        try { remaining.delete(JSON.parse(line)?.id); } catch {}
+      }
+      const missing = recs.filter(record => remaining.has(record.id));
+      if (missing.length) {
+        const separator = raw && !raw.endsWith('\n') ? '\n' : '';
+        fs.appendFileSync(file, `${separator}${missing.map(record => JSON.stringify(record)).join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
+      }
+      added += missing.length;
+      skipped += recs.length - missing.length;
     }
-    fs.appendFileSync(idsPath, `${fresh.map((r) => r.id).join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
-    added = fresh.length;
+    writeTextAtomic(idsPath, `${committedIds}${fresh.map(record => record.id).join('\n')}\n`);
   } catch {
     return { added: 0, skipped, dir, error: true };
   }
   return { added, skipped, dir };
 }
 
-/** 桥接进程调用：把一条 QQ 事件追加到 inbox（只追加，不做重活）。 */
+let lastInboxRotationAt = 0;
+
+/** 平台进程调用：把一条事件追加到 inbox。 */
 export function appendMemoryInboxEvent(paths, event = {}, { maxBytes = 1024 * 1024 } = {}) {
   try {
-    const text = redactForMemory(event.text, { scope: 'qq', maxChars: 500 });
+    const bili = event.platform === 'bili';
+    if (bili && (event.private || event.isSelf !== true || !['frames', 'shared-thought'].includes(event.kind))) return false;
+    const text = redactForMemory(event.text, { scope: bili ? 'bili' : 'qq', maxChars: 500 });
     if (!text || text.startsWith('/')) return false;
+    const replyTo = !bili && event.platform !== 'pet' && event.isSelf === true
+      ? confirmedQqReplyTarget(event.messageId,event.replyToMessageId) : '';
     fs.mkdirSync(paths.dir, { recursive: true });
     try {
       const stat = fs.statSync(paths.inbox);
       if (stat.size > maxBytes) {
-        try { fs.rmSync(`${paths.inbox}.1`, { force: true }); } catch {}
-        fs.renameSync(paths.inbox, `${paths.inbox}.1`);
-        // P1-5：写轮转标记，读取方才能知道「游标所在的旧文件被换走了」，
-        // 从而把 .1 的剩余段也读掉；没有标记只能靠文件长度猜。
-        try {
-          fs.writeFileSync(`${paths.inbox}.rotated`, JSON.stringify({ at: Date.now(), size: stat.size }), { encoding: 'utf8', mode: 0o600 });
-        } catch {}
+        // 各进程使用不同目标名，维护器滞后时也保留未消费过的旧段。
+        lastInboxRotationAt = Math.max(Date.now(), lastInboxRotationAt + 1);
+        fs.renameSync(paths.inbox, `${paths.inbox}.queued-${lastInboxRotationAt}-${process.pid}-${crypto.randomUUID()}`);
       }
     } catch {}
     const line = JSON.stringify({
       at: iso(timeOf(event.at, Date.now())),
-      platform: event.platform === 'pet' ? 'pet' : 'qq',
-      kind: event.kind === 'private' ? 'private' : 'group',
+      platform: bili ? 'bili' : event.platform === 'pet' ? 'pet' : 'qq',
+      kind: bili ? event.kind : event.kind === 'private' ? 'private' : 'group',
+      reason: bili ? event.kind : event.platform === 'pet' ? (event.isSelf ? 'pet-response' : 'pet-owner') :
+        event.isSelf ? 'sent-reply' : event.isOwner ? 'owner-message' : event.quoteSelf ? 'quoted-reply' :
+        event.kind === 'private' ? 'friend-long-message' : event.direct ? 'direct-address' : 'noteworthy-group-message',
+      audience: normalizeAudience(event.audience),
+      sensitive: event.sensitive === true,
+      ...(localOnlyMemory(event) ? {localOnly:true} : {}),
       sender: short(event.sender ?? '', 40),
       senderId: String(event.senderId ?? ''),
       groupId: String(event.groupId ?? ''),
@@ -2627,6 +3005,8 @@ export function appendMemoryInboxEvent(paths, event = {}, { maxBytes = 1024 * 10
       quoteSelf: event.quoteSelf === true,
       messageId: String(event.messageId ?? ''),
       messageSeq: String(event.messageSeq ?? ''),
+      ...(event.platform === 'pet' && typeof event.replyToMessageId === 'string' ? {replyToMessageId:event.replyToMessageId} : {}),
+      ...(replyTo ? {replyToMessageId:replyTo} : {}),
       text,
     });
     fs.appendFileSync(paths.inbox, `${line}\n`, { encoding: 'utf8', mode: 0o600 });

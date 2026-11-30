@@ -14,6 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { screenUsageReceiptId } from '../../../src/daily-usage-ledger.js';
 import { readQqConfig } from './store.js';
 import { captureScreen } from './screen-capture.js';
 import {
@@ -146,12 +147,13 @@ export function createScreenWatchService({
     return fromEnv ? String(fromEnv) : '';
   }
 
-  function recordUsage(cfg, usage, ms) {
+  function recordUsage(cfg, usage, ms, reason) {
     if (!usage || !tokenBudget?.recordExternalUsage) return;
     try {
       tokenBudget.recordExternalUsage({
         category: 'other',
         sessionId: 'pet-screen',
+        receiptId: screenUsageReceiptId(reason),
         model: cfg.model,
         usage,
         at: Date.now(),
@@ -163,7 +165,7 @@ export function createScreenWatchService({
     if (ms) pluginLog(`[pet-screen] 视觉调用 ${ms}ms，${usage.inputTokens}+${usage.outputTokens} tokens`);
   }
 
-  async function visionLook(buffer, cfg, ownerName) {
+  async function visionLook(buffer, cfg, ownerName, reason) {
     const key = await resolveApiKey(cfg.apiKeyRef);
     if (!key) {
       const error = new Error(`没有配置视觉模型密钥（${cfg.apiKeyRef}）：在 DSH 凭据里配一个就能用`);
@@ -198,14 +200,24 @@ export function createScreenWatchService({
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(cfg.timeoutMs),
     });
+    async function accountFailedResponse(response, startedAt) {
+      const text = await response.text().catch(() => '');
+      let usage = null;
+      try { usage = usageOf(JSON.parse(text)?.usage); } catch { /* No reported usage. */ }
+      recordUsage(cfg, usage, Date.now() - startedAt, reason);
+      return text;
+    }
+    let attemptStarted = started;
     let response = await send(body);
     // 不太标准的兼容端点可能不认 thinking / chat_template_kwargs（400/422）：去掉再试一次，别整轮看不到。
     if (!response.ok && (response.status === 400 || response.status === 422)) {
+      await accountFailedResponse(response, attemptStarted);
       const { thinking: _thinking, chat_template_kwargs: _tw, ...fallbackBody } = body;
+      attemptStarted = Date.now();
       response = await send(fallbackBody);
     }
     if (!response.ok) {
-      const text = await response.text().catch(() => '');
+      const text = await accountFailedResponse(response, attemptStarted);
       const error = new Error(`视觉接口 HTTP ${response.status}${text ? `：${text.slice(0, 120)}` : ''}`);
       error.code = 'vision-http';
       throw error;
@@ -225,7 +237,7 @@ export function createScreenWatchService({
       verdict.error = `视觉模型没有返回可解析的 JSON${finish ? `（finish=${finish}）` : ''}`;
     }
     const usage = usageOf(payload?.usage);
-    recordUsage(cfg, usage, Date.now() - started);
+    recordUsage(cfg, usage, Date.now() - attemptStarted, reason);
     return { verdict, ms: Date.now() - started, usage, model: cfg.model };
   }
 
@@ -274,7 +286,7 @@ export function createScreenWatchService({
           last = { ...last, ok: true, at: Date.now(), cached: true, captureMs: captured.ms, error: '' };
           return last;
         }
-        const vision = await visionLook(captured.buffer, cfg, ownerName);
+        const vision = await visionLook(captured.buffer, cfg, ownerName, reason);
         last = {
           ok: true,
           at: Date.now(),

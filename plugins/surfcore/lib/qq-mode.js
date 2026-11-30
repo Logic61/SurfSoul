@@ -12,6 +12,7 @@
  * 所以它不是第二个用户插件，只是把旧 qq-mode-console 的 host 半并进来。
  * 设置窗口本身在 surfcore 的 client 半；这里不注册任何 UI。
  */
+import { selectableRunModes } from '../../../src/qq-run-modes.js';
 import { createRequire } from 'node:module';
 
 // ⚠️ 工程坑：仓库里钉的 @deepseek-ai/schemastery@3.18.1 只发布了 lib/index.cjs，
@@ -25,13 +26,8 @@ export const name = 'surfcore/qq-mode';
 export const inject = ['settings'];
 
 export const Config = z.object({
-  mode: z.union([
-    z.const('chat'),
-    z.const('closed-agent'),
-    z.const('reserved'),
-    z.const('reserved2'),
-    z.const('simulation'),
-  ]).default('reserved2').extra('volatile', true),
+  // Keep schema compatibility for saved configurations. Explicit off removes legacy entries everywhere.
+  mode: z.union(selectableRunModes(process.env.SURFCORE_QQ_LEGACY_MODES === 'off' ? 'off' : 'on').map(name => z.const(name))).default('reserved2').extra('volatile', true),
   ownerQQ: z.string().description('管理员 QQ（ownerQQ）；留空表示不通过 DSH 设置覆盖 config.json').extra('volatile', true),
 });
 

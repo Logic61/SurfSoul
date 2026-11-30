@@ -89,9 +89,9 @@ export function refreshCodexCatalog() {
 
 // DSH owns the session and tool execution. QQ input is sent only after the
 // ephemeral thread is ready and the CLI confirms it has no external tools.
-export async function codexTurn({ model, system, input, schema, signal, effort, purpose }) {
+export async function codexTurn({ model, system, input, inputForSubmit, schema, signal, effort, purpose }, { withServer = withCodexServer } = {}) {
   const compaction=purpose==='compaction';
-  return withCodexServer(async ({request,cwd,subscribe}) => {
+  return withServer(async ({request,cwd,subscribe}) => {
     const config = (await request('config/read',{cwd,includeLayers:false})).config;
     const overrides = Object.fromEntries(Object.keys(config.mcp_servers || {}).map(k=>['mcp_servers.'+k+'.enabled',false]));
     const start = await request('thread/start',{model,modelProvider:'openai',allowProviderModelFallback:false,
@@ -116,7 +116,8 @@ export async function codexTurn({ model, system, input, schema, signal, effort, 
         else reject(new Error('Codex turn ' + p.turn.status));
       }
     }));
-    await Promise.all([request('turn/start',{threadId:thread,input,...(compaction?{}:{outputSchema:schema}),effort,environments:[],approvalPolicy:'never'}), finished]);
+    await Promise.all([request('turn/start',{threadId:thread,input:inputForSubmit?.() ?? input,
+      ...(compaction?{}:{outputSchema:schema}),effort,environments:[],approvalPolicy:'never'}), finished]);
     return {output:compaction?output:JSON.parse(output),usage};
   }, signal, 120000);
 }

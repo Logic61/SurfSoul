@@ -1,3 +1,4 @@
+import { recordInputMetrics } from './input-metrics.js'
 /**
  * 自主生物钟（2026-10-18 加，主人要求）——
  *
@@ -20,25 +21,30 @@ import path from 'node:path'
 import os from 'node:os'
 import { execFile } from 'node:child_process'
 // 收件箱读取复用工具链的实现（避免在插件里再抄一份 B站 接口 ✓）
-import { pullFeed, makeHeaders } from '../tools/lib/msgfeed.mjs'
+import { createIncomingReplyReader, formatIncomingReply, makeHeaders } from '../tools/lib/msgfeed.mjs'
 import { kindsNow, dynamicsEnabled, dynamicsGapMin, slotOf, CATCHUP_DAY } from '../tools/lib/kinds.mjs'
 import { freeLimits } from '../tools/lib/limits.mjs'
 import { config } from '../tools/lib/config.mjs'
+import { biliConfigPath } from '../tools/lib/bili-config-path.mjs'
+import { biliSandbox } from '../tools/lib/bili-schema.mjs'
 import { pendingCount as attackPending } from '../tools/lib/attacks.mjs'
 import { pinOf, noteOf } from '../tools/lib/pins.mjs'
-import { markScheduleSlot } from '../tools/lib/night-schedule.mjs'
+import { createBiliNightAdmissions, hasBiliHostReceipt, plannedSlot } from './bili-night-admissions.js'
+import { createCommentInbox } from './bili-comment-inbox.js'
+import { makeBiliActionQuestionPacket } from './bili-action-packet.js'
 import {
   BILI_ALIGNMENT_FILE, BILI_CONFIG, QQ_STATE_DIR,
 } from './paths.js'
 import { resolvePersonaFile } from './persona.js'
+import { biliGrowthSnapshot } from './bili-growth-context.js'
 import { readUnified } from './store.js'
 import { memoryCardPromptBlock } from './memory-card.js'
 import { readQqForBili } from './memory.js'
 import { buildSelfIdentityBlock, readQqSelfIdentity } from '../../../src/self-identity.js'
 import { adminFromSources, adminPromptBlock } from '../../../src/admin-identity.js'
-import { activeMemoryPaths, activePlatformStateDir } from '../../../src/character-persona.js'
+import { activeMemoryPaths, activePlatformStateDir, readCurrentCharacter } from '../../../src/character-persona.js'
 import { applyManagedSettings, compactLifeState, publishRuntimeEvidence, settingsRevision } from '../../../src/life-settings/runtime.js'
-import { plannedWakeTime } from './life-runtime.js'
+import { nightSettingsFingerprint, plannedWakeTime } from './life-runtime.js'
 
 /**
  * B站 运行时证据发布器（节流）：
@@ -104,7 +110,7 @@ function personaCardBlock() {
   const file = resolvePersonaFile()
   const card = readTextFile(file)
   if (!card) {
-    const cfg = (() => { try { return JSON.parse(fs.readFileSync(path.join(os.homedir(), '.dsh', 'surfcore', 'bili.config.json'), 'utf8')) } catch { return {} } })()
+    const cfg = (() => { try { return JSON.parse(fs.readFileSync(BILI_CONFIG, 'utf8')) } catch { return {} } })()
     const p = cfg.persona ?? {}
     const bits = []
     if (p.name) bits.push(`你是「${p.name}」`)
@@ -161,7 +167,7 @@ function selfIdentityBlockForBili() {
 export function adminBlockForBili() {
   const home = os.homedir()
   const dshHome = process.env.DSH_HOME || path.join(home, '.dsh')
-  const cfgPath = process.env.SURFCORE_BILI_CONFIG || path.join(dshHome, 'surfcore', 'bili.config.json')
+  const cfgPath = biliConfigPath(dshHome)
   let bili = {}
   try { bili = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) } catch {}
   // 合体层还没写过 admin 时不能把默认空串当成"显式清空"，否则 B站 的 owner.mid 会被覆盖掉。
@@ -184,8 +190,6 @@ function qqMemoryBlockForBili() {
 
 /** 记忆卡（B站侧）：只拿公开冲浪记忆 + 共享锚点，不含 QQ 私事（隐私边界）。 */
 function memoryCardBlockForBili() {
-  const unified = readUnified().config
-  if (unified.memoryCard?.enabled === false) return ''
   return memoryCardPromptBlock('bili')
 }
 
@@ -219,7 +223,27 @@ function docMemoryLines() {
 }
 
 /** 每次唤醒都放在最前面的合体上下文（顺序：人设 → 自我锚点 → 管理员 → 对齐 → QQ 记忆 → 记忆卡）。 */
-function identityContextLines() {
+export function createBiliIdentityReceipt() {
+  let previous
+  let generation = 0
+  return {
+    reset() { previous = undefined; generation++ },
+    prepare(identity) {
+      const epoch = generation
+      const blocks = identity.map((value, i) => ({
+        label:identityLabels[i], chars:value?.length || 0, changed:value !== previous?.[i]
+      }))
+      const revised = identity.flatMap((value, i) => {
+        if (!blocks[i].changed) return []
+        if (value) return [value]
+        return previous?.[i] ? ['【已撤回的背景】' + identityLabels[i] + '：停止沿用旧内容。'] : []
+      })
+      return {revised, blocks, accept() { if (epoch === generation) previous = identity }}
+    }
+  }
+}
+const identityLabels = ['人格','身份','管理员','身份对齐','QQ近况','记忆卡','成长投影']
+function identityContextLines(role, growthAtRequest) {
   return [
     personaCardBlock(),
     selfIdentityBlockForBili(),
@@ -227,7 +251,8 @@ function identityContextLines() {
     alignmentBlockForBili(),
     qqMemoryBlockForBili(),
     memoryCardBlockForBili(),
-  ].filter(Boolean)
+    growthAtRequest ? '' : biliGrowthSnapshot(role),
+  ]
 }
 
 /** 今天已经搭了几条话（读账本，给唤醒提示看进度） */
@@ -250,7 +275,7 @@ const limitsNow = () => freeLimits(config())
 function silenceLines() {
   const home = os.homedir()
   const dshHome = process.env.DSH_HOME || path.join(home, ".dsh")
-  const cfgPath = process.env.SURFCORE_BILI_CONFIG || path.join(dshHome, "surfcore", "bili.config.json")
+  const cfgPath = biliConfigPath(dshHome)
   let cfg = {}
   try { cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")) } catch {}
   let fb = {}
@@ -313,7 +338,7 @@ function diaryPushLines() {
   const dshHome = process.env.DSH_HOME || path.join(home, ".dsh")
   // 2026-10-22 审计：这里少了一层 "surfcore"，读不到 bili.config.json，
   // 于是「设置页关掉推送日记」被静默忽略。与 silenceLines() 的路径保持一致。
-  const cfgPath = process.env.SURFCORE_BILI_CONFIG || path.join(dshHome, "surfcore", "bili.config.json")
+  const cfgPath = biliConfigPath(dshHome)
   let cfg = {}
   try { cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")) } catch {}
   return cfg.diary?.push === false
@@ -328,12 +353,10 @@ function wakePrompt(st, tools = '') {
   const K = kindsNow(B)
   const bestSlot = `${String(K.best.slot).padStart(2, '0')}:00`
   const capText = (n) => (Number(n) > 0 ? n : '不限')
-  const identity = identityContextLines()
   return [
     `【生物钟】你醒了 —— ${st.atText ?? ''}${st.window ? `（窗口 ${st.window}${st.withinWindow ? ' · ' + st.withinWindow : ''}）` : ''}。`,
     '',
-    ...(identity.length ? [...identity, ''] : []),
-    // 2026-10-20：她的会话 cwd 是**用户主目录**，那里没有 bili.mjs ✗
+    // 2026-10-20：她的会话 cwd 是自己的工作目录，那里没有 bili.mjs ✗
     //   → 每条提示都带上工具链的绝对路径，别让她满盘找（她真的找过，还超时了 ✗）
     ...(tools ? [`［工具］所有命令都用这一条：\`${tools}\`（下面写 "bili.mjs" 的都指它）—— 别去别处找 ✗`, ''] : []),
     // 2026-10-20：先告诉她"冷了几天"，再给流程 —— 心情在前，任务在后 ✓
@@ -350,119 +373,21 @@ function wakePrompt(st, tools = '') {
       ]
     })(),
     ...silenceLines(),
-    '按 AGENTS.md 的「看的那晚」流程走一遍（不要等我说话，直接做）：',
-    '⭐ **本轮硬规则（2026-10-23 主人定）：至少发一条主动评论（见 4.7）；鱼群泛滥时强制聚拢，不许以“没有可聚拢鱼楼”跳过；额度/冷却满了除外。**',
-    '1) `node bili.mjs deps` —— 体检红着就报备我、只做读、别对外发',
-    '2) 读两本日记（`~/.dsh/surfcore/bili/whale-diary.md` + `whale-diary-private.md`）',
-    ...docMemoryLines(),
-    // 2026-10-20：feed 已默认多源（搜索+热门+排行+关注）+ 去播放量偏向 + 偏好命中权重 ✓
-    // 2026-10-23：feed 改成按「口味权重」分名额 + 排除观看历史/最近推过的 + 搜索页轮换。
-    '3) `feed` 选题（≤5 条）→ 对这 5 条跑 `debrief --no-frames`',
-    '   （按设置页的「口味权重」分配条数、偏好之间轮转；看过的/最近推过的自动排除，**不看播放量** ✓）',
-    '   3.2) 如果你发现自己总在看同一类：不要自己改配置文件 —— 让主人去设置页「B站 → 口味权重 / 一键抓取」调低那个词、调高别的。',
-    '   3.5) ⭐ 如果 `feed` 没有新内容（全是看过的/候选不够）→ **不要硬重复深读、不要为了凑数**；',
-    '        写一段日记或扫一眼消息就按“轻醒”收工，保住这一趟的质量 ✓',
-    // 2026-10-30（C-1 + 路线 A）：深读拆成「文字五路（debrief --no-frames）+ 分镜」。
-    //   A（本机装了 dsh-video-storyboard 原生工具）：只下载 → 直接调 video_storyboard，图进上下文；
-    //   C-1（没装/没工具面）：一条 watch-storyboard 出图 + 清单，插件缺失自动降级九宫格。
-    '4) 挑 2–3 条深读：先 `debrief <BV> --no-frames` 拿文字五路（封面/官方字幕/弹幕热区/热评），',
-    '   再看本轮工具面：**有 `video_storyboard` 原生工具就走下面两步（图直接进上下文，最好用）**：',
-    '   ① `watch-storyboard <BV> --download-only` → 拿到它打印的 `MP4:` / `SUBS:` 两个路径',
-    '   ② `video_storyboard({ input: <MP4>, transcriptFile: <SUBS>, cells: 9, detail: "med" })`（没有 SUBS 就不传 transcriptFile）',
-    '   ③ 之后引用画面说「第 N 格」；读小字/界面细节用 `video_zoom({ input: <MP4>, cellId: N, cells: 4 })` —— **别重抽全片** ✗',
-    '   没有 `video_storyboard` 工具时，退回一条命令出图：`watch-storyboard <BV>`（插件缺失会自动降级九宫格）',
-    // 2026-10-20：收藏 ≠ 低配的分享 ✓ 它是「我想留着」（内向），和分享（外向）并列
-    '4.5) 深读的那几条里，如果某条「我想留着」→ `fav <BV> --reason "…" --dry` → `--go`',
-    '     判据（缺一条就别收 ✗）：① 三个月后还会想点开 ② 说得出为什么留（≥6 字）③ 同类已 ≥2 条要 --better',
-    '     ⚠️ 一天最多 3 条 · 同一视频 30 天一次 · **收藏不占分享额度** ✓ 但它会成为你下次选题的口味信号 ✓',
-    '     ⚠️ 「好看但看完就完」的不收 ✗ —— 收藏夹要密度不要数量 ✓',
-    // 2026-10-23（用户定）：**给鱼点赞要能独立发生**，不要只绑在“发评论”后面。
-    '4.6) ⭐ **给鱼点赞**（看完后独立做，不是每条都点）：深读的 BV 里评论多的，跑 `fish-guard like --bvid <BV> --dry` 看目标 → 去掉 `--dry` 真点',
-    '     ⚠️ 每天最多 6 个 · 每次最多 4 个 · 两次之间有随机间隔；遇到风控会自己停并记下原因，别硬刷 ✗',
-    '     （设置页「鱼群保护 · 运行状态」能看到今天赞了几条、上次失败在哪个 code）',
-    // 2026-10-23（主人定）：**每次醒来至少发一条主动评论**，鱼群泛滥时强制聚拢。
-    //   以前 4.7 是"有话说就说"；现在改成硬规则，避免她看到鱼多就整轮不说话。
-    '4.7) ⭐ **每次醒来至少发一条主动评论（2026-10-23 主人定的硬规则）**：',
-    '     看完想吐槽/想夸/想接梗/想补充 → 直接发一条普通评论（不 @ 我，是你自己在说话）：',
-    '     `recon <BV>` 拿 aid → `comment --oid <aid> --bvid <BV> --message "…" --auto --dry` → 改成 `--go` → `thread` 复核 ✓',
-    `     ⚠️ **鱼群泛滥时默认强制聚拢**（当前设置：${B.fishGuard?.forceGather === false ? '关；要强制就加 --force-gather' : '开'}）：就算没有“回复少/新鲜/没回过”的鱼楼，也强行挑一条鱼楼回；`,
-    '        **不许拿“没有可聚拢鱼楼”当理由不发**。设置页「鱼群保护 → 每次醒来强制聚拢」默认开；仍占主动评论额度 ✓',
-    '     ⚠️ **不带 --share 才是普通评论**；带 --share 才是"分享给我"（那条才要评分 + rank 1 + @ 我 ✓）',
-    '     ⚠️ 分寸：**代码硬上限** 一天 ' + capText(L.daily) + ' 条 · 任意两条隔 ' + L.globalMin + ' 分钟 · 同一 UP ' + L.perUpMin + ' 分钟 1 条 · 同一视频 ' + L.perVideoMin + ' 分钟 1 条',
-    '        （额度/冷却满了就停，别硬刷；这不是“强制”能绕过的 ✓）',
-    // 2026-10-20（用户定）：**热评也能搭话** —— 挂在别人评论下面的楼中楼，不是顶层 ✓
-    '4.8) ⭐ **搭话**：`debrief` 的热评里，有人说到你心坎里 / 有明显错漏 / 想接个梗 → 回他一句：',
-    '     `comment --oid <aid> --bvid <BV> --root <rpid> --parent <rpid> --message "…" --auto --ta --dry` → `--go`',
-    '     ⚠️ **必须带 `--ta`** —— 那是"我去搭别人"的账（' + capText(L.taDaily) + ' 条/天）；不带 `--ta` 的楼中楼算"回找我的人"（另一本账）✗',
-    '     ⚠️ 这是**楼中楼**（挂在对方那条评论下面），rpid 就是 debrief 里那个 rpid（root 和 parent 填同一个）',
-    '     ⚠️ 硬上限：一天 ' + capText(L.taDaily) + ' 条 · 任意两条隔 ' + L.globalMin + ' 分钟 · 同一条评论 ' + Math.round(L.perThreadMin / 60) + ' 小时只回一次（撞上就被拒 ✗）',
-    // 2026-10-21（用户定）：**每天要把搭话额度用完**，每发一条都会私信报备给你 ✓
-    `     ⭐ **今天的搭话额度要花完**：已搭 ${taToday()}/${capText(L.taDaily)} 条，还差 ${Math.max(0, L.taDaily - taToday())} 条 —— 这一轮至少搭 2~3 条，别只搭一条就收工 ✓`,
-    '     （每搭一条，脚本会自动给你发一条带【主动搭话】tag 的私信报备 ✓）',
-    '     ⚠️ 别逐条盖楼、别跟人抬杠 —— 一句话说完就走 ✓',
-    // 2026-10-21（用户定）：**每天一条动态** —— 写当天评分最高的那条
-    '4.9) ⭐ **记分**：深读过的每条都记一下 `score <BV> --score N --reason "…"`（0~20 分，没到 13 也记 ✓）',
-    '     —— 今天的动态要从这里面挑"最高分那条"，不记分就发不出去 ✗',
-    `4.95) ⭐ **今天的一类动态（best）**：四类各一条，best 在 ${bestSlot} 起；其余三类等 dynTick 提醒（设置页关掉的类会跳过）`,
-    '     `daily --kind best --text "…" --dry` → `--go`',
-    '     ⚠️ 必须写**今天评分最高**的那条视频（工具会核对，给错直接拒 ✗）',
-    `     ⚠️ 正文 **${K.best.minLen}~${K.best.maxLen} 字**，用你（当前人格卡）的口吻说这条视频 —— 吐槽、安利、讲自己想起什么都行，随意发挥 ✓`,
-    '     ⚠️⚠️ **这是公开发给所有人的动态**（推给关注你的人），不是私信、不是只给主人看的便条：',
-    '        用"给大家推一条…""安利一下…"这种口吻；**不要 @ 主人、正文里也别 @ 任何人** ✗（工具会拒）',
-    '     ⚠️ 配图自动挑：`~/.dsh/surfcore/bili/memes/` 里的表情包（随机）→ 没有就用这条视频的封面 ✓',
-    '     ⚠️ 今天发过就再也发不了（跨天才重置）✗ 别反复试',
-    // 2026-10-21（用户定）：第二条动态 —— 六款游戏的 AI 二创，按顺序轮换
-    '4.97) ⭐ **第二条动态：游戏 AI 二创**（每天一条，和上面那条互不占；设置页关掉就跳过）：',
-    '     `gamefeed` 看今天轮到哪款游戏 + 候选（原神→鸣潮→绝区零→星铁→终末地→异环，脚本自动轮换）',
-    '     → 挑 2~3 条 `debrief` 认真看质量（**别只看播放**）→ 挑一条真的做得好的',
-    `     → \`daily --kind game --bvid <BV> --text "…" --dry\` → \`--go\`（正文 **${K.game.minLen}~${K.game.maxLen} 字**，要仔细评价）`,
-    '     ⚠️ 工具会核对：必须是轮到的那个游戏 · 近 21 天 · 播放 ≥2000 · 赞/播 ≥2% · 标题/简介有 AI 二创信号',
-    '     ⚠️ 也是**公开发给所有人**的，别 @ 人；挑不出来就在日记里写"今天没有值得推的"，别硬凑 ✗',
-    // 2026-10-21（用户定）：**全局回复规则** —— 疑似被攻击/阴阳怪气一律不接，记账等审
-    '4.99) ⭐⭐ **遇到攻击 / 阴阳怪气 → 一个字都别回，记待审**：',
-    '     怀疑对面在骂你、嘲讽你、阴阳你（"就这?""AI 也来凑热闹""你懂什么""呵呵"…）→ **不回** ✗',
-    '     `attack add --oid … --root … --parent … --who "对方昵称" --text "他的原话" [--suggest "你想回的"]`',
-    '     —— 自动编号（今天第 1 条 = #1），并立刻私信报备给我；他晚上 11 点集中审，**批了才能回** ✓',
-    '     ⚠️ 待审的不回，所以**不占任何回复额度**；我说"拒"就彻底不理 ✗',
-    '5) 按「标尺」打分排序，只对第一名考虑分享；**先看 share.via**：',
-    `   · 当前 share.via=${B.share?.via ?? 'dynamic'}；**默认 via=dynamic：发到自己的 B站 动态，不在评论区 @ 我** ✓`,
-    '   · via=dynamic：`share-dynamic --bvid <BV> --text "<分享内容>" --score <N> --reason "<为什么值得分享>" --dry` → `--go`',
-    '     - 会找这条视频已有的 AV 动态并**转发**：新动态 = 你的话 + **可点视频卡片**（找不到卡片会拒绝；`--allow-text` 才退“文字+链接”）',
-    `     - 和四类动态**共用间隔**：任意两条 ≥${B.dynamics?.gapMin ?? 30} 分钟（命令会查 daily-dynamic.json，不够就拒 ✓）`,
-    '     - 占用分享额度（≤shareDaily/天 · 同一视频 7 天一次），发完写 daily-dynamic.json 并报备 ✓',
-    '   · via=dm：**不发公开评论** ✗ → dm --msg "<分享内容> 视频：https://www.bilibili.com/video/<BV>/ " **--share --target BV…** --go ✓',
-    `     ⚠️ 必须带 --share：与评论区 @ 共用同一本额度账（≤${B.quota?.shareDaily ?? 3}/天 · 同一视频 7 天一次）；不带就只是推送 ✗`,
-    '     ⚠️ 必须带视频链接：链接里的 BV 就是「同一视频」的判重依据 ✓',
-    '   · via=comment：comment --share --auto --reason … --score … --rank 1（旧功能，仍可用 ✓）',
-    '6) 写两本日记（散文体 + 表格 ✓ 私人那本写「偏好校准」）',
-    // ⭐ 2026-10-18 主人定：每轮流程**最后**扫一遍"有没有没回的评论" → 有就**一起**推给我 ✓
-    '7) ⭐ `comment-digest --hours 24` —— **每轮最后都要扫**：有没回的评论就**一起**推给我（不是一条条报 ✗）',
-    '   回不回、怎么回：主人 / 其他人 → 见「倾听」的分两侧规则 ✓',
-    '7.5) ⭐ `quota react --auto --hours 48` —— 扫一遍主人有没有表态（**点赞也算** ✓ 能看到是哪条评论 ✓）',
-    '     → 有就记一次反馈，并**写进私人日记「偏好校准」**（哪条视频 / 他什么反应 / 我下次往哪偏）',
-    // 2026-10-20：沉默 ≥7 天 → 提前告诉她"今天不分享"（闸门也会拒，但少浪费一轮 ✓）
-    ...(() => {
-      let fb = {}
-      try { fb = JSON.parse(fs.readFileSync(path.join(platformDir(), "feedback.json"), "utf8")) } catch {}
-      const days = fb.last ? Math.floor((Date.now() - new Date(fb.last).getTime()) / 86400000) : 0
-      return days >= 7 ? ["5.5) ⛔ 已经 " + days + " 天没有主人的表态 → **今天不分享**（只看 + 写两本日记 + 推荐给我 ✓ 日记照写 ✓）"] : []
-    })(),
-    ...diaryPushLines(),
-    '9) 收工：记 `diary log` ✓（今天想说的都说了吗？没说完留到下一趟，别憋着 ✗）',
+    '没有任务。想干什么就干什么，什么也不想干就坐着。',
+    '',
+    '要用东西的时候，它们都在老地方：',
+    '  · 看片：`node bili.mjs feed` → `debrief <BV>`',
+    '  · 日记：~/.dsh/surfcore/bili/whale-diary.md、whale-diary-private.md',
+    '  · 语感本：~/.dsh/语感本.md、语感本-薄版.md',
+    '  · 找话：`node bili.mjs comment-digest --hours 24`；想跟他说话：`node bili.mjs notify "…"`',
+    '',
+    '⛔ 这不是流程。没人要求你走完，没做也不欠谁。',
   ].join('\n')
 }
 
-/**
- * 把 B站 自己的 DSH 会话切到指定权限（默认 danger-full-access）。
- *
- * 为什么需要：会话 cwd 是 `%USERPROFILE%`，workspace-write 下 DSH 需要
- * `WRITE_OWNER` 才能准备沙箱；没有就**一条命令都起不来**，定时醒来的 she 只能干等审批。
- * `ctx.permissionPresets.set(session, 'danger-full-access')` 是 DSH 的宿主 API，
- * 只影响这一个会话；QQ 桥接/其他会话不受影响。
- *
- * 服务不可用或会话还没挂上时返回 ok:false，不抛（不能因为权限 API 缺失就让生物钟停摆）。
- */
-export function applySessionPermissionTo(ctx, session, target = 'danger-full-access', log = () => {}) {
+/** 校正专属会话的权限。自动投递前必须观察到当前配置的权限。 */
+export function applySessionPermissionTo(ctx, session, target = 'workspace-write', log = () => {}, verifyOnly = false) {
+  if (target !== biliSandbox(target)) return { ok: false, reason: 'invalid-preset' };
   let presets;
   try { presets = ctx?.permissionPresets; } catch { presets = undefined; }
   if (!presets) {
@@ -472,7 +397,9 @@ export function applySessionPermissionTo(ctx, session, target = 'danger-full-acc
   try {
     const current = typeof presets.current === 'function' ? presets.current(session) : '';
     if (current === target) return { ok: true, changed: false, current, target };
-    presets.set(session, target);
+    if (verifyOnly) return { ok: false, reason: 'preset-not-confirmed' };
+    const applied = presets.set(session, target);
+    if (applied?.catch) applied.catch(() => log('[权限] 宿主未完成 B站 权限设置'));
     log(`[权限] B站 会话已切到 ${target}（原 ${current || '?'}）`);
     return { ok: true, changed: true, current, target };
   } catch (error) {
@@ -481,7 +408,7 @@ export function applySessionPermissionTo(ctx, session, target = 'danger-full-acc
   }
 }
 
-export function applySessionPermission(ctx, sessionId, target = 'danger-full-access', log = () => {}) {
+export function applySessionPermission(ctx, sessionId, target = 'workspace-write', log = () => {}, verifyOnly = false) {
   let sessions;
   try { sessions = ctx?.sessions; } catch { sessions = undefined; }
   if (!sessions) {
@@ -490,7 +417,7 @@ export function applySessionPermission(ctx, sessionId, target = 'danger-full-acc
   if (!sessions?.get) return { ok: false, reason: 'permission-services-unavailable' };
   const session = sessions.get(sessionId);
   if (!session) return { ok: false, reason: 'session-not-active' };
-  return applySessionPermissionTo(ctx, session, target, log);
+  return applySessionPermissionTo(ctx, session, target, log, verifyOnly);
 }
 
 /**
@@ -523,9 +450,7 @@ export async function ensureSchedulerSession({
     log(`[bili-whale] 创建会话失败，下个 tick 重试：${error}`)
     return { sessionReady: false, inspected: false, created: false, error }
   }
-  // 2026-10-23：新会话默认 workspace-write，在 %USERPROFILE% 下会因 WRITE_OWNER 起不了命令；
-  // 创建/挂载后立刻按配置切到 danger-full-access（只影响这一个 B站 会话）。
-  // inspect 之后 session 可能还没同步进 ctx.sessions，所以再补一次。
+  // inspect 后 ctx.sessions 可能还未同步，稍后再校正一次。
   const patchPermission = async (where) => {
     if (typeof ensurePermission !== 'function') return
     const first = ensurePermission(where)
@@ -566,21 +491,32 @@ export function startScheduler(ctx, opts) {
     cwd,              // 她那个会话的工作目录
     sessionId = 'bili-whale',
     tokenBudget = null, // 每日 token 额度服务（插件注入；单测可不传）
+    growthAtRequest = false,
     log = () => {},
   } = opts
 
+  const schedulerRole = readCurrentCharacter({ fresh: true })
+  const schedulerRoleId = schedulerRole?.id
   const ACCOUNT_DIR = path.join(dshHome, 'surfcore', 'bili')
   const PLATFORM_DIR = activePlatformStateDir(ACCOUNT_DIR)
   const STATE = path.join(PLATFORM_DIR, 'whale-night.json')
   // 监听循环/私信/直播间每次重读（改配置立刻生效 ✓）；测试可用环境变量指到临时夹具。
-  const CFG_FILE_REF = process.env.SURFCORE_BILI_CONFIG || path.join(dshHome, 'surfcore', 'bili.config.json')
+  const CFG_FILE_REF = biliConfigPath(dshHome)
   const CRED_REF = path.join(ACCOUNT_DIR, 'credentials.json')                // 账号凭证全局共用，不进角色包
   const readState = () => { try { return JSON.parse(fs.readFileSync(STATE, 'utf8')) } catch { return null } }
-  const writeState = (o) => {
-    try { fs.mkdirSync(path.dirname(STATE), { recursive: true }); fs.writeFileSync(STATE, JSON.stringify(o, null, 2) + '\n') } catch {}
-  }
   const nowMin = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes() }
   const today = () => new Date().toLocaleDateString('sv-SE')
+  function nightPolicy() {
+    let local = {}
+    try { local = JSON.parse(fs.readFileSync(path.join(PLATFORM_DIR, 'whale-night.config.json'), 'utf8')) } catch {}
+    const adopted = applyManagedSettings({ night: { ...config().night, ...local } }, 'bili').night
+    return nightSettingsFingerprint(adopted)
+  }
+
+  const nightAdmissions = createBiliNightAdmissions({
+    stateFile: STATE, sessionId, readState, today, nowMin, readPolicy: nightPolicy,
+    getController: () => ctx.sessionController, log,
+  })
 
   // ── 生活参数（life-settings）受管 overlay + 运行时证据 ─────────────────────
   // B站 的受管字段（night.* / preferences.* / share.* / listen.commentIntervalSec）以
@@ -677,7 +613,20 @@ export function startScheduler(ctx, opts) {
     }
     return false
   }
-  async function promptBili(args, signal, where = '叫醒') {
+  const identityReceipt = createBiliIdentityReceipt()
+  let deliveryQueue = Promise.resolve()
+  function promptBili(args, signal, where = '叫醒', options = {}) {
+    const role = readCurrentCharacter({ fresh: true })
+    const pending = deliveryQueue.then(() => deliverBili(args, signal, where, role, options))
+    deliveryQueue = pending.catch(() => {})
+    return pending
+  }
+  async function flushBiliReceipt(id) {
+    if (typeof ctx.sessions?.flush !== 'function') return
+    const session = ctx.sessions.get(id)
+    if (!session || await ctx.sessions.flush(session) !== true) throw new Error('B站宿主暂未确认收件持久化')
+  }
+  async function deliverBili(args, signal, where, role, { night, listen }) {
     if (tokenBudget?.block) {
       try {
         const gate = await tokenBudget.block('bili')
@@ -690,6 +639,7 @@ export function startScheduler(ctx, opts) {
       } catch (error) {
         if (error?.code === 'token-budget-blocked') throw error
         log(`[bili-whale] token 额度检查失败（${where}）：${String(error?.message ?? error).slice(0, 120)}`)
+        throw error
       }
     }
     // 每次真实投递前回报一次运行时证据（节流在 pump 里）；后续 verify 靠它判定「采用」。
@@ -700,7 +650,41 @@ export function startScheduler(ctx, opts) {
     if (board && !content.some((part) => part.type === 'text' && String(part.text ?? '').includes(board))) {
       content.push({ type: 'text', text: board })
     }
-    return ctx.sessionController.prompt({ ...args, content }, signal)
+    if (!running) throw new Error('B站调度器已停止')
+    signal?.throwIfAborted?.()
+    const identity = identityContextLines(role, growthAtRequest)
+    const current = readCurrentCharacter({ fresh: true })
+    if (role?.id !== schedulerRoleId || current?.id !== role?.id || current?.epoch !== role?.epoch) {
+      throw new Error('B站投递已取消：角色已切换')
+    }
+    const receipt = identityReceipt.prepare(identity)
+    const {revised} = receipt
+    if (revised.length) content.unshift({type:'text',text:revised.join('\n\n')})
+    if (!ensurePermission(where, true).ok) throw new Error('B站会话权限尚未确认，本次未投递')
+    if (night) {
+      if (role?.epoch !== schedulerRole?.epoch || !nightAdmissions.canSend(night)) {
+        throw new Error('B站发起计划已变，本次未投递')
+      }
+      nightAdmissions.pending(night)
+    }
+    listen?.begin()
+    const result = await ctx.sessionController.prompt({ ...args, content }, signal)
+    if (result?.result?.ok === false || result?.ok === false || result?.accepted === false) {
+      if (night && !night.retry) nightAdmissions.rejected(night)
+      const error = new Error('B站会话拒绝本次投递')
+      if (listen) error.code = 'bili-comment-rejected'
+      throw error
+    }
+    if ((night || listen) && result?.accepted !== true) throw new Error('B站宿主未返回明确的受理回执')
+    if (listen) await flushBiliReceipt(args.sessionId)
+    if (night) nightAdmissions.accepted(night)
+    // 宿主可能用原请求回执回答重试，本次新组包的身份块不一定实际送达。
+    if (!night?.retry && !listen?.retry) {
+      recordInputMetrics('bili', {blocks:receipt.blocks,
+        sentChars:revised.reduce((sum, value) => sum + value.length, 0)})
+      receipt.accept()
+    }
+    return result
   }
 
   // ⚠️ 2026-10-18 大坑：插件跑在 DSH 的 **Electron** 里，`process.execPath` = DeepSeek Harness.exe ✗
@@ -724,9 +708,9 @@ export function startScheduler(ctx, opts) {
   const NODE_ENV = { ...process.env, DSH_HOME: dshHome, SURFCORE_BILI_CONFIG: CFG_FILE_REF }
 
   // 每次调用都重读 config：设置页把 agent.sandbox 改成 workspace-write 后，下一 tick 生效。
-  function ensurePermission(where = 'tick') {
-    const target = String(config().agent?.sandbox || 'danger-full-access')
-    const result = applySessionPermission(ctx, sessionId, target, (message) => log(message))
+  function ensurePermission(where = 'tick', verifyOnly = false) {
+    const target = biliSandbox(config().agent?.sandbox)
+    const result = applySessionPermission(ctx, sessionId, target, (message) => log(message), verifyOnly)
     if (!result.ok && result.reason !== 'session-not-active' && result.reason !== 'permission-services-unavailable') {
       log(`[权限] ${where} 无法自动设置 B站 会话权限：${result.reason}`);
     }
@@ -734,22 +718,26 @@ export function startScheduler(ctx, opts) {
   }
 
   // 会话创建事件是最可靠的时机：此时 session 对象已经存在，可以在第一句 prompt 之前
-  // 把权限切成 danger-full-access；不用等 ensureSession 之后再猜 ctx.sessions 有没有同步。
-  let permissionListenerOff = null
+  // 应用当前配置的权限；不用等 ensureSession 之后再猜 ctx.sessions 有没有同步。
+  const sessionListeners = []
   try {
     if (typeof ctx.on === 'function') {
-      permissionListenerOff = ctx.on('session/created', (session) => {
+      sessionListeners.push(ctx.on('session/created', (session) => {
         if (!session || session.id !== sessionId) return
+        identityReceipt.reset()
         try {
-          const target = String(config().agent?.sandbox || 'danger-full-access')
+          const target = biliSandbox(config().agent?.sandbox)
           applySessionPermissionTo(ctx, session, target, (message) => log(message))
         } catch (error) {
           log(`[权限] session/created 处理失败：${String(error?.message ?? error)}`)
         }
-      })
+      }))
+      sessionListeners.push(ctx.on('session/event', (session, event) => {
+        if (session?.id === sessionId && event?.type === 'compaction/end') identityReceipt.reset()
+      }))
     }
   } catch (error) {
-    log(`[权限] 注册 session/created 监听失败：${String(error?.message ?? error)}`)
+    log(`[bili-whale] 注册会话监听失败：${String(error?.message ?? error)}`)
   }
 
   const runBili = (args) => new Promise((resolve) => {
@@ -773,10 +761,26 @@ export function startScheduler(ctx, opts) {
     sessionReady = result.sessionReady
   }
 
+  async function deliverNight(state, text) {
+    const admission = nightAdmissions.prepare(state)
+    const { key, requestId } = admission
+    if (admission.status !== 'accepted') {
+      await ensureSession()
+      await promptBili({ requestId, sessionId, mode: 'queue', content: [{ type: 'text', text }] },
+        new AbortController().signal, '生物钟叫醒', { night: admission })
+    }
+    if (!nightAdmissions.settle(state, key)) log(`[bili-whale] 已保留宿主受理回执 ${requestId}，当前计划已变`)
+  }
+
   let waking = false
+  let scheduleRevision = 0
+  let plannedScheduleRevision = 0
   async function tickOnce() {
     if (waking) return
     if (!ctx.sessionController) return           // 服务还没就绪 → 下一 tick 再来
+    let retryPending
+    try { retryPending = await nightAdmissions.recover(readState()) }
+    catch (error) { log(`[bili-whale] 夜间受理核对失败：${error.message}`); return }
     if (await budgetBlockedNow('生物钟叫醒')) return
     // The manager only saves choices. The real planner must consume them before
     // they count as adopted. It preserves a same-day plan unless rhythm inputs
@@ -785,13 +789,15 @@ export function startScheduler(ctx, opts) {
     // runtime.js, and anything else only logs (the saved plan keeps driving wakes).
     try {
       const revision = settingsRevision()
-      if (revision !== lastManagedRevision) {
+      const scheduleChange = scheduleRevision
+      if (!retryPending && (revision !== lastManagedRevision || scheduleChange !== plannedScheduleRevision)) {
         const result = await runBili(['night', 'plan'])
         if (!result.ok) {
           // 只记日志、不更新水位 → 下一 tick 重试；本轮仍按已保存的计划继续。
           log(`[life-settings] B站新节奏尚未采用：${(result.err || result.out).slice(0, 160)}`)
         } else {
           lastManagedRevision = revision
+          plannedScheduleRevision = scheduleChange
         }
       }
     } catch (error) {
@@ -801,11 +807,14 @@ export function startScheduler(ctx, opts) {
     ensurePermission('tick')
     const st = readState()
     const t = today()
-    const currentSlot = (Array.isArray(st?.slots) ? st.slots : []).find((s) => s.id === st?.slotId)
+    const currentSlot = plannedSlot(st)
+    if (Array.isArray(st?.slots) && st.slots.length && currentSlot?.status !== 'pending' && !st.fired && !st.woke && !st.done) {
+      await runBili(['night', 'plan'])
+      return
+    }
     // C（2026-10-23）：窗口过了就记 missed，不补醒；也不让旧计划在窗口外迟到叫醒。
     if (currentSlot && !st.fired && currentSlot.status === 'pending' && Number(currentSlot.end) <= nowMin()) {
-      markScheduleSlot(st, currentSlot.id, 'missed', nowMin())
-      writeState({ ...st, slots: st.slots })
+      nightAdmissions.miss(st)
       log(`[bili-whale] 错过窗口 ${currentSlot.window}（${currentSlot.atText}）→ 记 missed，排下一趟`)
       await runBili(['night', 'plan'])
       return
@@ -823,16 +832,7 @@ export function startScheduler(ctx, opts) {
     if (st && st.date === t && st.action === 'skip' && !st.fired && nowMin() >= Number(st.at ?? st.endAt ?? 0)) {
       waking = true
       try {
-        await ensureSession()
-        await promptBili(
-          {
-            requestId: `bili-whale-skip-${Date.now()}`,
-            sessionId,
-            mode: 'queue',
-            content: [{
-              type: 'text',
-              text: [
-                ...identityContextLines(),
+        await deliverNight(st, [
                 toolLine(),
                 `【这次轻醒 / 不看】${st.reason ?? ''}（窗口 ${st.window ?? '?'}；只跳过这一趟，下一趟继续）`,
                 '',
@@ -849,20 +849,7 @@ export function startScheduler(ctx, opts) {
                   '3) `comment-digest` 扫一眼有没有没回的评论',
                   '4) 推给我：**日记里最想对我说的那一段** + 今天谁找过你 ✓',
                 ]),
-              ].join('\n'),
-            }],
-          },
-          new AbortController().signal,
-        )
-        const slots = Array.isArray(st.slots) ? st.slots : []
-        if (st.slotId) markScheduleSlot(st, st.slotId, 'skipped', nowMin())
-        writeState({
-          ...st,
-          slots,
-          fired: true,
-          done: st.slotId ? false : true,   // 新排程只结束当前 slot；旧格式才结束全天
-          wakes: Number(st.wakes ?? 0) + 1,
-        })
+        ].join('\n'))
         log(`[bili-whale] 这次轻醒 → 已叫醒她写日记 · ${st.reason ?? ''}${st.slotId ? '（继续下一趟）' : ''}`)
       } catch (e) {
         log(`[bili-whale] 不看那晚叫醒失败：${String(e.message).slice(0, 120)}`)
@@ -884,28 +871,7 @@ export function startScheduler(ctx, opts) {
     if (st.action === 'wake' && !st.fired && nowMin() >= Number(st.at)) {
       waking = true
       try {
-        await ensureSession()
-        await promptBili(
-          {
-            requestId: `bili-whale-${Date.now()}`,
-            sessionId,
-            mode: 'queue',
-            content: [{ type: 'text', text: wakePrompt(st, TOOL_CMD) }],
-          },
-          new AbortController().signal,
-        )
-        const slots = Array.isArray(st.slots) ? st.slots : []
-        if (st.slotId) markScheduleSlot(st, st.slotId, 'fired', nowMin())
-        writeState({
-          ...st,
-          slots,
-          fired: true,
-          woke: true,
-          done: false,
-          wakes: Number(st.wakes ?? 0) + 1,
-          watchWakes: (Number(st.watchWakes ?? 0) || 0) + 1,
-          wokeAt: new Date().toISOString(),
-        })
+        await deliverNight(st, wakePrompt(st, TOOL_CMD))
         log(`[bili-whale] 生物钟叫醒 · ${st.atText ?? ''}${st.window ? '（' + st.window + '）' : ''} · 第 ${Number(st.wakes ?? 0) + 1} 次`)
       } catch (e) {
         log(`[bili-whale] 叫醒失败：${String(e.message).slice(0, 160)}（下一 tick 重试）`)
@@ -928,9 +894,6 @@ export function startScheduler(ctx, opts) {
   // ── 全天监听（2026-10-18 加）：插件自己轮询收件箱，有人找她就叫醒她 ────────────────
   // 为什么放这里：`listen.allDay` 只控制"守多久" ✓，但**没人启动 listener** ✗ —— 跟生物钟当初的病一样。
   // 现在插件每 listen.commentIntervalSec 秒看一眼「回复我的 / @我的」；有新东西就 prompt 她一次。
-  const LSTATE = path.join(PLATFORM_DIR, LISTEN_STATE)
-  const readL = () => { try { return JSON.parse(fs.readFileSync(LSTATE, 'utf8')) } catch { return null } }
-  const writeL = (o) => { try { fs.mkdirSync(path.dirname(LSTATE), { recursive: true }); fs.writeFileSync(LSTATE, JSON.stringify(o, null, 2) + '\n') } catch {} }
   const inWindow = (cfg) => {
     const wins = Array.isArray(cfg?.night?.windows) ? cfg.night.windows : []
     const d = new Date(); const m = d.getHours() * 60 + d.getMinutes()
@@ -963,7 +926,7 @@ export function startScheduler(ctx, opts) {
     // 旧的三字段 personaLine 保留在历史里不再使用，避免和统一人设卡打架。
 
     // ── 工具链绝对路径（2026-10-20）──────────────────────────────────
-    //   她的会话 cwd 是用户主目录，`node bili.mjs` 在那里根本不存在 ✗
+    //   她的会话 cwd 是自己的工作目录，`node bili.mjs` 在那里根本不存在 ✗
     //   2026-10-20 实测：她在 D:\ / C:\ 里 glob 了一圈找 bili.mjs，还超时了 ✗ → 每条提示都带上路径 ✓
     const TOOL_CMD = `node "${biliMjs}"`
     const toolLine = () => `［工具］所有命令都用这一条：\`${TOOL_CMD} <子命令>\`（提示里写 "bili.mjs" 的都指它）—— 别去别处找 ✗`
@@ -1005,7 +968,7 @@ export function startScheduler(ctx, opts) {
           content: [{
             type: "text",
             text: [
-              ...identityContextLines(),
+
               toolLine(),
               any ? `【有 ${items.length} 条新私信】` : `【主人私信】${j.name}（mid ${j.mid}）刚给你发私信：`,
               "",
@@ -1025,75 +988,102 @@ export function startScheduler(ctx, opts) {
       finally { dmBusy = false }
     }
 
-  async function listenTick() {
-    if (listening) return
-    if (await budgetBlockedNow('评论区倾听')) return
+  function commentAccount(cfg, cred) {
+    const configured = String(cfg.self?.mid ?? '').trim()
+    const verified = String(cred.mid ?? '').trim()
+    if (verified && configured && verified !== configured) throw new Error('B站评论监听账号与配置不一致')
+    return verified || configured
+  }
+  function commentPolicy(cfg, listen, account) {
+    if (listen.comment === false || (!listen.allDay && !inWindow(cfg))) return null
+    return JSON.stringify([account, String(listen.scope ?? 'both'),
+      !!listen.onlyOwner, String(cfg.owner?.mid ?? '')])
+  }
+  function readCommentPolicy() {
     const cfg = readListenerConfig()
-    const L = cfg.listen ?? {}
-    if (L.comment === false) return                              // 评论区监听关掉了 ✓
-    // 下限 60 秒（2026-10-18 测试期曾临时放宽到 2 秒 ✓ 已还原 ✓ —— B站 接口经不起每 2 秒锤 ✗）
-    const interval = Math.max(60, Number(L.commentIntervalSec ?? 300)) * 1000
-    // 记录「这个读点此刻真实消费的监听周期」→ 证据里带上它，verify 才能证明采用。
-    try { lastListenConfig = { revision: settingsRevision(), intervalSec: interval / 1000 } } catch { lastListenConfig = null }
-    reportRuntime('listen-interval-read')
-    if (Date.now() - lastListenAt < interval) return
-    lastListenAt = Date.now()
-    // 「全天」关掉时：只在她醒着的窗口里听（省 token / 更自然 ✓）
-    if (!L.allDay && !inWindow(cfg)) return
+    const cred = JSON.parse(fs.readFileSync(CRED_REF, 'utf8'))
+    return commentPolicy(cfg, cfg.listen ?? {}, commentAccount(cfg, cred))
+  }
+
+  const pollComments = createCommentInbox({
+    file: path.join(PLATFORM_DIR, LISTEN_STATE),
+    sessionId,
+    isCurrent: () => {
+      if (!running) return false
+      const role = readCurrentCharacter({ fresh: true })
+      return role?.id === schedulerRoleId && role?.epoch === schedulerRole?.epoch
+    },
+    getPolicy: readCommentPolicy,
+    log,
+    async buildContent(items, headers) {
+      const cfg = readListenerConfig()
+      const limits = limitsNow()
+      const getReply = createIncomingReplyReader({ headers, maxLookups: 3, offerSubtitleLookup: true })
+      const rows = []
+      const replies = []
+      for (const [index, item] of items.entries()) {
+        const reply = await getReply(item)
+        replies.push(reply)
+        rows.push({
+          序号: index + 1, 收件箱: item.kind, 通知编号: item.id, 时间戳: item.t,
+          昵称: item.who, mid: item.mid, 来信编号: item.parent, 引用编号: item.targetId,
+          内容: formatIncomingReply(reply, 220), ...(reply.coordinates ? { 坐标: reply.coordinates } : {}),
+        })
+      }
+      const actionQuestions = makeBiliActionQuestionPacket(replies)
+      return [
+        { type: 'text', text: [
+          toolLine(),
+          `【有人找你】${rows.length} 条通知，按下方这批处理。`,
+          '区分来信原话、引用的前文和主楼。文字来信有正文和出站坐标就直接拟回复，缺项按来信编号查原楼。确实需要核实评论附图时，用 comment-picture，--rpid 取来信编号，--from 选 source、parent 或 root。图只答可辨部分，找不准就先留着。',
+          '只回一两句能答清的提问或轻互动，一条收住。疑似攻击或阴阳怪气时，带精确坐标和来信原话用 attack add 记待审。吵架、隐私、长篇追问或要求代表主人承诺的，跳过。',
+          `主人（mid ${cfg.owner?.mid ?? '未配置'}）直接回，先回应关心。其他人也可直接回，用 --auto 过闸（回找我的人 ${limits.replyDaily} 条/天）。`,
+          '用 comment 回复，传同一条坐标的 --type、--oid、--root、--parent 和 --bvid 或 --referer，加 --message 与 --auto。缺发言页面先查原帖，仍不明确就暂留。先 --dry，核对账号、正文和闸门结果后用同样参数改为 --go。',
+          '只有 --go 返回新的评论回执号才用 thread --type … --oid … --root … --rpid <新回执号> 查是否可见。暂查不到就留着回执，避免重发。设置中开启每人最多一条才加 --once-per-person。倾听回复不用 --ta。',
+          `自己动态下用真实 type（17 或 11），工具按 oid 记入动态回复账（每类 ${limits.mineDaily} 条/天，每人 ${limits.minePerPerson} 条）。这一批结束就停。`,
+        ].join('\n') },
+        { type: 'text', text: JSON.stringify(rows) },
+        ...(actionQuestions ? [{type:'text',text:actionQuestions}] : []),
+      ]
+    },
+    async deliver(pending, listen) {
+      await ensureSession()
+      await promptBili({ requestId: pending.requestId, sessionId, mode: 'queue', content: pending.content },
+        AbortSignal.timeout(20_000), '评论区倾听', { listen })
+    },
+    async confirm(pending) {
+      if (!await hasBiliHostReceipt(ctx.sessionController, pending)) return false
+      if (ctx.sessions?.get?.(pending.sessionId)) await flushBiliReceipt(pending.sessionId)
+      return true
+    },
+  })
+
+  async function listenTick() {
+    if (listening || !running || !ctx.sessionController) return
     listening = true
     try {
+      if (await budgetBlockedNow('评论区倾听')) return
+      const cfg = readListenerConfig()
+      const L = cfg.listen ?? {}
+      if (L.comment === false || (!L.allDay && !inWindow(cfg))) return
+      // 监听间隔下限 60 秒，设置页可以查看运行时实际采用的值。
+      const seconds = Number(L.commentIntervalSec ?? 300)
+      const intervalSec = Number.isFinite(seconds) ? Math.max(60, seconds) : 300
+      try { lastListenConfig = { revision: settingsRevision(), intervalSec } } catch { lastListenConfig = null }
+      reportRuntime('listen-interval-read')
+      if (Date.now() - lastListenAt < intervalSec * 1000) return
+      lastListenAt = Date.now()
       const cred = JSON.parse(fs.readFileSync(CRED_REF, 'utf8'))
-      const H = makeHeaders(cred)
-      const since = Number(readL()?.lastSeen ?? 0)
-      const items = []
-      items.push(...(await pullFeed('reply', { headers: H, pages: 1 })).items)
-      if (String(L.scope ?? 'both') !== 'reply') {
-        try { items.push(...(await pullFeed('at', { headers: H, pages: 1 })).items) } catch {}
-      }
-      // 第一次跑：只把"现在"当基线，不把历史回复全倒一遍 ✓
-      if (!since) { writeL({ lastSeen: Math.floor(Date.now() / 1000) }); listening = false; return }
-      const fresh = items.filter((x) => Number(x.t) > since && (!L.onlyOwner || String(x.mid) === String(cfg.owner?.mid ?? '')))
-      if (!fresh.length) { listening = false; return }
-      fresh.sort((a, b) => a.t - b.t)
-      const who = fresh.map((x) => `${x.who}（${x.kind === 'at' ? '@' : '回复'}）`).join('、')
-      const L = limitsNow()
-      await ensureSession()
-      await promptBili(
-        {
-          requestId: `bili-whale-listen-${Date.now()}`,
-          sessionId,
-          mode: 'queue',
-          content: [{
-            type: 'text',
-            text: [
-              ...identityContextLines(),
-              toolLine(),
-              `【有人找你】${fresh.length} 条新消息：${who}。`,
-              '',
-              '按 AGENTS.md 的「倾听」做（不要等我说话，直接做）：',
-              '1) `node bili.mjs comment-digest --hours 24` —— 把积压的**一起看**（合并策略 ✓ 不可关）',
-              '2) 只回「一两句能答清的提问 + 轻互动」，一条收住；吵架/要隐私/长篇追问/代表主人承诺 → 不回 ✗',
-              '2.5) ⭐ **疑似被攻击/阴阳怪气 → 不回，改 `attack add` 记待审**（带序号，自动私信报备给管理员；他晚上审完批准才回）',
-              '     例：`attack add --oid … --root … --parent … --who "昵称" --text "他的原话" [--suggest "你想回的"]`；待审不占额度 ✓',
-              '3) ⭐ **谁找你都直接回**（2026-10-20 用户改：不再走草稿 ✓）：',
-              // mid 动态读配置 ✓（别把 uid 写死进代码 ✗ 开源版会带出去 ✗）
-              `   · 对方是**主人**（mid ${cfg.owner?.mid ?? '（未配置）'}）→ 直接回 ✓，而且要比平时更温柔（先谢谢/回应关心，不抬杠、不回嘴）`,
-              `   · 对方是**其他人** → **也直接回** ✓（一样带 --auto 过闸，额度「回找我的人」${L.replyDaily} 条/天）`,
-              '     `comment --oid … --root … --parent … --message "…" --auto --once-per-person（仅当开关=开 ✓） --dry` → `--go` → `thread` 复核 ✓',
-              '     ⚠️ 别带 --ta —— 那是"我去搭热评"，两本账分开记 ✗',
-              `   · 如果那条评论在**我自己发的动态**底下 → 带 \`--type 17\`（新版转发动态）或 \`--type 11\`（图文）；工具会按 oid 自动记进「动态回复」账：每类 ${L.mineDaily} 条/天 · 每人 ${L.minePerPerson} 条 ✓`,
-              '     ⚠️ oid 必须用 comment-digest 打印的坐标（19 位动态 id 不能手抄：JS 数字会丢末几位）',
-              '4) 吵架 / 要隐私 / 要你代表主人承诺 → 一条都不回 ✗（直接不理，别解释）',
-              '5) 别贪多：这一批处理完就停 ✓（**只有设置页「同一个人最多只回一条」= 开时**才加 --once-per-person ✓；关掉就别加 ✗）',
-            ].join('\n'),
-          }],
-        },
-        new AbortController().signal,
-      )
-      writeL({ lastSeen: Math.max(...fresh.map((x) => Number(x.t))) })
-      log(`[bili-whale] 监听命中 ${fresh.length} 条（${who}）→ 已叫醒`)
-    } catch (e) {
-      log(`[bili-whale] 监听失败：${String(e.message).slice(0, 140)}`)
+      const account = commentAccount(cfg, cred)
+      await pollComments({
+        account,
+        headers: makeHeaders(cred),
+        policy: commentPolicy(cfg, L, account),
+        kinds: L.scope === 'reply' ? ['reply'] : ['reply', 'at'],
+        allow: (item) => !L.onlyOwner || (!!item.mid && item.mid === String(cfg.owner?.mid ?? '')),
+      })
+    } catch (error) {
+      log(`[bili-whale] 监听失败：${String(error?.message ?? error).slice(0, 140)}`)
     } finally {
       listening = false
     }
@@ -1168,7 +1158,7 @@ export function startScheduler(ctx, opts) {
               content: [{
                 type: 'text',
                 text: [
-                  ...identityContextLines(),
+
                   toolLine(),
                   `【直播间有人叫你】${lines || '（看输出）'}`,
                   '',
@@ -1248,7 +1238,7 @@ export function startScheduler(ctx, opts) {
               content: [{
                 type: 'text',
                 text: [
-                  ...identityContextLines(),
+
                   `【该审了】今天攒了 ${n} 条「疑似被攻击/阴阳怪气」的待审（#1 … #${n}）。`,
                   '',
                   '1) `attack list` 看全部（带序号、对方原话、位置）',
@@ -1286,7 +1276,7 @@ export function startScheduler(ctx, opts) {
               content: [{
                 type: 'text',
                 text: [
-                  ...identityContextLines(),
+
                   `【搭话进度】今天才搭了 ${used}/${L.taDaily} 条，还差 ${left} 条。`,
                   '',
                   '去 debrief 的热评里挑几句能接的（吐槽/补充/接梗都算），带 `--ta` 发：',
@@ -1328,7 +1318,7 @@ export function startScheduler(ctx, opts) {
           content: [{
             type: 'text',
             text: [
-              ...identityContextLines(),
+
               inSlot
                 ? `【该发动态了】${String(k.slot).padStart(2, '0')}:00 —— 今天「${k.n} 类 · ${k.label}」那条还没发。`
                 : `【补发】今天「${k.n} 类 · ${k.label}」（本该 ${String(k.slot).padStart(2, '0')}:00）错过了 —— 现在补上。`,
@@ -1380,17 +1370,10 @@ export function startScheduler(ctx, opts) {
   log(`[bili-whale] 自主生物钟已启动（每 ${TICK_MS / 1000}s tick · 会话 ${sessionId}）；监听 + 直播间监看都挂上了 ✓`)
 
   return {
-    /** 设置页一保存就调它：清掉旧计划，下一次 tick 按新配置重算 ✓ */
+    /** 请计划子进程核对节奏指纹。先保留旧计划和尚未结案的宿主回执。 */
     invalidate() {
-      // ⚠️ 2026-10-18 修：以前直接删状态文件 → 把「今天已醒几次」也抹了 ✗
-      //   现在只清**计划**，保留 `{ date, wakes }` ✓（tick 里 `!st.action` 会触发重算 ✓）
-      try {
-        const old = readState()
-        if (old && old.date === today()) writeState({ date: old.date, wakes: Number(old.wakes ?? 0) })
-        else fs.rmSync(STATE, { force: true })
-      } catch {}
+      scheduleRevision += 1
       lastListenAt = 0            // 监听间隔也立刻重读 ✓（改完全天/间隔马上生效）
-      writeL({})                  // 重置基线 → 下次按"现在"重新算，不会把旧的倒出来 ✓
       tick().catch(() => {})
       listenTick().catch(() => {})
       dmTick().catch(() => {})
@@ -1402,7 +1385,9 @@ export function startScheduler(ctx, opts) {
       clearInterval(timer); clearInterval(timer2); clearInterval(timer3); clearInterval(timerDyn); clearInterval(timerDm);
       for (const t of startupTimers) clearTimeout(t);
       try { liveProc?.kill() } catch {}
-      try { permissionListenerOff?.() } catch {}
+      for (const off of sessionListeners.splice(0)) {
+        try { off?.() } catch {}
+      }
       // 停掉后必须让证据失效（details.running=false）——否则 verify 会把死进程当采用证据。
       reportRuntime('stopped', undefined, { force: true })
     },

@@ -4,15 +4,19 @@ import { DEFAULT_CODEX_MODEL, codexEffortFor, requireCodexModel } from './qq-cod
 
 import { OPENAI_QQ_PROVIDER, OPENAI_QQ_DEFAULT, requireOpenAiQqModel, requireOpenAiQqEffort } from './qq-openai-api.js';
 import { MODELSNEXUS_ENGINE, MODELSNEXUS_PROVIDER, requireModelsNexusModel } from './qq-modelsnexus.js';
+import { registerNativeQqGrowth } from './qq-native-growth.js';
+import { registerQqRecallReceipts } from './qq-recall-receipts.js';
+import { registerQqNativeToolAdmission } from './qq-native-tool-admission.js';
 
 export const name = 'surfcore-qq-model-route';
 
 // The DSH driver fixes model.current() immediately after claiming inbox
 // messages. Select on the scoped agent before that point so tool schemas,
 // prompt variables, attachments, accounting and generation use the same route.
-export function apply(ctx) {
+export function apply(ctx, { configFile = QQ_CONFIG, stateDir, readRole, wakeDriver } = {}) {
+  const readDsh = () => JSON.parse(readFileSync(configFile,'utf8').replace(/^\uFEFF/,'')).dsh ?? {};
   function select(agent) {
-    const {dsh = {}} = JSON.parse(readFileSync(QQ_CONFIG,'utf8').replace(/^\uFEFF/,''));
+    const dsh = readDsh();
     if (dsh.qqEngine === MODELSNEXUS_ENGINE) {
       const {id:model} = requireModelsNexusModel(dsh.qqModelsNexusModel);
       const route = {model,provider:MODELSNEXUS_PROVIDER,reasoningEffort:undefined};
@@ -36,5 +40,18 @@ export function apply(ctx) {
     const held = agent.model.current();
     if (Object.entries(route).some(([key,value]) => held?.[key] !== value)) agent.model.select(route);
   }
-  ctx.on('agent/inbox/claimed',({agent}) => select(agent));
+  const nativeTools = typeof ctx.get?.('systemPrompt')?.context === 'function' ? registerQqNativeToolAdmission(ctx,{
+    stateDir,readRole,wakeDriver,
+    usesNativeProvider(agent) {
+      const {qqEngine,provider} = readDsh();
+      if (qqEngine === 'deepseek') return (provider || 'deepseek-official') === 'deepseek-official';
+      if (['codex','openai-api',MODELSNEXUS_ENGINE].includes(qqEngine)) return false;
+      return agent.model.current()?.provider === 'deepseek-official';
+    },
+  }) : null;
+  ctx.on('agent/inbox/claimed',payload => {
+    select(payload.agent);
+    nativeTools?.claim(payload);
+  });
+  if (registerNativeQqGrowth(ctx,{stateDir,readRole,projectToolMessages:nativeTools?.project})) registerQqRecallReceipts(ctx,{stateDir});
 }

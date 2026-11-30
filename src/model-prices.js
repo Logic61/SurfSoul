@@ -94,6 +94,12 @@ export const DEFAULT_PRICE_TABLE = {
   peakWeekdays: [1, 2, 3, 4, 5],
   holidays: CN_HOLIDAYS,
   models: {
+    // Beijing API list price, CNY per million tokens. Provider scoping excludes
+    // DeepSeek time-of-day multipliers. https://help.aliyun.com/zh/model-studio/qwen3-8-flash
+    'qwen-recall/qwen3.8-flash': {
+      label: 'Qwen3.8-Flash（北京 QQ 召回）',
+      off: { cacheHit: 0.1, cacheMiss: 0.8, cacheWrite: 1.25, output: 2.7 }
+    },
     'deepseek-flash': {
       label: 'DeepSeek-V4.1-Flash',
       off: { cacheHit: 0.02, cacheMiss: 1, cacheWrite: 1, output: 4 }

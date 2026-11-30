@@ -12,11 +12,12 @@
 //   ④ 同类（按理由首词）已有 ≥2 条 → 除非 --better 否则拒
 //   ⑤ 先 --dry 再 --go（和其它写操作一致）
 import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
 const HOME = (process.env.USERPROFILE || process.env.HOME || '/')
-const FAV_LOG = biliState('favorites.json')
+const FAV_LOG = biliWrite.state('favorites.json')
 const cred = JSON.parse(fs.readFileSync(accountBili('credentials.json'), 'utf8'))
 const cfg = JSON.parse(fs.readFileSync(path.join(HOME, '.dsh', 'surfcore', 'bili.config.json'), 'utf8'))
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -160,6 +161,7 @@ const body = new URLSearchParams({
   del_media_ids: '',
   csrf: String(cred.bili_jct ?? ''),
 })
+biliWrite.assertCurrent()
 const r = await fetch('https://api.bilibili.com/x/v3/fav/resource/deal', {
   method: 'POST',
   headers: { ...H, 'content-type': 'application/x-www-form-urlencoded' },

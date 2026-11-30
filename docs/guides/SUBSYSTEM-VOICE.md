@@ -12,6 +12,12 @@
 
 ---
 
+## 设置 → 声音
+
+声音页的日常设置统一走底部保存。可选本机 RVC 音色、试听样本和调节音高及索引强度，也可设置 QQ 语音开关、合成线路、触发人和音量限制。语音包的启停、安装和云端配置位于「语音包管理」。
+
+列表读取当前 RVC 运行时 `voice/` 中同名且齐全的 `.pth` 与 `.index`，同名 `.wav` 用于本地试听。桥接按 `socialV2.voice.tts.rvc` 中的 `model`、`pitch` 和 `indexRate` 预热。旧配置沿用 0 半音和 0.45 检索强度。选定后使用「保存并重启 QQ 桥接」，活动音色和状态会显示在选择项下方。
+
 ## 0. 一句话定位
 
 **模型决定说什么，voxd 负责把文字变成 wav，桥接负责把 wav 变成 QQ 语音条。**
@@ -229,7 +235,7 @@ const vp = createVoicePacks(cfg);   // src/bridge.js:6459
 | `tools.sendVoice` | 重启桥接后 `/api/socialV2/send-voice` 才按新值拒/放 | — | **还要重启 DSH/MCP**，否则工具还在列表里 |
 | `voice.enabled` | 同上 | 不影响桌宠（桌宠只看 `tts.enabled`） | 同上 |
 
-例外：控制台「二代仿真」整页保存会走 `/api/socialV2/config`，那条路径会把合并后的 `socialV2` 写回内存（`src/bridge.js:5339-5341`），所以从那里改的 `voice` 字段**立即生效**。语音页自己的 `/api/voice/rules` 没这个动作。
+例外：控制台「二代仿真」整页保存会走 `/api/socialV2/config`，那条路径会把合并后的 `socialV2` 写回内存（`src/bridge.js:5339-5341`），所以从那里改的 `voice` 字段**立即生效**。设置「声音」页底部保存后需要重启桥接。
 
 ### 3.3 端点的解析顺序
 
@@ -719,21 +725,19 @@ voice.enabled 检查（仅这里，底层不查）          src/bridge.js:2323
 
 桌宠没有独立的 `tts.*` 配置：它复用 `socialV2.voice.tts`（`plugins/surfcore/lib/pet-chat.js:209-227`）。
 
-### 9.5 设置页「语音」页有哪些控件
+### 9.5 设置页「声音」
 
-对应 `VoiceTab`（`plugins/surfcore/lib/client.js:2966-3109`），控件与配置键的映射：
+| 控件 | 配置 |
+|---|---|
+| QQ 换声音色、开关、音高、索引强度 | `socialV2.voice.tts.rvc` |
+| QQ 语音回复的开关、合成线路、触发人 | `socialV2.voice`、`socialV2.voice.tts`、`socialV2.voice.trigger` |
+| 音量与限制、语音库与转码 | 音量、响度、文件大小、时长、语音库目录和 FFmpeg 路径等 |
+| 语音包管理 | 本地与云端包的安装、启停、云端凭据和用量 |
 
-| 控件 | 写入哪里 | 代码 |
-|---|---|---|
-| 本地/云端单选 + 「启动/停止」 | `POST /api/voice/packs/activate` 或 `/stop`；`activate` 会写 `tts.route` 并强制 `tts.enabled=true` | `plugins/surfcore/lib/client.js:3005-3018`；`src/voice-packs.js:353-364` |
-| 每张包卡片的「安装（大小）」/「卸载」 | `POST /api/voice/packs/install` 或 `/remove`；安装后每 1.5s 轮询一次，最多 240 次 | `plugins/surfcore/lib/client.js:3020-3031`、`:2989-3001`、`:3057-3059` |
-| 云端表单：AppID / Access Key / 音色 ID / 保存 / 测试连接 | `POST /api/voice/packs/cloud-config`、`POST /api/voice/packs/test` → 包内 `config.toml` 与 `voices/age12*/voice.json` | `plugins/surfcore/lib/client.js:2913-2964`；`src/voice-packs.js:313-338` |
-| 云端用量：今日/本月/估算费用/剩余额度；单价、额度输入框 | `POST /api/voice/rules` 的 `pricePerKChar` / `monthlyQuota`（存 `socialV2.voice.cloud.*`） | `plugins/surfcore/lib/client.js:2870-2909`；`src/bridge.js:6442-6444` |
-| 触发规则和 AI 主动语音开关 | `POST /api/voice/rules` 更新 `trigger.who`、`tts.enabled` | 语音设置页 |
-
-注意：语音页**没有** `baseUrl`、`character`、`cacheVersion`、`volume`、`loudness` 的输入框；这些只能改 `config.json`（或在「全部参数」页改 `socialV2.voice.*` 的那几项，见 `plugins/surfcore/lib/client.js:1707-1718`）。
+前三组走设置页底部保存。语音包操作通过 `/api/voice/packs/*` 执行。
 
 ---
+
 
 ## 10. 边界与失败模式
 
@@ -803,7 +807,7 @@ voice.enabled 检查（仅这里，底层不查）          src/bridge.js:2323
 | 桌宠离线 | 不影响 QQ 语音；只是点不到气泡/听不到声音 | 启动桌宠 | `docs/guides/ARCHITECTURE.md:60` |
 | 桌宠 TTS 失败 | 气泡文字照常显示，`voice.error` 记录原因 | 看 `lastError`；可改文字模式 | `plugins/surfcore/lib/pet-chat.js:761-767`、`:787` |
 | 桌宠音频过期 | `/audio/<key>.wav` 404（文件被缓存清理删掉） | 重新生成一条 | `plugins/surfcore/lib/pet-api.js:204-214`、`src/voice-tts.js:115-149` |
-| 设置页没有完整的 TTS 字段 | 「全部参数」页只有 `enabled/dir/max*/allowAbsolutePath/defaultVolume/loudness/ffmpegPath/autoReadback`（`plugins/surfcore/lib/client.js:1707-1718`）；`tts.enabled` 在语音页的「允许 AI 主动发语音」（`:3103-3105`）；`baseUrl/character/route` 没有输入框 | 直接改 `config.json`，或在语音页切包（会写 `route`） | `plugins/surfcore/lib/client.js:1707-1718`、`:3091-3108` |
+| TTS 基地址、角色 ID 和缓存版本 | 对应 `baseUrl`、`character`、`cacheVersion` | 在 `config.json` 编辑对应引擎的 TTS 配置 | `src/bridge.js` |
 | 语音页切包不生效 | 桥接内存配置没更新 | 重启桥接（见 §3.2） | `src/bridge.js:6445`、`src/voice-packs.js:363` |
 
 ### 10.6 已知的代码/文档缺陷清单（只记录；标 ✅ 的已修）

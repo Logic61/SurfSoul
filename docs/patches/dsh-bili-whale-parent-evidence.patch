@@ -1,0 +1,238 @@
+diff --git a/tools/lib/msgfeed.mjs b/tools/lib/msgfeed.mjs
+index b5f884b..cff2bed 100644
+--- a/tools/lib/msgfeed.mjs
++++ b/tools/lib/msgfeed.mjs
+@@ -106,6 +106,7 @@ export async function pullFeed(kind, { headers, pages = 1 }) {
+         root,
+         // source_id is this notification's new comment, used as the next reply's parent.
+         parent,
++        targetId: replyId(item, 'target_id'),
+         uri,
+         replyTarget,
+       })
+@@ -121,7 +122,7 @@ export async function pullFeed(kind, { headers, pages = 1 }) {
+ 
+ // sourceRpid comes from the inbox source_id. parentRpid is its existing caller name.
+ export async function resolveLatestReply({
+-  business, oid, root, mid, parentRpid, sourceRpid = parentRpid, headers,
++  business, oid, root, mid, parentRpid, sourceRpid = parentRpid, targetId, headers, reportConflict = false,
+   signal = AbortSignal.timeout(10000),
+ }) {
+   const type = Number(business)
+@@ -130,6 +131,12 @@ export async function resolveLatestReply({
+   const subject = exactId(oid)
+   const thread = !root || String(root) === '0' ? source : exactId(root)
+   if (!source || !sender || !subject || !thread || ![1, 11, 17].includes(type)) return null
++  const nested = source !== thread
++  const expectedParent = exactId(targetId)
++  const matchesSubject = row => row && ((row.oid == null && row.oid_str == null) || replyId(row, 'oid') === subject) &&
++    (row.type == null || Number(row.type) === type)
++  const isThreadRoot = row => ['root', 'parent'].every(field =>
++    (row[field] == null && row[`${field}_str`] == null) || String(row[`${field}_str`] ?? row[field]) === '0')
+ 
+   const replies = new Map()
+   let rootReply
+@@ -138,24 +145,31 @@ export async function resolveLatestReply({
+   for (let pn = 1; pn <= 6; pn += 1) {
+     if (signal.aborted) break
+     const u = `https://api.bilibili.com/x/v2/reply/reply?type=${type}&oid=${subject}&root=${thread}&ps=20&pn=${pn}`
+-    const j = await fetch(u, { headers, signal, redirect: 'error' }).then(exactJson).catch(() => null)
++    const j = await fetch(u, { headers, signal, redirect: 'error' })
++      .then(response => response.ok === false ? null : exactJson(response)).catch(() => null)
+     if (!j || j.code !== 0) break
+     if (replyId(j.data?.root) === thread) rootReply = j.data.root
+     const page = Array.isArray(j.data?.replies) ? j.data.replies : []
+     for (const row of page) {
+       const id = replyId(row)
+-      if (id && id !== thread && replyId(row, 'root') === thread) replies.set(id, row)
++      if (id && id !== thread) replies.set(id, row)
+     }
+-    anchor = source === thread ? rootReply : replies.get(source)
+-    if (anchor && author(anchor) !== sender) return null
++    anchor = nested ? replies.get(source) : rootReply
+     if (anchor) {
+       const target = replyId(anchor, 'parent')
+-      if (target && target !== source) parent = target === thread ? rootReply : replies.get(target)
+-      if (source === thread || (rootReply && parent)) break
++      if (!matchesSubject(anchor) || author(anchor) !== sender ||
++          (nested ? replyId(anchor, 'root') !== thread || !target || target === source || (expectedParent && expectedParent !== target)
++            : !isThreadRoot(anchor))) return reportConflict ? { conflict:true } : null
++      parent = nested ? (target === thread ? rootReply : replies.get(target)) : undefined
++      if (!nested || (rootReply && parent)) break
+     }
+     if (page.length < 20) break
+   }
+   if (!anchor) return null
++  const visibleAtReply = row => matchesSubject(row) && Number.isSafeInteger(row.ctime) &&
++    Number.isSafeInteger(anchor.ctime) && row.ctime > 0 && row.ctime <= anchor.ctime
++  if (!visibleAtReply(rootReply) || !isThreadRoot(rootReply)) rootReply = undefined
++  if (replyId(parent) === thread ? !rootReply : (!visibleAtReply(parent) || replyId(parent, 'root') !== thread)) parent = undefined
+   const excerpt = row => row && {
+     rpid: replyId(row), who: String(row.member?.uname ?? ''), text: String(row.content?.message ?? ''),
+   }
+@@ -175,8 +189,8 @@ export async function resolveLatestReply({
+     ? parentContext : excerpt(rootReply)
+   return {
+     rpid: source, text: String(anchor.content?.message ?? ''), ctime: Number(anchor.ctime ?? 0),
+-    exact: true, thread, nested: source !== thread,
+-    parent: parentContext, root: source !== thread ? rootContext : undefined,
++    exact: true, thread, nested,
++    parent: parentContext, root: nested ? rootContext : undefined,
+     ...(correction ? { selfCorrection:true } : {}),
+     ...(correction?.withdrawnScope ? { withdrawnScope:correction.withdrawnScope } : {}),
+   }
+diff --git a/tools/commands/comment-digest.mjs b/tools/commands/comment-digest.mjs
+index 4f013ce..60f76c3 100644
+--- a/tools/commands/comment-digest.mjs
++++ b/tools/commands/comment-digest.mjs
+@@ -85,8 +85,9 @@ async function realText(x) {
+   if (wantsContext) contextSignal ??= AbortSignal.timeout(10000)
+   if (contextSignal?.aborted) return fallback
+   resolved += 1
+-  const real = await resolveLatestReply({ ...x, sourceRpid: x.parent, headers: H, signal: contextSignal })
+-  const out = real ? { ...real, provenance: 'B站楼层 API' } : fallback
++  const real = await resolveLatestReply({ ...x, sourceRpid: x.parent, headers: H, signal: contextSignal, reportConflict:true })
++  const out = real?.conflict ? { conflict:true, text:'', provenance:'来信与楼层记录不一致' }
++    : real ? { ...real, provenance: 'B站楼层 API' } : fallback
+   cache.set(key, out)
+   return out
+ }
+@@ -98,6 +99,7 @@ for (const x of all) {
+   const real = await realText(x)
+   const text = excerpt(real.text) || '(读不到正文)'
+   const thread = real.thread || (x.root === '0' ? x.parent : x.root)
++  const replyTarget = real.conflict ? null : x.replyTarget
+   const showContext = THREAD_CONTEXT && x.kind === 'reply' && contextKeys.has(keyOf(x))
+   const parent = contextRow(real.parent)
+   const root = contextRow(real.root)
+@@ -114,18 +116,18 @@ for (const x of all) {
+     ...(showContext && real.withdrawnScope ? { withdrawnScope:real.withdrawnScope } : {}),
+     id: x.id, kind: x.kind, who: x.who, mid: String(x.mid ?? ''),
+     time: new Date((real.ctime || x.t) * 1000).toISOString(),
+-    text, rpid: String(real?.rpid || x.parent || ''),
++    text, rpid: real.conflict ? '' : String(real.rpid || x.parent || ''),
+     oid: x.oid, root: thread, business: x.business, uri: x.uri,
+-    ...(THREAD_CONTEXT && x.replyTarget ? { replyTarget: x.replyTarget } : {}),
++    ...(THREAD_CONTEXT && replyTarget ? { replyTarget } : {}),
+     ...(showContext ? { provenance: real.provenance, verified: Boolean(real.exact), parent, threadRoot: root } : {}),
+     ...(subtitleLookup ? { subtitleLookup } : {}),
+   })
+   say(`· ${hhmm(real.ctime || x.t)} [${tag}] ${x.who}`)
+   say(`    「${text}」`)
+   if (x.uri) say(`    位置：${x.uri}`)
+-  if (THREAD_CONTEXT) say(x.replyTarget ? `    回复参数：${inboxCommentArgs(x.replyTarget)}`
++  if (THREAD_CONTEXT) say(replyTarget ? `    回复参数：${inboxCommentArgs(replyTarget)}`
+     : '    回复参数尚不完整，先核对原作品与来信，勿猜作品参数。')
+-  else if (x.kind === 'reply') say(`    坐标：type=${x.business} oid=${x.oid} root=${thread} parent=${x.parent}`)
++  else if (x.kind === 'reply' && !real.conflict) say(`    坐标：type=${x.business} oid=${x.oid} root=${thread} parent=${x.parent}`)
+   if (showContext) {
+     say(`    正文出处：${real.provenance}${real.exact ? '' : '，未核实楼层'}`)
+     if (real.withdrawnScope) {
+diff --git a/tools/commands/comment-await.mjs b/tools/commands/comment-await.mjs
+index 8781320..2ad987e 100644
+--- a/tools/commands/comment-await.mjs
++++ b/tools/commands/comment-await.mjs
+@@ -99,13 +99,16 @@ for (;;) {
+         //   title          = 不可靠的陈旧字段 ✗（多条 item 常常是同一句，别用）
+         // 只有 source_content 为空时才按来信 ID 回读，同楼其他消息不能替代它。
+         let text = x.source.replace(/[\r\n]+/g, ' ')
++        let conflict = false
+         if (!text) {
+-          const real = await resolveLatestReply({ ...x, sourceRpid: x.parent, headers: H })
+-          if (real) text = real.text.replace(/[\r\n]+/g, ' ')
++          const real = await resolveLatestReply({ ...x, sourceRpid: x.parent, headers: H, reportConflict:true })
++          conflict = real?.conflict === true
++          if (real && !conflict) text = real.text.replace(/[\r\n]+/g, ' ')
+         }
+         console.log(`[${i + 1}] ${hhmm(x.t)} · ${x.who}（mid ${x.mid}）`)
+         console.log(`     说：${text || '(读不到正文，去楼层看看)'}`)
+-        console.log(`     回复坐标：type=${x.business} oid=${x.oid} root=${x.root === '0' ? x.parent : x.root} parent=${x.parent}`)
++        if (conflict) console.log('     来信与楼层记录不一致，需查原楼。')
++        else console.log(`     回复坐标：type=${x.business} oid=${x.oid} root=${x.root === '0' ? x.parent : x.root} parent=${x.parent}`)
+         if (x.uri) console.log(`     位置：${x.uri}`)
+       }
+       process.exit(0)
+diff --git a/tests/msgfeed-exact.test.mjs b/tests/msgfeed-exact.test.mjs
+index 2304a88..6fd9f0e 100644
+--- a/tests/msgfeed-exact.test.mjs
++++ b/tests/msgfeed-exact.test.mjs
+@@ -20,8 +20,8 @@ test('issue 39: raw large IDs survive inbox and thread reads; dynamic type 17 an
+ })
+ test('read exact source and author, then follow its parent to another page', async () => {
+   const requests = []
+-  const root = { rpid: 80, content: { message: 'root' } }
+-  const incoming = { rpid_str: '82', root_str: '80', parent_str: '81', mid: 222, content: { message: 'incoming' } }
++  const root = { rpid: 80, ctime:1, content: { message: 'root' } }
++  const incoming = { rpid_str: '82', root_str: '80', parent_str: '81', mid: 222, ctime:3, content: { message: 'incoming' } }
+   const later = { rpid: 83, root: 80, parent: 82, mid: 222, content: { message: 'different reply' } }
+   globalThis.fetch = async (url, options) => {
+     const page = Number(new URL(url).searchParams.get('pn'))
+@@ -29,7 +29,7 @@ test('read exact source and author, then follow its parent to another page', asy
+     requests.push(page)
+     const replies = page === 1
+       ? [incoming, later, ...Array.from({ length: 18 }, (_, i) => ({ rpid: 100 + i, root: 80 }))]
+-      : [{ rpid: 81, root: 80, member: { uname: 'previous speaker' }, content: { message: 'previous' } }]
++      : [{ rpid: 81, root: 80, ctime:2, member: { uname: 'previous speaker' }, content: { message: 'previous' } }]
+     return new Response(JSON.stringify({ code: 0, data: { root, replies } }))
+   }
+   const result = await resolveLatestReply({ business: 1, oid: '42', root: '80', mid: '222', sourceRpid: '82', headers: {} })
+@@ -48,6 +48,28 @@ test('source absent or returned under a different author or root stays unresolve
+     assert.equal(await resolveLatestReply(expected), null)
+   }
+ })
++test('a confirmed source conflict suppresses send coordinates while an invalid parent only removes its context', async () => {
++  const context = { business:1, oid:'42', root:'80', mid:'222', sourceRpid:'82', targetId:'81', headers:{}, reportConflict:true }
++  const root = { rpid:80, oid:42, ctime:1, content:{ message:'root' } }
++  const parent = { rpid:81, root:80, oid:42, ctime:2, content:{ message:'parent' } }
++  const incoming = { rpid:82, root:80, parent:81, oid:42, mid:222, ctime:3, content:{ message:'incoming' } }
++  const load = (previous, focus = incoming, main = root) => {
++    globalThis.fetch = async () => Response.json({code:0,data:{ root:main, replies:[previous,focus] }});
++    return resolveLatestReply(context);
++  };
++  for (const previous of [{...parent,oid:43}, {...parent,type:17}, {...parent,ctime:4}, {...parent,root:90}]) {
++    const row = await load(previous);
++    assert.equal(row.parent,undefined);
++    assert.equal(row.root.text,'root');
++    assert.equal(row.text,'incoming');
++  }
++  for (const focus of [{...incoming,oid:43}, {...incoming,parent:80}, {...incoming,root:90}]) {
++    assert.deepEqual(await load(parent,focus), {conflict:true});
++  }
++  const row = await load(parent, incoming, {...root,parent:79});
++  assert.equal(row.root,undefined);
++  assert.equal(row.parent.text,'parent');
++})
+ test('issue 39: rejected target stops preflight; exact ID and type preserved; no POST',async()=>{
+  const requests=[];let code=-404
+  globalThis.fetch=async(url,opts)=>{requests.push({url:new URL(url),method:opts.method??'GET'});return new Response(JSON.stringify({code}))}
+diff --git a/tests/integration.test.mjs b/tests/integration.test.mjs
+index a6104e1..0267bd8 100644
+--- a/tests/integration.test.mjs
++++ b/tests/integration.test.mjs
+@@ -83,11 +83,13 @@ test('digest bounds verified context, preserves distinct coordinates and skips s
+     reply: [notification(1, 'older'), notification(2, 'feed excerpt'), notification(3, ''), notification(4, ''), notification(5, '')],
+     at: [],
+   }))
+-  const row = (rpid, parent, text, mid = 222) => ({ rpid, root: 80, parent, mid, content: { message: text } })
++  const row = (rpid, parent, text, mid = 222) => ({ rpid, root: rpid === 80 ? 0 : 80, parent, mid,
++    ctime: mid === 777 ? now - 25 : now - 15, content: { message: text } })
+   const ancestor = '祖'.repeat(100) + '\nremoved plain suffix'
+   fs.writeFileSync(env.TEST_REPLY_THREADS, JSON.stringify({ 80: {
+     root: row(80, 0, ancestor, 777),
+-    replies: [row(82, 86, 'first verified source'), row(83, 80, 'second verified source'), row(86, 80, 'actual parent', 777)],
++    replies: [row(82, 86, 'first verified source'), row(83, 80, 'second verified source'), row(86, 80, 'actual parent', 777),
++      { ...row(85, 80, 'other subject source'), oid:43 }],
+   } }))
+   const raw = run(env, 'tools/commands/comment-digest.mjs', ['--json', '--raw', '--thread-context'])
+   assert.equal(raw.status, 0, raw.stdout + raw.stderr)
+@@ -105,6 +107,10 @@ test('digest bounds verified context, preserves distinct coordinates and skips s
+   assert.equal(items[1].provenance, 'B站楼层 API')
+   assert.equal(items[3].verified, false)
+   assert.equal(items[3].rpid, '84')
++  assert.equal(items[4].rpid, '')
++  assert.equal(items[4].replyTarget, undefined)
++  assert.equal(items[4].provenance, '来信与楼层记录不一致')
++  assert.doesNotMatch(result.stdout, /other subject source/)
+   const reads = requests(env).split('\n').filter(line => line.includes('/x/v2/reply/reply'))
+   assert.equal(reads.length, 4)
+   assert.ok(reads.every(line => JSON.parse(line).method === 'GET'))

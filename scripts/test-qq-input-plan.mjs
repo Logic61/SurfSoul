@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import {indexQqSessionContext} from '../src/qq-session-context.js';
-import {compactModelMessage} from '../src/qq-model-view.js';
+import {compactModelMessage,projectQqLiveMessage} from '../src/qq-model-view.js';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {planQqModelInput} from '../plugins/surfcore/lib/qq-input-plan.js';
-import {createOpenAiAdapter} from '../plugins/surfcore/lib/qq-codex-provider.js';
+import {createModelsNexusAdapter,createOpenAiAdapter} from '../plugins/surfcore/lib/qq-codex-provider.js';
+import {LOAD,READ} from '../plugins/surfcore/lib/qq-context-actions.js';
 import {openAiQqTurn} from '../plugins/surfcore/lib/qq-openai-api.js';
 import {sealQqWake} from '../src/qq-wake-checkpoint.js';
 import os from 'node:os';
@@ -30,6 +31,83 @@ const oldResult={role:'tool',toolCallId:'old-tool',content:[...Array.from({lengt
 const newResult={role:'tool',toolCallId:'fresh-tool',isError:false,content:[{type:'image',attachment:'fresh-unique'},s('此刻工具的必要结果')]};
 const readDigest=x=>x.messages[0].content[0].text;
 const opts=over=>({messages:[sys,intro,oldResult,wake([q(3,'哈哈好啊')])],tools,...over});
+test('signed system jobs defer tool definitions and preserve the complete message view', async t=>{
+  const stateDir=fs.mkdtempSync(path.join(os.tmpdir(),'qq-system-tools-')), sid='test-system-catalog';
+  t.after(()=>fs.rmSync(stateDir,{recursive:true,force:true}));
+  const write=(file,obj)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(obj));};
+  const live=(agentToken=token,paused=false)=>write(path.join(stateDir,'social-v2.json'),{paused,conversations:{[k]:{agentToken}}});
+  write(path.join(stateDir,'sessions.json'),{sessions:{[k]:sid}});
+  live();
+  const job='【本轮】'+k+' · system · 11:00:00\n'+auth+'\n【提醒】请先使用 qq_life_status 核对，再按实际结果继续。';
+  const signed=u(sealQqWake({dir:stateDir,write,key:k,sid,token,text:job,profile:{fixed:'小蓝',values:{}}}));
+  const named='mcp__snowluma__qq_life_status', historical='mcp__snowluma__qq_get_book_status';
+  const deferred='mcp__snowluma__qq_reopen_agenda', native='mcp__snowluma__qq_send_group_message';
+  const offered=[...tools,tool('qq_life_status'),tool('qq_get_book_status'),tool('qq_reopen_agenda'),tool('qq_send_group_message'),
+    ...Array.from({length:25},(_,i)=>tool('qq_fixture_'+i))];
+  const olderCall={role:'assistant',content:[{type:'tool-call',name:historical,id:'old-briefing',arguments:'{}'}]};
+  const olderResult={role:'tool',toolCallId:'old-briefing',content:[s('旧公告全文'.repeat(9000)+'正文尾部')]};
+  const pendingCall={role:'assistant',content:[{type:'tool-call',name:deferred,id:'new-briefing',arguments:'{}'}]};
+  const pendingResult={role:'tool',toolCallId:'new-briefing',isError:true,content:[s('本步实际失败，请继续核对。')]};
+  const messages=[sys,intro,olderCall,olderResult,signed];
+  const record=[];
+  let next=[];
+  const adapter=createModelsNexusAdapter({},async request=>{
+    const envelope=JSON.parse(request.input[0].text);
+    record.push({envelope,schema:request.schema});
+    return {output:next.shift()??{action:'end',arguments:'{}',text:''}};
+  },undefined,{stateDir});
+  const run=async (chain, session=sid, menu=offered) => {
+    record.length=0;
+    return await Array.fromAsync(adapter.stream({model:'gemini-4-carbon',messages:chain,tools:menu,sessionId:session}));
+  };
+  const old=process.env.SURFCORE_QQ_SYSTEM_CATALOG;
+  t.after(()=>{
+    if (old===undefined) delete process.env.SURFCORE_QQ_SYSTEM_CATALOG;
+    else process.env.SURFCORE_QQ_SYSTEM_CATALOG=old;
+  });
+  delete process.env.SURFCORE_QQ_SYSTEM_CATALOG;
+  await run(messages);
+  assert.equal(record[0].envelope.tools.length,offered.length);
+  assert(!record[0].envelope.toolDirectory);
+  process.env.SURFCORE_QQ_SYSTEM_CATALOG='on';
+  await run([sys,intro,olderCall,olderResult,u(job)]);
+  const original=record[0].envelope.messages;
+  assert.equal(record[0].envelope.tools.length,offered.length);
+  next=[{action:LOAD,arguments:JSON.stringify({names:[deferred]}),text:''},{action:deferred,arguments:'{}',text:''}];
+  const events=await run(messages);
+  assert.equal(record.length,2);
+  assert.deepEqual(record[0].envelope.messages,original);
+  assert.deepEqual(record[1].envelope.messages,original);
+  assert.equal(record[0].envelope.messages.find(m=>m.toolCallId==='old-briefing').content[0].text,olderResult.content[0].text);
+  assert(record[0].schema.properties.action.enum.includes(named));
+  assert(record[0].schema.properties.action.enum.includes(native));
+  assert(record[0].envelope.toolDirectory.names.includes(historical));
+  assert(!record[0].schema.properties.action.enum.includes(READ));
+  assert(!record[0].schema.properties.action.enum.includes(deferred));
+  assert.deepEqual(record[1].envelope.inspections,[{loaded:[deferred],unknown:[]}]);
+  assert.equal(events.find(e=>e.type==='block-end').block.name,deferred);
+
+  await run([...messages,pendingCall,pendingResult]);
+  assert(record[0].schema.properties.action.enum.includes(deferred));
+  assert(record[0].envelope.messages.find(m=>m.toolCallId==='new-briefing').isError);
+  for (const chain of [[...messages,u('另外一条主人来信')], [...messages.slice(0,-1),u(signed.content[0].text+' ')],
+    [...messages.slice(0,-1),{...signed,source:{kind:'compact-checkpoint'}}]]) {
+    await run(chain);
+    assert.equal(record[0].envelope.tools.length,offered.length);
+    assert(!record[0].envelope.toolDirectory);
+  }
+  const generic=u(sealQqWake({dir:stateDir,write,key:k,sid,token,text:job.replace('【提醒】','【临时查证】'),profile:{fixed:'小蓝',values:{}}}));
+  await run([...messages.slice(0,-1),generic]);
+  assert(!record[0].envelope.toolDirectory);
+  await run(messages,'wrong-session');
+  assert(!record[0].envelope.toolDirectory);
+  live(token,true);
+  await run(messages);
+  assert(!record[0].envelope.toolDirectory);
+  live();
+  await run(messages,sid,tools);
+  assert.deepEqual(record[0].envelope.tools,tools);
+});
 test('a planned end or natural closure requires matching, fresh host receipts; failures go back to the model',async t=>{
   const stateDir=fs.mkdtempSync(path.join(os.tmpdir(),'qq-finish-test-')),sid='test-room';
   t.after(()=>fs.rmSync(stateDir,{recursive:true,force:true}));
@@ -185,7 +263,9 @@ test('native QQ timeline replaces fallback snippets, different conversation and 
 test('bridge window keeps latest raw QQ messages disjoint from live packet, honors unread and full body',()=>{
  const b=fs.readFileSync(new URL('../src/bridge.js',import.meta.url),'utf8');
  const a=b.indexOf('  function buildQqRecentWindowV2('),z=b.indexOf('  function buildWakeSnapshotV2(',a);
- const f=vm.runInNewContext(b.slice(a,z)+'\nbuildQqRecentWindowV2',{compactModelMessage,groupMessageView:(_key,row)=>row});
+ const withdrawn=new Set();
+ const f=vm.runInNewContext(b.slice(a,z)+'\nbuildQqRecentWindowV2',{compactModelMessage,groupMessageView:(_key,row)=>row,
+  liveQqProjection:()=>row=>projectQqLiveMessage(row,id=>withdrawn.has(id),withdrawn.size>0)});
  const rows=Array.from({length:45},(_,i)=>q(i+1,'原文'+(i+1),{plain:'换行\n尾段'+(i+1)}));
  rows.at(-4).media=[{type:'image',url:'https://local.invalid/should-not-transfer'}];
  const state={recentMessages:rows,unread:[rows.at(-1),rows.at(-2)]};
@@ -197,6 +277,12 @@ test('bridge window keeps latest raw QQ messages disjoint from live packet, hono
  assert(!JSON.stringify(v).includes('should-not-transfer'));
  assert.equal(active.readThroughSeq,17);assert.equal(state.unread.length,2);
  assert.equal(f(k,{recentMessages:rows,unread:[]},null).length,30);
+ withdrawn.add('42');
+ const afterWithdrawal=f(k,state,active);
+ assert.equal(afterWithdrawal.at(-1).seq,42);
+ assert.equal(afterWithdrawal.at(-1).recalled,true);
+ assert.doesNotMatch(JSON.stringify(afterWithdrawal),/尾段42|原文42/u);
+ assert.equal(state.recentMessages[41].text,'原文42');
 });
 
 

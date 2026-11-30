@@ -1,0 +1,56 @@
+diff --git a/tools/bili.mjs b/tools/bili.mjs
+index 51bd996..6d1b77a 100644
+--- a/tools/bili.mjs
++++ b/tools/bili.mjs
+@@ -60,2 +60,3 @@ if (!cmd || cmd === 'help' || cmd === '-h' || cmd === '--help') {
+   for (const [name, [, desc]] of Object.entries(map)) console.log(`  ${name.padEnd(16)} ${desc}`)
++  console.log('\n只取素材时，给 debrief 或 watch-video 加 --no-history，跳过取帧记忆。')
+   console.log('\n安全约定（脚本里也强制）:')
+diff --git a/tools/commands/bili-watch.mjs b/tools/commands/bili-watch.mjs
+index 67338de..a1bf42a 100644
+--- a/tools/commands/bili-watch.mjs
++++ b/tools/commands/bili-watch.mjs
+@@ -5,3 +5,3 @@ import { apiGet } from '../lib/bili-api.mjs'
+ //
+-// 用法: node bili-watch.mjs <BV号> [列x行，默认 3x3] [outDir]
++// 用法: node bili-watch.mjs <BV号> [列x行，默认 3x3] [outDir] [--no-history]
+ //   例: node bili-watch.mjs BV1iLYm6VET3            → 3x3 九宫格
+@@ -21,6 +21,8 @@ let FFMPEG
+ try { FFMPEG = requireFfmpeg() } catch (e) { console.error(String(e.message)); process.exit(2) }
++const args = process.argv.slice(2)
++const noHistory = args.includes('--no-history')
+ let parsed
+-try { parsed = watchOptions(process.argv.slice(2), dshPath('shots','video')) } catch(e) { console.error(e.message); process.exit(2) }
++try { parsed = watchOptions(args.filter(arg => arg !== '--no-history'), dshPath('shots','video')) } catch(e) { console.error(e.message); process.exit(2) }
+ const {bvid,grid,outDir,tile:TILE} = parsed
+-if (!bvid) { console.error('用法: node bili-watch.mjs <BV号> [列x行] [outDir]'); process.exit(2) }
++if (!bvid) { console.error('用法: node bili-watch.mjs <BV号> [列x行] [outDir] [--no-history]'); process.exit(2) }
+ const [cols, rows] = grid.split('x').map(Number)
+@@ -28,3 +30,3 @@ if (!cols || !rows) { console.error('格子格式应是 3x3 这样'); process.ex
+ const N = cols * rows
+-const remember = await beginExperience(config()).catch(() => null)
++const remember = noHistory ? null : await beginExperience(config()).catch(() => null)
+ 
+@@ -118,3 +120,4 @@ try {
+     `scale=${TILE}:-1,tile=${cols}x${rows}`, '-frames:v', '1', sheet], { stdio: 'inherit' })
+-  if (!fs.existsSync(sheet)) throw new Error('九宫格没生成')
++  const frameOutput = fs.statSync(sheet, { throwIfNoEntry:false })
++  if (!frameOutput?.isFile() || frameOutput.size === 0) throw new Error('九宫格没生成')
+   console.log(`\nSHEET: ${sheet}`)
+diff --git a/tools/commands/debrief.mjs b/tools/commands/debrief.mjs
+index b662628..70fde0b 100644
+--- a/tools/commands/debrief.mjs
++++ b/tools/commands/debrief.mjs
+@@ -28,3 +28,3 @@ const argv = process.argv.slice(2)
+ const bvid = argv.find((a) => !a.startsWith('--'))
+-if (!bvid) { console.error('用法: node debrief.mjs <BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames]'); process.exit(2) }
++if (!bvid) { console.error('用法: node debrief.mjs <BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames] [--no-history]'); process.exit(2) }
+ const opt = {}
+@@ -223,3 +223,6 @@ if (!opt['no-frames']) {
+     const framesTimeout = 120_000 + Math.round((Number(dur ?? 0) || 0) * 1.5) * 1000
+-    const out = execFileSync(NODE_EXE, [watch, bvid, GRID, ...(opt.tile !== undefined ? ['--tile', String(opt.tile)] : [])], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: framesTimeout })
++    const watchArgs = [watch, bvid, GRID]
++    if (opt.tile !== undefined) watchArgs.push('--tile', String(opt.tile))
++    if (opt['no-history']) watchArgs.push('--no-history')
++    const out = execFileSync(NODE_EXE, watchArgs, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: framesTimeout })
+     for (const line of out.split('\n')) if (/^(SHEET|SUBS|实际画质|取帧方式)/.test(line)) console.log(line)

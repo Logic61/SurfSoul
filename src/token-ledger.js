@@ -89,6 +89,26 @@ export function usageOfEvent(event) {
   return usageFromStream(event.data?.stream);
 }
 
+/** A measured native compaction runs outside the host's assistant usage projection. */
+export function dshCompactionUsageFact(sessionId, event, category, table = DEFAULT_PRICE_TABLE) {
+  const {compactionId,usage,provider,model,llmStreamCall} = event?.data ?? {};
+  const at=event?.time, seq=event?.seq;
+  if (!['qq','bili','other'].includes(category) || event?.type!=='compaction/summary' || llmStreamCall!==true ||
+      typeof sessionId!=='string' || !sessionId ||
+      typeof compactionId!=='string' || !compactionId || typeof provider!=='string' || !provider ||
+      typeof model!=='string' || !model || !Number.isSafeInteger(at) || at<=0 || !Number.isSafeInteger(seq) || seq<0) return null;
+  const buckets=normalizeUsage(usage);
+  const tokens=totalTokensOf(buckets);
+  if (!tokens) return null;
+  const {budgetCost}=priceUsage(buckets,{model,provider,at,table});
+  const source=category==='qq' ? 'qq-helper' : 'host-compaction';
+  return {id:['helper','dsh-compaction',sessionId,compactionId],source,category,seq,at,tokens,cost:budgetCost};
+}
+
+export function qqCompactionUsageFact(sessionId, event, table) {
+  return dshCompactionUsageFact(sessionId,event,'qq',table);
+}
+
 /**
  * 建立一个 token 账本。
  * @param {object} options
@@ -104,6 +124,7 @@ export function createTokenLedger({
   log = () => {},
   priceTable = DEFAULT_PRICE_TABLE,
   resolveKey,
+  onUsageFacts,
   maxLines = 20000,
   now = () => Date.now()
 } = {}) {
@@ -113,6 +134,7 @@ export function createTokenLedger({
   const baselines = new Map();
   /** sampleKey -> 采样记录 */
   const samples = new Map();
+  const unposted = new Map();
   /** sessionId -> { turn, step, retry, seq }：重试轴，用于区分同一步骤的多次计费请求 */
   const retryAxis = new Map();
   /** sessionId -> 最近一次见到的会话 key（会话退役后仍可归属到原 QQ 会话） */
@@ -274,6 +296,9 @@ export function createTokenLedger({
     } catch (error) {
       log('token 账本：写入失败', error?.message ?? error);
       return false;
+    } finally {
+      queueFact(record);
+      try { flushUsageFacts(); } catch (error) { log('token 账本：当日事实待重试', error?.code ?? error?.name); }
     }
   }
 
@@ -415,6 +440,16 @@ export function createTokenLedger({
    */
   function ingestEvent({ sessionId, event, origin = 'live', at, model, provider } = {}) {
     if (typeof sessionId !== 'string' || !sessionId || !event || typeof event !== 'object') return false;
+    if (event.type === 'compaction/summary') {
+      // Keep this independent of dialogue samples and the DSH baseline. Its
+      // SQL receipt is already included when a legacy budget snapshot is read.
+      if (!onUsageFacts || !/^(?:group|private):/.test(keyOf(sessionId) ?? '')) return false;
+      const fact = qqCompactionUsageFact(sessionId,event,priceTable);
+      if (!fact) return false;
+      unposted.set(JSON.stringify(fact.id),fact);
+      try { flushUsageFacts(); } catch (error) { log('token 账本：压缩用量待重试',error?.code ?? error?.name); }
+      return true;
+    }
     // 时间优先取事件自带的 `time`（Unix 毫秒，由 DSH 写入），它决定峰谷档位；
     // 取不到才回落到「收到时间」，避免机器时钟/重放顺序影响计价。
     const t = Number.isFinite(Number(at)) ? Number(at)
@@ -1085,9 +1120,39 @@ export function createTokenLedger({
     lastIngestAt = 0;
   }
 
+  function queueFact(record) {
+    if (!onUsageFacts || !['turn', 'aux'].includes(record.k)) return;
+    const auxiliary = record.k === 'aux';
+    const category = /^(?:group|private):/.test(record.key || '') ? 'qq' : 'other';
+    const p = priceUsage(record.b, { model: record.model, provider: record.provider, at: record.t, table: priceTable });
+    const id = auxiliary ? ['review', record.id] : ['dsh', record.sid, record.turn, record.step, record.retry];
+    unposted.set(JSON.stringify(id), { id,
+      source: auxiliary ? 'review' : 'bridge', seq: record.seq, at: record.t, category,
+      tokens: totalTokensOf(record.b), cost: p.budgetCost });
+  }
+
+  function flushUsageFacts() {
+    if (!unposted.size) return;
+    onUsageFacts([...unposted.values()]);
+    unposted.clear();
+  }
+
   load();
+  // Recover the current day from the detailed journal after interruption between the two durable writes.
+  if (onUsageFacts) {
+    const today = new Date(now());
+    today.setHours(0, 0, 0, 0);
+    for (const sample of samples.values()) {
+      if (sample.t < today.getTime()) continue;
+      queueFact({ k: sample.auxiliaryId ? 'aux' : 'turn', id: sample.auxiliaryId, sid: sample.sessionId,
+        key: sample.key, seq: sample.seq, turn: sample.turn, step: sample.step, retry: sample.retry,
+        model: sample.model, provider: sample.provider, t: sample.t, b: sample.buckets });
+    }
+    try { flushUsageFacts(); } catch (error) { log('token 账本：启动回填待重试', error?.code ?? error?.name); }
+  }
 
   return {
+    flushUsageFacts,
     ingestEvent,
     recordReview,
     ingestBaseline,

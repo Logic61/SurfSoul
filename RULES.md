@@ -2,6 +2,8 @@
 
 ## 运行模式（QQ 桥接四模式）
 
+新安装默认可选择 `reserved2` 和 `closed-agent`。升级时继续识别既有 `chat`、`reserved` 记录。运维可用 `SURFCORE_QQ_LEGACY_MODES=off` 同时关闭旧模式读写，或用 `on` 显式恢复选择。下表保留四种模式各自的权限语义。[工程兼容说明](docs/guides/ENGINEERING-STATE.md)
+
 模式由**桥接控制台**（默认 `http://127.0.0.1:3100`）顶部的模式按钮切换，也可直接改 DSH 设置的 `qq-mode` 命名空间；
 控制台会**同时**写穿到 DSH 设置与本地 `qq-bridge/state/mode.json`，两者保持一致。
 （DSH 设置页目前**没有** `qq-mode` 卡片：该插件只有 host 半，未实现浏览器半。详见 docs/guides/DSH_SETUP.md。）
@@ -103,7 +105,7 @@
 | **仿真提示词**（两代各一份） | `dsh/agent-presets/qq-chat/agent.cordis.yml`（一代）与 `qq-chat-v2/agent.cordis.yml`（二代）的 `persona.prefix` | 怎么调工具、怎么参与群聊（行为与协议：安全规则、工具协议、唤醒/分条/记忆/黑话等） | 控制台可按代次分别编辑；保存会写仓库源文件并同步到 `~/.dsh/.agent-presets/<preset>/`；**新会话**自动用新版，**正在进行的 QQ 会话**需 `POST /api/session/reset` 或重启 DSH |
 | **角色人格（总容器）** | `~/.dsh/surfcore/characters/<id>/`（`character.json` / `persona.md` / `memory/` / `bili/` / `snapshots/`） | 一个角色 = 人格卡 + 衰减/全量记忆卡 + B站 行为账本；加载别的角色会先把旧角色存档 | 设置页「角色」页新建/加载/存档/回档；切换时停桥接+生物钟、清会话、换 `current.json`（epoch+1）后重启。完整规则见 [`docs/guides/CHARACTER_PERSONA.md`](docs/guides/CHARACTER_PERSONA.md) |
 | **人格提示词** | 当前角色的 `characters/<id>/persona.md`（旧布局回退 `roles/<人格名>.md`） | AI 是谁、什么性格、怎么说话（人设与语气） | 桥接每条消息前注入，**保存即生效** |
-| **记忆卡**（第三层，和人格卡并列） | 当前角色的 `characters/<id>/memory/memory-card-prompt-{qq,bili}.md`；全量卡：`memory-card-full.jsonl` + `-stats.json`（**不生成 prompt**） | 她自己的长期记忆：B站冲浪、QQ 聊天、和主人的重要互动；衰减卡按重要度/时间模糊或遗忘，全量卡只存档、永久清晰 | 插件宿主维护；QQ 下一条消息 / B站 下一次醒来只读衰减卡的注入文件；全量卡不进提示词，控制台/API 按需搜索/召回。完整规则见 [`docs/guides/MEMORY_CARD.md`](docs/guides/MEMORY_CARD.md) |
+| **记忆卡**（第三层，和人格卡并列） | 当前角色的 `characters/<id>/memory/memory-card.json` 和叙事。全量档使用 `memory-card-full.jsonl` 和 `memory-card-full-stats.json` | 保存 B 站冲浪、QQ 聊天与和主人的重要互动。衰减卡按重要度和时间保留不同清晰度，全量档保留归档原文 | 插件宿主维护。QQ、B 站和桌宠按各自的可见范围生成提示，旧布局可读 Markdown 导出。全量档由控制台和 API 按需搜索或召回。见 [记忆卡指南](docs/guides/MEMORY_CARD.md) |
 
 - 拼装顺序：`仿真提示词 → 人格提示词 → 记忆卡 → 本轮消息`（B站 侧是 人设 → 管理员 → 对齐 → QQ 脱敏近况 → 记忆卡）。
 - **记忆卡的隐私 scope 是硬边界**：QQ 记录默认 `scope=qq`，不会进 B站 提示词；`includeQqInBili` 默认关。容量 80/90/100% 时控制台弹窗，并可私聊管理员。具体规则/评分/遗忘见 [`docs/guides/MEMORY_CARD.md`](docs/guides/MEMORY_CARD.md)。

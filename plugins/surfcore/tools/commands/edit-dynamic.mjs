@@ -6,6 +6,7 @@ import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
 // 2026-10-26 补：line 50 用到 gate 却没 import，改动态会 ReferenceError。
 // 与 dynamic.mjs:11-12 是同一个坑（那份 2026-10-21 已修，这份是复制时漏的）。
 import { gate } from '../lib/quota-gate.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 // 2026-10-30（P1-10/P1-14）：公开出口过身份闸；网络请求带超时。
 import { assertOutboundIdentitySafe } from '../lib/outbound-guard.mjs'
 import { fetchWithTimeout } from '../lib/http-timeout.mjs'
@@ -61,6 +62,7 @@ try {
   console.error(`\n✗ ${error.message}`)
   process.exit(9)
 }
+biliWrite.assertCurrent()
 const r = await fetchWithTimeout(`https://api.bilibili.com/x/dynamic/feed/edit/dyn?csrf=${cred.bili_jct}&platform=web`, {
   method: 'POST',
   headers: { ...H, 'content-type': 'application/json' },

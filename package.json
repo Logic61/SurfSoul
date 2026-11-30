@@ -15,6 +15,9 @@
     "./icon": "./plugins/surfcore/icon.svg",
     "./qq-tool-restrict.mjs": "./plugins/surfcore/qq-tool-restrict.mjs",
     "./qq-model-route": "./plugins/surfcore/lib/qq-model-route.js",
+    "./qq-native-compaction": "./plugins/surfcore/lib/qq-native-compaction-loader.js",
+    "./bili-native-compaction": "./plugins/surfcore/lib/bili-native-compaction-loader.js",
+    "./whale-memory": "./plugins/surfcore/lib/whale-memory.js",
     "./qq-owner-approval.mjs": "./plugins/surfcore/qq-owner-approval.mjs",
     "./package.json": "./package.json"
   },
@@ -52,6 +55,8 @@
     "node": ">=22.13.0"
   },
   "scripts": {
+    "quality": "node scripts/quality.mjs",
+    "test:quality": "node --test scripts/test-semantic-recall.mjs scripts/test-quality-replay.mjs scripts/test-quality-rate.mjs scripts/test-quality-carriers.mjs scripts/test-quality-carrier-layouts.mjs scripts/test-interaction-outcome.mjs scripts/test-role-growth.mjs scripts/test-character-p0-backup.mjs scripts/test-expert-engineering.mjs scripts/test-growth-model-request.mjs scripts/test-qq-expression-trial.mjs scripts/test-qq-correction-store.mjs scripts/test-qq-corrections.mjs scripts/test-qq-internal-note-egress.mjs scripts/test-expression-trial-replay.mjs scripts/test-feedback-reflection-replay.mjs plugins/surfcore/scripts/test-growth-projection.mjs",
     "start": "node src/bridge.js",
     "test:audit": "node scripts/test-audit.mjs",
     "test:token": "node scripts/test-token-economy.mjs && node scripts/test-reply-wait.mjs && node scripts/test-qq-model-view.mjs && node scripts/test-qq-preset-contract.mjs",
@@ -146,6 +151,7 @@
     "@snowluma/mcp": "^1.14.20",
     "@snowluma/sdk": "^1.14.20",
     "js-yaml": "^4.3.2",
+    "sharp": "0.34.5",
     "zod": "^4.4.3"
   }
 }

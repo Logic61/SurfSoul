@@ -1,5 +1,13 @@
 # 文档索引（docs/README.md）
 
+共同人格在三个载体如何成长，见[互动结果、角色成长与验证](guides/INTERACTION-GROWTH.md)。文中可查主人审批与撤回方式、本机盲评入口、成本实测和工程升级约束。
+
+初次阅读从[整套架构说明](guides/ARCHITECTURE.md)开始。[架构审查与阶段验收](guides/ARCHITECTURE-REVIEW.md)汇总三端运行证据、目前可采用的改进和表达及成本的实验边界。进一步了解取舍，可对照和[四个有一手来源的成长实验](guides/AGENT-GROWTH-RESEARCH.md)。
+
+QQ 需要原话时怎样查证、查一次花多少钱，见[Qwen Flash 记忆检索与回答实测](guides/RAG-EXPERIMENT.md)。报告包含 30 题小库问答、七百余条同场记录中的证据筛选，以及较早的 Gemma 和 GLM 对照。
+
+中文语感的公开样本、真人回复依据及远程重放见[从真实评论楼学习中文表达](guides/PUBLIC-THREAD-EXPRESSION.md)。既有回复可用分开评估事实、贴题、自然和分寸。
+
 > 根目录只留 `README.md` / `README.en.md` / `RULES.md` 三个文档，其余全部在本目录下。
 > 仓库目录结构与 `scripts/` 命名约定见 **[FOLDER_MAP.md](FOLDER_MAP.md)**。
 >
@@ -26,6 +34,7 @@
 | ~~guides/PROJECT_GUIDE.md~~ | **（已不在工作区）** 旧的「权威项目说明书」（113 KB / 1450+ 行）。2026-10-26 逐行梳理后由 `ARCHITECTURE.md` + `MODULE-*.md` + `SUBSYSTEM-*.md` 这套**带 `文件:行号`** 的新文档取代 | 🗄️ 已被取代；本机文件已不存在（`.gitignore` 排除的那批历史文档之一），链接点不开属预期 |
 | [guides/DSH_SETUP.md](guides/DSH_SETUP.md) | DSH 端安装说明：`qq-chat` / `qq-chat-v2` preset 与五个 MCP server 怎么挂到目标设备的 DSH 上 | ✅ |
 | [guides/TOKEN_USAGE_CONSOLE.md](guides/TOKEN_USAGE_CONSOLE.md) | 控制台「令牌与花费」看板：数据来源、计价口径（峰谷分时）、API、配置 | ✅ |
+| [guides/EXPRESSION-EVALUATION.md](guides/EXPRESSION-EVALUATION.md) | 人格与三端互动的冻结夹具、完整回合盲评、硬判和每个合格结果的花费 | ✅ |
 | [guides/CONSOLE-UI-TESTING.md](guides/CONSOLE-UI-TESTING.md) | 控制台离线预览（`npm run preview:console`）与离线浏览器回归（`npm run test:console-ui`）怎么用 | ✅ 2026 整理时自 `scripts/` 移入 |
 | [guides/SECURITY_BASELINE.md](guides/SECURITY_BASELINE.md) | **安全基线与威胁模型**：威胁主体、已实现的边界（准入/工具面/出站/控制台/落盘/网络）、已知残余风险、发布前回归清单、改动检查单 | ✅ **改动安全相关代码前必读**（2026-09-20 新增） |
 | [guides/MEMORY_CARD.md](guides/MEMORY_CARD.md) | **记忆卡设计与使用**：衰减卡 vs 全量卡、重要度评分、「最初」30 天概率与初次相遇指定、清晰度/遗忘、80/90/100% 容量告警、压缩、全量存档/召回、隐私 scope、配置/API/验证 | ✅ 2026-10-22 新增 |
@@ -37,20 +46,17 @@
 | [guides/LIFE-SETTINGS.md](guides/LIFE-SETTINGS.md) | **生活参数自调**：agent 用 MCP 工具预览/执行/验证/回滚自己的行为参数（B站作息、主动冒泡、唤醒概率、目的节奏）；bridge owner 回合硬闸、sidecar 覆盖层、消费者采用证据、CLI 审批 | ✅ 2026-11-08 新增 |
 | [guides/LIFE-PARAMS-CHECKLIST.md](guides/LIFE-PARAMS-CHECKLIST.md) | **生活参数开放清单（待用户审阅）**：29 项建议自主 + 1 项需审批 + 6 组只读；权限口径与相对参考仓库的优化 | ✅ 2026-11-08 新增（待审阅） |
 
-### 2026-10-26 全仓库梳理（新，建议按顺序读）
+### 架构总览与专项分册
 
-> 这一组是**逐行读代码**重新写出来的：每条结论都带 `文件:行号`，取代此前零散的口头描述。
-> 与旧文档冲突时**以这一组为准**。
+> 从根目录 [README.md](../README.md) 和 [架构说明](guides/ARCHITECTURE.md) 开始，再按需阅读下列分册。
+> 架构说明于 2026-11-27 按工作树重新核对。分册始于 2026-10-26，其中的时间点、路径和权限描述以各自最后核对日期为准。
 >
-> **规模**：12 篇 / **8,737 行** / 3,150 处 `文件:行号` 引用。**推荐入口**：
-> 根目录 [README.md](../README.md)（5 分钟）→ [ARCHITECTURE.md](guides/ARCHITECTURE.md)（总纲）→ 按需分册。
->
-> **当天同步修掉的问题**：桌宠安装目录删除面（R34）、B站 三处 ReferenceError（R30，其中直播间监听按"未实现"处理）、
+> **2026-10-26 同步修掉的问题**：桌宠安装目录删除面（R34）、B站 三处 ReferenceError（R30，其中直播间监听按"未实现"处理）、
 > 控制台语音死页（R32）；发现但未修的见 [RISK_REGISTER.md](RISK_REGISTER.md) 的 R33/R35–R39。
 
 | 文档 | 一句话说明 | 状态 |
 | --- | --- | --- |
-| [guides/ARCHITECTURE.md](guides/ARCHITECTURE.md) | **总纲**：进程/端口拓扑、五层代码分层、两个世界（QQ/B站）+ 三个共享引擎、6 条关键数据流、两套状态根、三份配置、安全模型、**启动/重启矩阵**、术语表、文档地图 | ✅ 2026-10-26 新增，先读这篇 |
+| [guides/ARCHITECTURE.md](guides/ARCHITECTURE.md) | **架构说明**。进程与状态归属、QQ 收发与权限、模型输入与额度、跨载体记忆、桌宠、B 站、生活参数、装配及排障 | ✅ 2026-11-27 核对，先读这篇 |
 | [guides/MODULE-BRIDGE.md](guides/MODULE-BRIDGE.md) | **桥接内核逐段**（`src/bridge.js`，行数见 [CURRENT-NUMBERS.md](guides/CURRENT-NUMBERS.md)）：启动序列、入站/出站全链路、会话与状态、控制台 API 分组、安全闸门、定时器、失败模式 | ✅ 2026-10-26 新增 |
 | [guides/MODULE-CORE-A.md](guides/MODULE-CORE-A.md) | **核心引擎 A**：记忆卡、角色人格、目的机制、对话收尾、每日额度、token 账本、价目表、管理员/自我/身份闸、分享范围 | ✅ 2026-10-26 新增 |
 | [guides/MODULE-CORE-B.md](guides/MODULE-CORE-B.md) | **核心引擎 B**：B站 API/记忆/动态/卡片、鱼群、表情语义、黑话、md→纯文本、转发展开、补历史、问候、SSRF 防护、联网搜索、DSH 客户端、语音内核、ACL | ✅ 2026-10-26 新增 |
@@ -91,13 +97,13 @@
 | 文档 | 一句话说明 | 状态 |
 | --- | --- | --- |
 | [guides/DSH_020_ADAPTATION.md](guides/DSH_020_ADAPTATION.md) | **DSH 0.2.0 适配改动记录**（v0.1.7 → v0.2.0）：逐条列出为适配 0.2.0-rc.2 做的改动（现象/为什么必须改/证据/怎么验证），并单独列出「复核后判定兼容、因此没改」的部分与「同批但不属于适配」的改动 | ✅ **最新**；升级 DSH 前先读 §10 的操作清单。放在 `guides/` 是因为 `audits/`、`design/`、`legacy/`、`research/` 都在 `.gitignore` 里（见该文件第 52–64 行），放进那几处的文档**不会进公开仓库** |
-| [audits/AUDIT_FIXES_2026-09-20.md](audits/AUDIT_FIXES_2026-09-20.md) | **那一轮（第二轮）三路并行审计与修复记录**：桥接内核 / 控制台与打包 / 文档基线；逐条列出已修、已确认无问题、列为规划 | ✅（取代下面那份的结论；`CODE_AUDIT` 中当时未修完的项已在此结清）⚠️ **本文件不在公开仓库里**（`docs/audits/` 被 `.gitignore` 排除），只在本地可见 |
-| [audits/CODE_AUDIT_2026-09-20.md](audits/CODE_AUDIT_2026-09-20.md) | 同日较早的代码体检（P0/P1/P2/P3 清单与实现细节、指标统计：monolith 度量、重复代码盘点） | ⚠️ **多数已修**：修复状态以 AUDIT_FIXES 为准；本文的实现细节与度量仍有参考价值（2026-09-20 补登进索引） |
-| [audits/AUDIT_REPORT_2026-09-20.md](audits/AUDIT_REPORT_2026-09-20.md) | 全项目体检：四条独立审计线（状态机与重连、安全边界、健壮性与资源、配置/脚本/文档一致性）+ 按影响排序的修复 | ✅ 结论仍有效（取代 2026-09-18 那份） |
-| [audits/CONSOLE_FEATURES_REPORT.md](audits/CONSOLE_FEATURES_REPORT.md) | 控制台功能增强：人格管理、两层提示词（仿真层/人格层）、DSH 思考强度 | ✅ |
-| [audits/CONSOLE_UI_REDESIGN_REPORT.md](audits/CONSOLE_UI_REDESIGN_REPORT.md) | 控制台改版报告：九页导航 + 全局搜索 + 浅色/深色主题，纯前端改造 | ⚠️ 页数已增至 10（新增「令牌与花费」），其余仍有效 |
-| [audits/TOKEN_OPTIMIZATION.md](audits/TOKEN_OPTIMIZATION.md) | `reserved2` 的 token 开销优化与消息水位协议、升级与回退说明（README 直接引用它） | ✅ |
-| [audits/TOKEN_COST_ANALYSIS.md](audits/TOKEN_COST_ANALYSIS.md) | token 成本实测档案与优化清单（含本文档形成时的个人用量数据） | ⚠️ 数据是当时的实测快照；结论方向仍被 TOKEN_OPTIMIZATION 引用，具体数字别当现值 |
+|  | **那一轮（第二轮）三路并行审计与修复记录**：桥接内核 / 控制台与打包 / 文档基线；逐条列出已修、已确认无问题、列为规划 | ✅（取代下面那份的结论；`CODE_AUDIT` 中当时未修完的项已在此结清）⚠️ **本文件不在公开仓库里**（`docs/audits/` 被 `.gitignore` 排除），只在本地可见 |
+|  | 同日较早的代码体检（P0/P1/P2/P3 清单与实现细节、指标统计：monolith 度量、重复代码盘点） | ⚠️ **多数已修**：修复状态以 AUDIT_FIXES 为准；本文的实现细节与度量仍有参考价值（2026-09-20 补登进索引） |
+|  | 全项目体检：四条独立审计线（状态机与重连、安全边界、健壮性与资源、配置/脚本/文档一致性）+ 按影响排序的修复 | ✅ 结论仍有效（取代 2026-09-18 那份） |
+|  | 控制台功能增强：人格管理、两层提示词（仿真层/人格层）、DSH 思考强度 | ✅ |
+|  | 控制台改版报告：九页导航 + 全局搜索 + 浅色/深色主题，纯前端改造 | ⚠️ 页数已增至 10（新增「令牌与花费」），其余仍有效 |
+|  | `reserved2` 的 token 开销优化与消息水位协议、升级与回退说明（README 直接引用它） | ✅ |
+|  | token 成本实测档案与优化清单（含本文档形成时的个人用量数据） | ⚠️ 数据是当时的实测快照；结论方向仍被 TOKEN_OPTIMIZATION 引用，具体数字别当现值 |
 
 ## legacy/ —— 历史归档（**不要照着做**，留作背景与追溯）
 
@@ -116,12 +122,12 @@
 | 开工前先知道规矩/上次做到哪 | [../AGENTS.md](../AGENTS.md)、[ROADMAP.md](ROADMAP.md)、[HANDOFF.md](HANDOFF.md) |
 | 搞懂整体架构 / 全部配置项 | [guides/ARCHITECTURE.md](guides/ARCHITECTURE.md)（总纲）、[guides/DATA-AND-CONFIG.md](guides/DATA-AND-CONFIG.md)（配置与状态文件全表） |
 | 在新设备上把 qq-bridge 接进 DSH | [guides/DSH_SETUP.md](guides/DSH_SETUP.md) |
-| 看 AI 烧了多少钱 / 计价口径 | [guides/TOKEN_USAGE_CONSOLE.md](guides/TOKEN_USAGE_CONSOLE.md)、[audits/TOKEN_COST_ANALYSIS.md](audits/TOKEN_COST_ANALYSIS.md) |
-| 改控制台界面并做离线回归 | [guides/CONSOLE-UI-TESTING.md](guides/CONSOLE-UI-TESTING.md)、[audits/CONSOLE_UI_REDESIGN_REPORT.md](audits/CONSOLE_UI_REDESIGN_REPORT.md) |
+| 看 AI 烧了多少钱 / 计价口径 | [guides/TOKEN_USAGE_CONSOLE.md](guides/TOKEN_USAGE_CONSOLE.md)、 |
+| 改控制台界面并做离线回归 | [guides/CONSOLE-UI-TESTING.md](guides/CONSOLE-UI-TESTING.md)、 |
 | 搞懂角色记得什么 / 怎么遗忘 / 容量告警 | [guides/MEMORY_CARD.md](guides/MEMORY_CARD.md) |
 | 让 AI 知道一段对话什么时候该结束（而不是每句都回） | [guides/CONVERSATION_CLOSURE.md](guides/CONVERSATION_CLOSURE.md) |
 | 多角色切换 / 存档回档 / 旧数据迁移 | [guides/CHARACTER_PERSONA.md](guides/CHARACTER_PERSONA.md) |
-| 改代码前先知道有哪些坑 | [guides/DSH_020_ADAPTATION.md](guides/DSH_020_ADAPTATION.md)（最新，DSH 适配）、[audits/AUDIT_FIXES_2026-09-20.md](audits/AUDIT_FIXES_2026-09-20.md)、[audits/AUDIT_REPORT_2026-09-20.md](audits/AUDIT_REPORT_2026-09-20.md) |
+| 改代码前先知道有哪些坑 | [guides/DSH_020_ADAPTATION.md](guides/DSH_020_ADAPTATION.md)（最新，DSH 适配）、、 |
 | 动安全相关代码 / 做发布前检查 | [guides/SECURITY_BASELINE.md](guides/SECURITY_BASELINE.md) |
 | 知道某个目录/脚本是干什么的 | [FOLDER_MAP.md](FOLDER_MAP.md) |
 | 权限边界与安全承诺 | [../RULES.md](../RULES.md) |

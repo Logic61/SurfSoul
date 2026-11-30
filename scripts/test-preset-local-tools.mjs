@@ -21,13 +21,78 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { pathToFileURL } from 'node:url';
 import { collectDshToolNames as collectDshToolNamesShared, isExternalMcpToolName, LEGACY_UNREGISTERED_TOOL_NAMES } from './dsh-tool-names.mjs';
+import { readAsarHeader } from './dsh-modules.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const PRESETS_DIR = path.join(ROOT, 'dsh', 'agent-presets');
+
+function makeToolAsar(padding) {
+  const hashOf = bytes => createHash('sha256').update(bytes).digest('hex');
+  const yaml = Buffer.from('toolName: fixture_first\n# 中文\n');
+  const js = Buffer.from('defineTool({ name: "fixture_second" });\n');
+  const entries = {
+    'tool.patch.yml': { offset: '0', size: yaml.length, integrity: { algorithm: 'SHA256', hash: hashOf(yaml) } },
+    'index.js': { offset: String(yaml.length), size: js.length, integrity: { algorithm: 'SHA256', hash: hashOf(js) } },
+  };
+  const root = { files: {} };
+  let cursor = root;
+  for (const key of ['dsh', 'node_modules', '@deepseek-ai', 'dsh-archive-fixture']) {
+    cursor.files[key] = { files: {} };
+    cursor = cursor.files[key];
+  }
+  cursor.files = entries;
+  let json = Buffer.from(JSON.stringify(root));
+  while ((4 - json.length % 4) % 4 !== padding) {
+    // Leading whitespace is part of the serialized JSON, before pickle alignment.
+    json = Buffer.concat([Buffer.from(' '), json]);
+  }
+  const prefix = Buffer.alloc(16);
+  prefix.writeUInt32LE(4, 0);
+  prefix.writeUInt32LE(8 + json.length + padding, 4);
+  prefix.writeUInt32LE(4 + json.length + padding, 8);
+  prefix.writeUInt32LE(json.length, 12);
+  return { dataStart: prefix.length + json.length + padding, bytes: Buffer.concat([prefix, json, Buffer.alloc(padding), yaml, js]), entries };
+}
+
+test('ASAR 工具扫描按完整 pickle 帧定位未填充与三字节填充的条目', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'surfcore-asar-framing-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const padding of [0, 3]) {
+    const { dataStart, bytes, entries } = makeToolAsar(padding);
+    const archive = path.join(dir, `fixture-${padding}.asar`);
+    fs.writeFileSync(archive, bytes);
+    const header = readAsarHeader(archive);
+    assert.equal(header.dataStart, dataStart);
+    const contents = fs.readFileSync(archive);
+    for (const entry of Object.values(entries)) {
+      const start = header.dataStart + Number(entry.offset);
+      assert.equal(createHash('sha256').update(contents.subarray(start, start + entry.size)).digest('hex'), entry.integrity.hash);
+    }
+    const scanned = collectDshToolNamesShared({ asar: archive, pluginDirs: [] });
+    assert.equal(scanned.asarPath, archive);
+    assert.deepEqual([...scanned.names.keys()].sort(), ['fixture_first', 'fixture_second']);
+    assert.deepEqual(fs.readFileSync(archive), bytes);
+  }
+});
+
+test('ASAR 头部读取拒绝短前缀、缺失填充及不一致的帧长度', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'surfcore-asar-framing-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const archive = path.join(dir, 'short.asar');
+  const { dataStart, bytes } = makeToolAsar(3);
+  const wrongFrame = Buffer.from(bytes);
+  wrongFrame.writeUInt32LE(wrongFrame.readUInt32LE(8) + 4, 8);
+  for (const malformed of [bytes.subarray(0, 15), bytes.subarray(0, dataStart - 1), wrongFrame]) {
+    fs.writeFileSync(archive, malformed);
+    assert.throws(() => readAsarHeader(archive), /ASAR header/);
+  }
+});
 
 /** 仿真模式使用的 preset（不允许有任何本地执行能力）。 */
 const SIMULATION_PRESETS = ['qq-chat', 'qq-chat-v2'];

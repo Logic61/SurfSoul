@@ -39,6 +39,10 @@
 **状态共用**：同一个 `characters/<id>/purpose-outreach.json`（今日次数 / 下次时间 / 惦记的事 /
 目标假设 / 历史）。插件每次 tick 重读文件，桥接回落时用自己的内存状态写回；同一时刻只有一个写入者。
 
+有确切来源的目标、观察和待续按角色当前权限取用。记录老化移出近期素材后，仍获准的长期目标继续有效。撤回或权限文件不可读时只隐藏相应派生内容，角色自己的独立待办和人格兴趣照常参与选择。QQ 和桌宠实际提交或送达前复核已选计划。
+
+QQ 收件箱只接收签名引用。宿主使用原请求编号，在每次模型提交时读取同一份仍有效的目的正文。正文与来源引用在角色已有的在途记录中，回合结算后失效。原生 DeepSeek 直接从宿主拿到本地工具权限，共用适配器向模型提供令牌别名。当前接线覆盖原生 DeepSeek、OpenAI API、ModelsNexus（含 Gemini 优先路径）和 Codex CLI。
+
 **专注模式**：`~/.dsh/surfcore/pet/focus.json` 里 `enabled=true` 时，两边的**自动** tick 都不出发
 （插件 tick 直接返回，桥接 tick 读到就跳过）；手动「立即试一次」（force）不受影响。
 文件由桌宠菜单或设置页写，桥接每 10 秒读一次，所以桌宠没开也能受控。
@@ -60,14 +64,14 @@
   │     └─ 「群友想玩」先记成群友的目标；重复/直接点她/过去有同类兴趣，才升级成「我也有点想试」
   ├─ 选一个：目标分 + 驱动 + 情绪 + 最近分享/索取平衡 + 与历史 goalId/planned/sourceId/文本去重
   ├─ 拼提示词：身份/记忆背景 + 素材 + 目标假设（含置信度/风险）+ 发送方式 + 内部备忘格式
-  ├─ deliverPrompt('private:<owner>', prompt)
-  │     └─ 她在那个回合里：选定/改写目标 → 用 qq_send_private_message 真发 → 写内部备忘
+  ├─ 保存本地在途目标，向 QQ 收件箱投递签名引用
+  │     └─ 提交模型时核对并读取正文 → 选定/改写目标 → QQ 工具送达 → 写内部备忘
   └─ 回合结束（turn/end）
         ├─ sent   = sendToolSucceeded 或 recordSentMessagesV2 收到了消息
         ├─ silent = 回合正常结束但没发（她在备忘里写【状态】跳过，或没找到想说的）
         ├─ failed = 回合报错 / 20 分钟没有回执
         ├─ 目标记账：attempts / lastActionAt / confidence ±
-        └─ 下一轮扫主人回复（正面/负面/中性）更新 confirmed/rejected；写 history + pending → 排下一枪
+        └─ 下一轮核对已发编号和主人的明确引用，更新对应目标；写 history + pending → 排下一枪
 ```
 
 ### 为什么不是「排一个 3 小时后的 setTimeout」
@@ -275,12 +279,11 @@ confidence = 0.15
       → 行动：qq_send_private_message
 ```
 
-**反馈**：下一轮 `formGoalHypotheses` 会扫主人 `lastActionAt` 之后 24h 内的回复：
+**反馈**。下一轮沿该目标实际发出的 QQ 消息编号，核对主人在同一私聊 24 小时内的直接引用。明确同意接着聊时为 `confirmed`，置信度 +0.15。明确要求以后别再谈这件事时为 `rejected`，置信度 −0.25，该目标从主动选择中退出。临时没空、普通闲聊和无响应都保留原置信度。运送失败或撤回来源时缺少可用反馈。桌宠沿共用状态使用已核验的反馈，普通桌宠来信仍用于对话。
 
-- 正面（好/可以/一起/哈哈/想）→ `confirmed`，置信度 +0.15；
-- 负面（不要/没空/不想/算了）→ `rejected`，置信度 −0.25，不再主动提；
-- 中性 → 置信度 +0.02；
-- 问过两次都没回音 → 每 24h −0.08，低于 0.15 自动 `expired`。
+待续继承发起时的目标编号。明确拒绝后，同一目标的待续以及可核对的旧主动发言退出新一轮主动提示，角色仍可在历史中查看；独立待办继续参与。桌宠普通对话的「惦记着的事」也使用这一视图。
+
+已入箱或排队的主动搭话在模型组包和交付时复查同一目标的拒绝。QQ 保留此前已经由网关确认的部分，桌宠在文字和语音交付前复查。
 
 **观察账本**（`state.observations`）：同一 `domain|object` 出现过几次、谁提的、正评/负评。
 `seenIds` 保证“同一批旧素材每轮都在窗口里”不会每轮抬置信度——只有新出现/重复出现的新证据才算。
@@ -343,7 +346,8 @@ confidence = 0.15
 
 ### 3.4 模块边界（以后可以抽成独立小插件）
 
-- `src/purpose-engine.js` **零 import、零 I/O**：配置 / 排程 / 素材特征 / 注意力 / 需求 /
+- `src/purpose-engine.js` 纯计算配置、排程、素材特征、注意力、需求及来源投影，文件读取由载体完成。
+  引擎还处理
   目标假设 / 提示词 / 回执解析 / 状态迁移。
 - 副作用都在桥接：60 秒 tick、读 QQ/B站/记忆文件、投递 DSH、收回合回执、HTTP/UI。
 - 以后抽成插件时，只需要 engine + 一个 driver（tick + deliver + receipt）+ 一个状态文件；
@@ -621,7 +625,9 @@ confidence = 0.15
 node scripts/purpose-inspect.mjs [--json]  # 只读：当前人格/记忆/QQ/B站 → 目标假设，不重启/不发送
 node scripts/test-purpose-engine.mjs   # 纯逻辑：配置/排程/素材/人格先验/目标假设/提示词/回执/状态
 node scripts/test-purpose-wiring.mjs   # 真实 bridge.js VM 夹具：预览/投递/回执/闸门/启动预热
-npm run test:audit                     # 全量 66 项
+node --test scripts/test-qq-purpose-request.mjs scripts/test-purpose-common-model.mjs scripts/test-qq-compact-summary-view.mjs
+npm run test:audit
+npm run test:regressions
 node plugins/surfcore/scripts/test-client-contract.mjs
 node plugins/surfcore/scripts/ui-tabs.mjs  # 真机设置页截图，含 qq-purpose-card 断言 → docs/ui-qq-purpose.png
 ```
@@ -629,17 +635,14 @@ node plugins/surfcore/scripts/ui-tabs.mjs  # 真机设置页截图，含 qq-purp
 真机：
 
 1. 重启 QQ 桥接，看 `state/bridge.log` 有没有 `[目的] 已启动：每 60 秒检查一次；下次 ...`；
-2. 设置页 QQ 页点「预览这一轮（不发）」：应看到素材、目标假设（含归属/置信度/风险）、发送方式；不应有 32 位令牌；
-3. 确认无误后点「立即试一次（真发）」：QQ 私聊应收到 1~2 条；日志出现 `[目的] 回合结束：sent`；
+2. 设置页「目的」点「预览这一轮（不发）」，核对素材、目标归属、置信度和发送方式，令牌应显示为掩码；
+3. 经授权可点「立即试一次（真发）」，用本轮私聊送达和 `[目的] 回合结束：sent` 日志核对；
 4. 第二天看 `/api/purpose/status` 的 `countToday` 是否跨天归零。
 
 回滚：
 
 - 软回滚：设置页关「启用目的机制」，或 `config.json` 里 `purpose.enabled=false`，重启桥接；
-- 硬回滚：删 `src/purpose-engine.js`，还原 `src/bridge.js` 的 purpose 段/import/回执钩子、
-  插件 `index.js` 三个 action、`client.js` 的 `PurposeCard` 与挂载、`config.example.json` 的 `purpose` 块、
-  `test-audit` 两行登记、`audit-bridge-harness` 的 purpose-engine 注入。
-- 目的状态文件可直接删（当前角色目录下的 `purpose-outreach.json`；下次启动会重建，不影响其它功能）。
+- 代码回滚等队列与在途回合结算后，用同一版本的备份一起还原 QQ 桥接与模型适配器。保留角色的 `purpose-outreach.json` 和宿主原始日志。
 
 ---
 

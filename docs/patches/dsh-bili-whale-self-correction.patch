@@ -1,0 +1,47 @@
+diff --git a/tools/commands/comment-digest.mjs b/tools/commands/comment-digest.mjs
+index 31746b4..16f154c 100644
+--- a/tools/commands/comment-digest.mjs
++++ b/tools/commands/comment-digest.mjs
+@@ -101,2 +101,3 @@ for (const x of all) {
+   rows.push({
++    ...(showContext && real.selfCorrection ? { selfCorrection:true } : {}),
+     id: x.id, kind: x.kind, who: x.who, mid: String(x.mid ?? ''),
+@@ -113,3 +114,7 @@ for (const x of all) {
+     say(`    正文出处：${real.provenance}${real.exact ? '' : '，未核实楼层'}`)
+-    if (parent) say(`    上一条（B站楼层 API · rpid ${parent.rpid} · ${parent.who || '作者名缺失'}）：${parent.text}`)
++    if (parent) {
++      const label = real.selfCorrection ? '同一人正在更正上文（楼层核实，以下是旧说法）' :
++        `上一条（B站楼层 API · rpid ${parent.rpid} · ${parent.who || '作者名缺失'}）`
++      say(`    ${label}：${parent.text}`)
++    }
+     else if (real.nested) say('    上一条：未读到')
+diff --git a/tools/lib/msgfeed.mjs b/tools/lib/msgfeed.mjs
+index d6fa11e..d0ef541 100644
+--- a/tools/lib/msgfeed.mjs
++++ b/tools/lib/msgfeed.mjs
+@@ -1 +1,2 @@
++import { sharedApi } from '../../lib/shared-memory.js'
+ import { exactJson } from './json-exact.mjs'
+@@ -22,2 +23,3 @@ function exactId(value) {
+ const replyId = (row, field = 'rpid') => exactId(row?.[field + '_str'] || row?.[field])
++const author = row => replyId(row, 'mid') || replyId(row?.member, 'mid')
+ 
+@@ -98,3 +100,3 @@ export async function resolveLatestReply({
+     anchor = source === thread ? rootReply : replies.get(source)
+-    if (anchor && exactId(anchor.mid ?? anchor.member?.mid) !== sender) return null
++    if (anchor && author(anchor) !== sender) return null
+     if (anchor) {
+@@ -110,2 +112,9 @@ export async function resolveLatestReply({
+   }
++  let selfCorrection = false
++  if (parent && author(parent) === sender) {
++    try {
++      const api = await sharedApi()
++      selfCorrection = api.confirmedBiliSelfCorrection?.({ type, oid:subject }, anchor, parent) === true
++    } catch { /* The optional shared evidence integration does not block the inbox. */ }
++  }
+   return {
+@@ -114,2 +123,3 @@ export async function resolveLatestReply({
+     parent: excerpt(parent), root: source !== thread ? excerpt(rootReply) : undefined,
++    ...(selfCorrection ? { selfCorrection:true } : {}),
+   }

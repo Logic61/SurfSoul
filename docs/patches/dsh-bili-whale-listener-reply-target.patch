@@ -1,0 +1,385 @@
+diff --git a/lib/index.js b/lib/index.js
+index 257d131..83b7321 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -444,7 +444,9 @@ function isTrustedReq(req) {
+         // ② 真发（--auto → 自动报备 ✓；--once-per-person → 判重 ✓）
+         const args = ['comment', '--oid', item.oid, '--root', item.root, '--parent', item.parent,
+           '--message', item.message, '--auto', ...(cfgNow.listen?.oncePerPerson !== false ? ['--once-per-person'] : []), '--go']
+-        if (item.bvid) args.push('--bvid', item.bvid)
++        for (const key of ['bvid', 'type', 'referer']) {
++          if (item[key]) args.push(`--${key}`, item[key])
++        }
+         execNode([bili, ...args], { timeout: 360000, windowsHide: true }, (e2, out2, err2) => {
+           const text = String(out2 ?? '')
+           const ok = !e2 && /code=0/.test(text)
+@@ -457,7 +459,9 @@ function isTrustedReq(req) {
+           if (!ok) {
+             try {
+               const back = ['reply-draft', 'add', '--oid', item.oid, '--message', item.message]
+-              if (item.bvid) back.push('--bvid', item.bvid)
++              for (const key of ['bvid', 'type', 'referer']) {
++                if (item[key]) back.push(`--${key}`, item[key])
++              }
+               if (item.root) back.push('--root', item.root)
+               if (item.parent) back.push('--parent', item.parent)
+               if (item.who) back.push('--who', item.who)
+diff --git a/lib/scheduler.js b/lib/scheduler.js
+index b409c68..9b5f29f 100644
+--- a/lib/scheduler.js
++++ b/lib/scheduler.js
+@@ -26,7 +26,7 @@ import fs from 'node:fs'
+ import path from 'node:path'
+ import { execFile } from 'node:child_process'
+ // 收件箱读取复用工具链的实现（避免在插件里再抄一份 B站 接口 ✓）
+-import { pullFeed, makeHeaders } from '../tools/lib/msgfeed.mjs'
++import { inboxCommentArgs, pullFeed, makeHeaders } from '../tools/lib/msgfeed.mjs'
+ import { resolveNodeRuntime, nodeEnv } from './node-runtime.js'
+ import { HOME, credentialsPath, configPath } from '../tools/lib/paths.mjs'
+ import { makePlan, completePlan, historyOf, inWindow as isInWindow } from '../tools/lib/night-plan.mjs'
+@@ -481,15 +481,12 @@ export function startScheduler(ctx, opts) {
+               personaLine(),
+               ...mentionSummaryLines(cfg, fresh),
+               `【有人找你】${fresh.length} 条新消息：${who}。`,
+-              // 2026-10-22 主人要求：在主人 @ 她的那条评论【下面】回复 ✓
+-              //   把每条消息的坐标列出来，别让她自己猜 root/parent ✗
+-              //   （收件箱里 root 可能是 0 → 顶层评论 → root 用 parent 兜底 ✓）
+               ...(() => {
+-                const ls = ['', '【坐标】（回复时用这里的 ○○，不要自己猜 ✗）']
++                const ls = ['', '【回复参数】（回复挂在来信下面）']
+                 for (const x of fresh.slice(0, 6)) {
+-                  const r = String(x.root && x.root !== '0' ? x.root : (x.parent ?? ''))
+                   ls.push(`  · ${x.kind === 'at' ? '@' : '回复'} ${x.who}（mid ${x.mid}）`)
+-                  ls.push(`      oid=${x.oid}  root=${r}  parent=${x.parent}  type=${x.business}`)
++                  ls.push(x.replyTarget ? `      ${inboxCommentArgs(x.replyTarget)}`
++                    : `      来信编号 ${x.parent || '未提供'}，先核对原作品和完整坐标。`)
+                 }
+                 if (fresh.length > 6) ls.push(`  （还有 ${fresh.length - 6} 条，用 comment-digest 看全）`)
+                 ls.push('')
+@@ -502,12 +499,12 @@ export function startScheduler(ctx, opts) {
+               '3) ⭐ **分两侧**（2026-10-18 主人定）：',
+               // mid 动态读配置 ✓（别把 uid 写死进代码 ✗ 开源版会带出去 ✗）
+               `   · 对方是**主人**（mid ${cfg.owner?.mid ?? '（未配置）'}）→ **直接回** ✓：`,
+-              '  · ⭐ **回复要挂在 TA 那条评论下面**（用上面【坐标】里的 oid / root / parent；不要新开顶层评论 ✗）：',
+-              '    `node bili.mjs comment --oid <oid> --root <root> --parent <parent> --message "…" --auto --dry` → `--go` → `thread` 复核 ✓',
++              '  · 复制这条来信的全部回复参数，含 --type、--oid、--root、--parent 和 --bvid 或 --referer。参数缺失或不一致时先核原作品与来信，勿猜。',
++              '    `node bili.mjs comment <这条来信的完整回复参数> --message "…" --auto --dry`。预检通过后原样把 --dry 换成 --go，核对返回的评论编号。',
+               '   · 对方是**其他人** → ⚠️ **不要直接发**，先写草稿给我审 ✓：',
+-              '     `node bili.mjs reply-draft add --oid … --bvid … --root … --parent … --who 对方昵称 --src "他说的话" --message "你的回复"`',
++              '     `node bili.mjs reply-draft add <这条来信的完整回复参数> --who 对方昵称 --src "他说的话" --message "你的回复"`',
+               '     （add 会自动把草稿推到我微信 ✓）→ 然后 `node bili.mjs notify "有 N 条回复待你审核"` ✓',
+-              '4) 主人回了「发」→ 你再跑 comment --go；回「不发」→ `reply-draft drop <id>` ✓',
++              '4) 主人回了「发」→ 用 reply-draft show <id> --json 取已审正文和完整回复参数，再跑 comment --go；回「不发」→ `reply-draft drop <id>` ✓',
+               '5) 别贪多：这一批处理完就停 ✓（**只有设置页「同一个人最多只回一条」= 开时**才加 --once-per-person ✓；关掉就别加 ✗）',
+             ].join('\n'),
+           }],
+diff --git a/tests/helpers/plugin.mjs b/tests/helpers/plugin.mjs
+index 74d24d8..84d3d9c 100644
+--- a/tests/helpers/plugin.mjs
++++ b/tests/helpers/plugin.mjs
+@@ -4,9 +4,12 @@ import cp from 'node:child_process'
+ import {syncBuiltinESMExports} from 'node:module'
+ import {Readable} from 'node:stream'
+ import assert from 'node:assert/strict'
++import {fileURLToPath} from 'node:url'
+ globalThis.setInterval=()=>({});globalThis.setTimeout=()=>({});globalThis.clearInterval=()=>{};globalThis.clearTimeout=()=>{}
++const approvalCalls=[]
+ cp.execFile=(exe,args,options,cb)=>{
+   if(args.includes('comment')) {
++    approvalCalls.push(args)
+     const success=process.env.TEST_SEND_SUCCESS==='1'
+     queueMicrotask(()=>cb(success?null:new Error('mock send failure'),success?'code=0 rpid=123':'code=-101',''))
+   } else {
+@@ -61,4 +64,32 @@ if(process.env.TEST_NO_NODE) {
+   assert.equal(response.data.ok,process.env.TEST_SEND_SUCCESS==='1')
+   const queue=JSON.parse(fs.readFileSync(pending,'utf8')).items
+   assert.equal(queue.length,process.env.TEST_SEND_SUCCESS==='1'?0:1)
++  assert.equal(approvalCalls[0][approvalCalls[0].indexOf('--bvid')+1], 'BV1234567890')
++  assert.ok(!approvalCalls[0].includes('--type') && !approvalCalls[0].includes('--referer'))
++
++  const referer='https://www.bilibili.com/opus/721296515797090324'
++  const cli=fileURLToPath(new URL('../../tools/bili.mjs',import.meta.url))
++  const draft=cp.spawnSync(process.execPath,[cli,'reply-draft','add','--oid','210460443','--type','11',
++    '--root','72','--parent','73','--referer',referer,'--message','local dynamic draft'],{encoding:'utf8'})
++  assert.equal(draft.status, 0, draft.stdout + draft.stderr)
++  const getDynamic=()=>JSON.parse(fs.readFileSync(pending,'utf8')).items.find(item => item.parent === '73')
++  const original=getDynamic()
++  assert.equal(original.type,'11')
++  assert.equal(original.referer,referer)
++  const shown=cp.spawnSync(process.execPath,[cli,'reply-draft','show',original.id],{encoding:'utf8'})
++  assert.equal(shown.status,0,shown.stdout+shown.stderr)
++  assert.ok(shown.stdout.includes(`type=11 referer=${referer}`))
++  const approved=await request('pending/approve',{id:original.id})
++  await new Promise(r=>setImmediate(r))
++  assert.equal(approved.data.ok,process.env.TEST_SEND_SUCCESS==='1')
++  const flags=approvalCalls[1]
++  for (const [name,value] of Object.entries({oid:'210460443',root:'72',parent:'73',type:'11',referer})) {
++    assert.equal(flags[flags.indexOf('--'+name)+1], value)
++  }
++  assert.ok(!flags.includes('--bvid'))
++  if(process.env.TEST_SEND_SUCCESS==='1') assert.equal(getDynamic(),undefined)
++  else {
++    assert.equal(getDynamic().type,original.type)
++    assert.equal(getDynamic().referer,original.referer)
++  }
+ }
+diff --git a/tests/helpers/scheduler.mjs b/tests/helpers/scheduler.mjs
+index efbc790..8140b8b 100644
+--- a/tests/helpers/scheduler.mjs
++++ b/tests/helpers/scheduler.mjs
+@@ -55,11 +55,20 @@ fs.writeFileSync(process.env.TEST_FEEDS,JSON.stringify({reply:[],at:[]}))
+ const s3=startScheduler({sessionController:{create:async()=>{},prompt:async p=>messages.push(p.content[0].text)}},{dshHome:dsh,biliMjs:'unused',cwd:process.env.USERPROFILE})
+ await s3.listenTick()
+ now+=901000
+-fs.writeFileSync(process.env.TEST_FEEDS,JSON.stringify({reply:[],at:[{id:'request1',at_time:Math.floor(now/1000),user:{mid:'222',nickname:'Owner'},item:{source_content:'请总结这个视频',uri:'https://www.bilibili.com/video/BV1234567890'}}]}))
++fs.writeFileSync(process.env.TEST_FEEDS,JSON.stringify({
++  reply:[{id:'dynamic',reply_time:Math.floor(now/1000),user:{mid:'222',nickname:'Owner'},
++    item:{business_id:11,subject_id:210460443,root_id:0,source_id:'91',uri:'https://t.bilibili.com/721296515797090324#reply91'}}],
++  at:[{id:'request1',at_time:Math.floor(now/1000),user:{mid:'222',nickname:'Owner'},
++    item:{business_id:1,subject_id:42,root_id:'90',source_id:'92',source_content:'请总结这个视频',uri:'https://www.bilibili.com/video/BV1234567890/#reply92'}}],
++}))
+ const countBefore=messages.length
+ await s3.listenTick();assert.equal(messages.length,countBefore+1);assert.match(messages.at(-1),/【主人请求总结】/)
+ assert.match(messages.at(-1), /comment-digest --hours 24 --thread-context/)
+-assert.doesNotMatch(fs.readFileSync(process.env.TEST_REQUESTS, 'utf8'), /\/x\/v2\/reply\/reply/)
++assert.match(messages.at(-1), /--oid 42 --type 1 --root 90 --parent 92 --bvid BV1234567890/u)
++assert.match(messages.at(-1), /--oid 210460443 --type 11 --root 91 --parent 91 --referer https:\/\/www\.bilibili\.com\/opus\/721296515797090324/u)
++assert.match(messages.at(-1), /comment <这条来信的完整回复参数> --message "…" --auto --dry/u)
++assert.match(messages.at(-1), /reply-draft add <这条来信的完整回复参数>/u)
++assert.doesNotMatch(fs.readFileSync(process.env.TEST_REQUESTS, 'utf8'), /\/x\/v2\/reply\/reply|\/x\/web-interface\/view/)
+ now+=901000;await s3.listenTick();assert.equal(messages.length,countBefore+1)
+ const sameSecond = JSON.parse(fs.readFileSync(process.env.TEST_FEEDS))
+ sameSecond.at.push({...sameSecond.at[0], id:'request2'})
+diff --git a/tests/integration.test.mjs b/tests/integration.test.mjs
+index 93b4011..6d5dd6a 100644
+--- a/tests/integration.test.mjs
++++ b/tests/integration.test.mjs
+@@ -33,6 +33,60 @@ test('issue 39 actual comment CLI: invalid dynamic target blocks go and dry; val
+  env.TEST_TARGET_CODE='0';const r=run(env,'tools/commands/comment.mjs',[...args,'--dry']);assert.equal(r.status,0,r.stdout+r.stderr)
+  assert.doesNotMatch(requests(env),/POST/)
+ })
++test('comment digest supplies the same target coordinates accepted by the real dry-run command', t => {
++  const env = sandbox(t, {listen:{oncePerPerson:false}})
++  const now = Math.floor(Date.now()/1000)
++  env.TEST_FEEDS = path.join(env.HOME, 'target-feeds.json')
++  const notification = (id, item) => ({
++    id, user:{mid:'222',nickname:'reader'}, reply_time:now, at_time:now,
++    item:{source_id:id,root_id:0,source_content:'评论资料 https://www.bilibili.com/video/BVzzzzzzzzzz',...item}
++  })
++  const dynamic = '721296515797090324'
++  const fixtures = [
++    notification('81',{business_id:1,subject_id:42,uri:'https://www.bilibili.com/video/BV1234567890/?p=2#reply81'}),
++    notification('82',{business_id:1,subject_id:43,uri:'https://www.bilibili.com/video/av43/#reply82'}),
++    notification('83',{business_id:11,subject_id:43,subject_id_str:'210460443',uri:`https://t.bilibili.com/${dynamic}#reply83`}),
++    notification('84',{business_id:17,uri:'https://www.bilibili.com/opus/721296515797090325#reply84'}),
++    notification('85',{business_id:17,subject_id:'721296515797090326',uri:`https://t.bilibili.com/${dynamic}#reply85`}),
++    notification('86',{business_id:1,subject_id:44,uri:'https://www.bilibili.com/video/av45/#reply86'}),
++    notification('87',{business_id:1,subject_id:42,uri:'https://example.org/video/BV1234567890/#reply87'}),
++    notification('88',{business_id:11,uri:`https://t.bilibili.com/${dynamic}#reply88`}),
++    notification('89',{business_id:1,subject_id:42,uri:'https://www.bilibili.com/video/BV1234567890/#reply91'}),
++    notification('90',{subject_id:42,uri:'https://www.bilibili.com/video/BV1234567890/#reply90'}),
++  ]
++  const at = [
++    notification('91',{business_id:1,subject_id:42,uri:'https://www.bilibili.com/video/BV1234567890/'}),
++    notification('92',{business_id:1,subject_id:42,root_id:81,uri:'https://www.bilibili.com/video/BV1234567890/#reply92'}),
++  ]
++  fs.writeFileSync(env.TEST_FEEDS, JSON.stringify({reply:fixtures,at}))
++  const get = (...flags) => run(env,'tools/bili.mjs',['comment-digest',...flags])
++  const standard = get('--json')
++  assert.equal(standard.status, 0, standard.stderr)
++  assert.ok(JSON.parse(standard.stdout).items.every(row => !row.replyTarget))
++  const json = get('--thread-context','--json')
++  assert.equal(json.status, 0, json.stderr)
++  const rows = JSON.parse(json.stdout).items
++  assert.deepEqual(rows.filter(row => row.replyTarget).map(row => row.rpid), ['81','82','83','84','92'])
++  assert.deepEqual(rows.find(row => row.rpid === '83').replyTarget, {
++    type:11,oid:'210460443',root:'83',parent:'83',referer:`https://www.bilibili.com/opus/${dynamic}`
++  })
++  assert.equal(rows.find(row => row.rpid === '84').replyTarget.oid, '721296515797090325')
++  assert.equal(rows.find(row => row.rpid === '92').replyTarget.root, '81')
++  const human = get('--thread-context')
++  assert.equal(human.status, 0, human.stderr)
++  const commands = human.stdout.split(/\r?\n/u).filter(line => line.includes('回复参数：'))
++  assert.equal(commands.length, 5)
++  assert.doesNotMatch(human.stdout, /坐标：type=/u)
++  assert.match(human.stdout, /回复参数尚不完整/u)
++  assert.doesNotMatch(requests(env), /\/x\/web-interface\/view|\/x\/polymer|POST/u)
++  for (const line of commands) {
++    const flags = line.trim().slice('回复参数：'.length).split(' ')
++    const result = run(env,'tools/bili.mjs',['comment',...flags,'--message','隔离测试正文','--auto','--dry'])
++    assert.equal(result.status, 0, result.stdout + result.stderr)
++    assert.match(result.stdout, /\[dry\] 预检通过/u)
++  }
++  assert.doesNotMatch(requests(env), /"method":"POST"/u)
++})
+ test('custom home, persona, diary and failed approval recovery',t=>{const r=run(sandbox(t),'tests/helpers/plugin.mjs');assert.equal(r.status,0,r.stderr)})
+ test('successful approval removes draft',t=>{const env=sandbox(t);env.TEST_SEND_SUCCESS='1';const r=run(env,'tests/helpers/plugin.mjs');assert.equal(r.status,0,r.stderr)})
+ test('missing runtime reports scheduler failure',t=>{const env=sandbox(t);delete env.DSH_NODE;env.PATH='';delete env.ProgramFiles;env.TEST_NO_NODE='1';const r=run(env,'tests/helpers/plugin.mjs');assert.equal(r.status,0,r.stderr)})
+diff --git a/tools/commands/comment-digest.mjs b/tools/commands/comment-digest.mjs
+index 2e18f34..3103d92 100644
+--- a/tools/commands/comment-digest.mjs
++++ b/tools/commands/comment-digest.mjs
+@@ -18,7 +18,7 @@ import { config } from '../lib/config.mjs'
+ import path from 'node:path'
+ import { fileURLToPath } from 'node:url'
+ import { chooseBiliSubtitleLookup } from '../lib/bili-subtitle-lookup.mjs'
+-import { makeHeaders, pullFeed, resolveLatestReply } from '../lib/msgfeed.mjs'
++import { inboxCommentArgs, makeHeaders, pullFeed, resolveLatestReply } from '../lib/msgfeed.mjs'
+ 
+ const args = process.argv.slice(2)
+ const get = (k, d) => {
+@@ -114,13 +114,16 @@ for (const x of all) {
+     time: new Date((real.ctime || x.t) * 1000).toISOString(),
+     text, rpid: String(real?.rpid || x.parent || ''),
+     oid: x.oid, root: thread, business: x.business, uri: x.uri,
++    ...(THREAD_CONTEXT && x.replyTarget ? { replyTarget: x.replyTarget } : {}),
+     ...(showContext ? { provenance: real.provenance, verified: Boolean(real.exact), parent, threadRoot: root } : {}),
+     ...(subtitleLookup ? { subtitleLookup } : {}),
+   })
+   say(`· ${hhmm(real.ctime || x.t)} [${tag}] ${x.who}`)
+   say(`    「${text}」`)
+   if (x.uri) say(`    位置：${x.uri}`)
+-  if (x.kind === 'reply') say(`    坐标：type=${x.business} oid=${x.oid} root=${thread} parent=${x.parent}`)
++  if (THREAD_CONTEXT) say(x.replyTarget ? `    回复参数：${inboxCommentArgs(x.replyTarget)}`
++    : '    回复参数尚不完整，先核对原作品与来信，勿猜作品参数。')
++  else if (x.kind === 'reply') say(`    坐标：type=${x.business} oid=${x.oid} root=${thread} parent=${x.parent}`)
+   if (showContext) {
+     say(`    正文出处：${real.provenance}${real.exact ? '' : '，未核实楼层'}`)
+     if (parent) say(`    上一条（B站楼层 API · rpid ${parent.rpid} · ${parent.who || '作者名缺失'}）：${parent.text}`)
+diff --git a/tools/commands/reply-draft.mjs b/tools/commands/reply-draft.mjs
+index 00ca970..8b4f351 100644
+--- a/tools/commands/reply-draft.mjs
++++ b/tools/commands/reply-draft.mjs
+@@ -9,8 +9,9 @@
+ // 而且主人能顺手否掉"太冲/太软/答偏了"的那种 ✓ —— 否掉的也会进她的「偏好校准」✓（学会分寸）
+ //
+ // 用法:
+-//   node reply-draft.mjs add --oid 123 --bvid BVxxx --root 456 --parent 789 \
++//   node reply-draft.mjs add --oid 123 --type 1 --bvid BVxxx --root 456 --parent 789 \
+ //        --who 对方昵称示例 --message "…" [--src "他说的话"]
++//   动态沿通知坐标传 --type 11/17 和 --referer。
+ //   node reply-draft.mjs list [--json]
+ //   node reply-draft.mjs drop <id>
+ //   node reply-draft.mjs take <id>        （插件审批时用：取出参数并从队列删掉）
+@@ -42,9 +43,15 @@ const load = () => {
+ const save = (o) => { fs.mkdirSync(path.dirname(FILE), { recursive: true }); fs.writeFileSync(FILE, JSON.stringify(o, null, 2) + '\n') }
+ 
+ if (cmd === 'add') {
+-  const { oid, bvid, root, parent, who, message, src } = opt
++  const { oid, bvid, root, parent, who, message, src, type, referer } = opt
+   if (!oid || !message) { console.error('需要 --oid 和 --message'); process.exit(2) }
+   if (!root || !parent) { console.error('回复要有 --root 和 --parent（坐标从 comment-digest 拿）'); process.exit(2) }
++  if (type !== undefined && !['1', '11', '17'].includes(type)) {
++    console.error('--type 须为 1、11 或 17'); process.exit(2)
++  }
++  if (referer !== undefined && typeof referer !== 'string') {
++    console.error('--referer 需要原作品页面地址'); process.exit(2)
++  }
+   const text = String(message).trim()
+   if (text.length > 500) { console.error('草稿太长（>500），砍短'); process.exit(2) }
+   const db = load()
+@@ -57,6 +64,8 @@ if (cmd === 'add') {
+     id: crypto.randomBytes(4).toString('hex'),
+     at: new Date().toISOString(),
+     oid: String(oid), bvid: bvid ? String(bvid) : '', root: String(root), parent: String(parent),
++    ...(type ? { type } : {}),
++    ...(referer ? { referer } : {}),
+     who: who ? String(who) : '', src: src ? String(src).slice(0, 300) : '',
+     message: text,
+   }
+@@ -105,6 +114,9 @@ if (cmd === 'show') {
+   console.log(`对方    : ${hit.who || '?'}`)
+   console.log(`对方说  : ${hit.src || '（未记录）'}`)
+   console.log(`坐标    : oid=${hit.oid} bvid=${hit.bvid} root=${hit.root} parent=${hit.parent}`)
++  if (hit.type || hit.referer) {
++    console.log('作品    : ' + [hit.type && `type=${hit.type}`, hit.referer && `referer=${hit.referer}`].filter(Boolean).join(' '))
++  }
+   console.log(`你要回  : ${hit.message}`)
+   process.exit(0)
+ }
+diff --git a/tools/lib/msgfeed.mjs b/tools/lib/msgfeed.mjs
+index d6fa11e..10508d8 100644
+--- a/tools/lib/msgfeed.mjs
++++ b/tools/lib/msgfeed.mjs
+@@ -21,6 +21,41 @@ function exactId(value) {
+ }
+ const replyId = (row, field = 'rpid') => exactId(row?.[field + '_str'] || row?.[field])
+ 
++function inboxCommentTarget({ kind, commentKind, type, oid, root, parent, uri }) {
++  if (![1, 11, 17].includes(type) || !root || !parent) return null
++  let link
++  try { link = new URL(uri) } catch { return null }
++  if (link.protocol !== 'https:' || link.username || link.password || link.port) return null
++  const replyAnchor = link.hash === `#reply${parent}`
++  if (link.hash && !replyAnchor) return null
++  if (kind !== 'reply' && commentKind !== 'reply' && !replyAnchor) return null
++  const mainHost = ['bilibili.com', 'www.bilibili.com'].includes(link.hostname)
++  const thread = root === '0' ? parent : root
++
++  if (type === 1) {
++    const video = mainHost && /^\/video\/(BV[A-Za-z0-9]{10}|av[1-9]\d{0,23})\/?$/u.exec(link.pathname)?.[1]
++    if (!oid || !video) return null
++    if (video.startsWith('BV')) return { type, oid, root: thread, parent, bvid: video }
++    return video.slice(2) === oid
++      ? { type, oid, root: thread, parent, referer: `https://www.bilibili.com/video/av${oid}/` }
++      : null
++  }
++
++  const dynamic = mainHost ? /^\/opus\/([1-9]\d{0,23})\/?$/u.exec(link.pathname)?.[1]
++    : link.hostname === 't.bilibili.com' ? /^\/([1-9]\d{0,23})\/?$/u.exec(link.pathname)?.[1] : null
++  if (!dynamic) return null
++  // DRAW comments use a separate oid. Only type 17 can infer its oid from a
++  // dynamic URL with an exact link to this notice's source comment.
++  const subject = type === 17 ? oid || (replyAnchor ? dynamic : '') : oid
++  if (!subject || (type === 17 && subject !== dynamic)) return null
++  return { type, oid: subject, root: thread, parent, referer: `https://www.bilibili.com/opus/${dynamic}` }
++}
++
++export function inboxCommentArgs(target) {
++  return `--oid ${target.oid} --type ${target.type} --root ${target.root} --parent ${target.parent} ` +
++    (target.bvid ? `--bvid ${target.bvid}` : `--referer ${target.referer}`)
++}
++
+ export function makeHeaders(cred) {
+   return {
+     'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+@@ -41,6 +76,14 @@ export async function pullFeed(kind, { headers, pages = 1 }) {
+     if (p === 0) lastView = Number(j.data?.last_view_at ?? 0)
+     const items = j.data?.items ?? []
+     for (const it of items) {
++      const item = it.item ?? {}
++      const type = Number(item.business_id)
++      const oid = exactId(item.subject_id_str) || exactId(item.subject_id)
++      const root = exactId(item.root_id_str) || exactId(item.root_id)
++        || (String(item.root_id_str || item.root_id) === '0' ? '0' : '')
++      const parent = exactId(item.source_id_str) || exactId(item.source_id)
++      const uri = String(item.uri ?? '')
++      const replyTarget = inboxCommentTarget({ kind, commentKind: item.type, type, oid, root, parent, uri })
+       out.push({
+         kind,
+         id: String(it.id),
+@@ -48,15 +91,16 @@ export async function pullFeed(kind, { headers, pages = 1 }) {
+         who: it.user?.nickname ?? '?',
+         mid: String(it.user?.mid ?? ''),
+         // 两个字段都留着（语义不可靠，谁有内容用谁）
+-        title: String(it.item?.title ?? ''),
+-        source: String(it.item?.source_content ?? ''),
+-        target: String(it.item?.target_reply_content ?? ''),
+-        business: Number(it.item?.business_id ?? 1),
+-        oid: String(it.item?.subject_id ?? ''),
+-        root: String(it.item?.root_id ?? ''),
++        title: String(item.title ?? ''),
++        source: String(item.source_content ?? ''),
++        target: String(item.target_reply_content ?? ''),
++        business: Number(item.business_id ?? 1),
++        oid: replyTarget?.oid ?? oid,
++        root,
+         // source_id is this notification's new comment, used as the next reply's parent.
+-        parent: String(it.item?.source_id ?? ''),
+-        uri: String(it.item?.uri ?? ''),
++        parent,
++        uri,
++        replyTarget,
+       })
+     }
+     cursor = j.data?.cursor ?? ''

@@ -40,9 +40,35 @@ function compactMedia(media, canResolveByMessage) {
   });
 }
 
+export function projectQqLiveMessage(message, isWithdrawn, sceneHasWithdrawals) {
+  if (!message || typeof message !== 'object') return message;
+  if (message.recalled || isWithdrawn(message.messageId)) {
+    // Keep the cursor and platform identity without offering the content or an action target.
+    const {seq, messageId, time, isSelf, history} = message;
+    const view = {seq,messageId,time,isSelf,history,recalled:true,text:'[消息已撤回]'};
+    return Object.keys(message).every(field => Object.hasOwn(view,field) && view[field]===message[field]) &&
+      message.recalled && message.text === view.text ? message : view;
+  }
+  const refs = Array.isArray(message.quoteSourceIds) ? message.quoteSourceIds
+    : message.replyToMessageId ? [message.replyToMessageId] : [];
+  const ownText = message.plain ?? message.tail ?? '';
+  const lostQuote = refs.some(isWithdrawn) ||
+    (sceneHasWithdrawals && !refs.length && (typeof message.plain === 'string' || typeof message.tail === 'string') &&
+      message.text !== ownText && /\[引用(?: |消息\])/u.test(message.text || ''));
+  if (!lostQuote) return message;
+  const view = {...message,text:ownText,quoteTargetIsSelf:false};
+  delete view.replyToMessageId;
+  delete view.quoteSourceIds;
+  delete view.correctionQuote;
+  delete view.expressionCue;
+  return view;
+}
+
 export function compactModelMessage(message) {
   if (!isRecord(message)) return message;
   const result = { ...message };
+  // Bridge-only cue used to bind an expression trial to its original QQ event.
+  delete result.expressionCue;
   // No trimming or truncation: differing plain text can contain resolved quote
   // context, and tail can carry the end of a long message absent from text.
   // Older stored poke notices used the quote flag for their recipient.

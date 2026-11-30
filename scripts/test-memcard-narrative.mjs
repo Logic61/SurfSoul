@@ -199,16 +199,34 @@ test('buildNarrationPrompt：只喂结构化字段，明确要求 JSON、不写�
   const card = createEmptyCard(NOW);
   const rec = addMemoryRecord(card, {
     source: 'qq-group',
+    speaker:'小咪',
     text: '群里有人说周末去看电影，还问我要不要一起。',
     createdAt: NOW - 2 * DAY_MS,
     lastSeenAt: NOW - 2 * DAY_MS,
   }, CFG, NOW).record;
   const { system, user } = buildNarrationPrompt([rec], [], { selfNames: ['小咪'] });
   assert.match(system, /只输出 JSON 数组/);
-  assert.match(system, /小咪/);
+  assert.match(system, /仅在直接引文里使用/);
+  assert.match(user, /"who":"另一位参与者","speakerRole":"其他参与者"/);
+  assert.doesNotMatch(user, /小咪/);
   assert.match(user, /covers 只能填/);
   assert.match(user, new RegExp(rec.id));
   assert.match(user, /"who"/);
+});
+
+test('新的记忆摘要区分原话归属，跳过旧 QQ 卡按时间猜测的答复关系', () => {
+  const rows = [
+    {id:'owner',source:'qq-owner',speaker:'甲',text:'我昨天在公园遇到小猫',botReply:'旧卡另附的话'},
+    {id:'role',source:'qq-self',speaker:'甲',isSelf:true,text:'角色原话只证明说过'},
+    {id:'pet',source:'pet-owner',speaker:'主人',text:'桌宠亲口听到的原话',botReply:'桌宠实际答复'},
+    {id:'manual',source:'manual',speaker:'不明朋友',text:'没有当事人的活动记录'},
+  ];
+  const {user} = buildNarrationPrompt(rows,[],{selfNames:['甲']});
+  const sent = user.split('\n').filter(line=>line.startsWith('{"id"')).map(JSON.parse);
+  assert.deepEqual(sent.map(row=>row.speakerRole), ['对话对象','角色','对话对象','未注明来源']);
+  assert.equal(sent[1].who,'角色本人');
+  assert.doesNotMatch(user,/旧卡另附的话/);
+  assert.equal(sent[2].reply,'桌宠实际答复');
 });
 
 test('叙事文件路径可解析（插件维护器会按角色目录读写）', () => {

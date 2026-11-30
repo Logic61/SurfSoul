@@ -163,4 +163,131 @@ test('ingestInboxLines：sourceId / evidence 贯通（旧行为不受影响）',
   assert.equal(replay.added, 0);
 });
 
+test('ingestInboxLines：不同场合及不同原消息各自保留出处，相同事件重投仍幂等', () => {
+  const card = createEmptyCard(NOW);
+  const lines = [
+    inboxLine({ messageId: '1' }),
+    inboxLine({ messageId: '1', kind: 'group', private: false, groupId: '20002', conversationKey: 'group:20002' }),
+    inboxLine({ messageId: '2' }),
+  ];
+  assert.equal(ingestInboxLines(card, lines, {}, NOW).added, 3);
+  assert.equal(ingestInboxLines(card, lines, {}, NOW).added, 0);
+  assert.deepEqual(card.records.map(r => r.sourceId), [
+    'qq:private:10001:1', 'qq:group:20002:1', 'qq:private:10001:2',
+  ]);
+});
+
+test('search：小索引优先当前场合的新原文，明确日期可定向查旧档', () => {
+  const dir = tmpDir();
+  try {
+    const row = (messageId, key, at, text) => ({ messageId, key, at: at.getTime(), text, role: 'human' });
+    const room = 'group:20002';
+    writeEvents(dir, [
+      row('old', room, new Date(2026, 0, 10, 12), '一月商定了星轨展览'),
+      row('yesterday', room, new Date(2026, 9, 29, 12), '旧展览改期'),
+      row('today', room, new Date(2026, 9, 30, 12), '今天看了新展览'),
+      row('other', 'group:90000', new Date(2026, 9, 30, 13), '其他群的展览'),
+    ]);
+    const recall = createEventRecall({ dir, maxDocs: 1 });
+    assert.equal(recall.search('展览', { conversationKey: room })[0]?.messageId, 'today');
+    assert.equal(recall.search('2026-01-10 星轨展览', { conversationKey: room })[0]?.messageId, 'old');
+    assert.equal(recall.search('2026年10月29日 展览', { conversationKey: room })[0]?.messageId, 'yesterday');
+    assert.deepEqual(recall.search('2026-01-11 星轨展览', { conversationKey: room }), []);
+    assert.deepEqual(recall.termExamples('展览', room), ['今天看了新展览']);
+    fs.appendFileSync(path.join(dir, '2026-10.jsonl'), `${JSON.stringify(row('later', room, new Date(2026, 9, 31, 12), '又有新展览'))}\n`);
+    assert.equal(recall.search('展览', { conversationKey: room })[0]?.messageId, 'later');
+  } finally {
+    fs.unlinkSync(path.join(dir, '2026-01.jsonl'));
+    fs.unlinkSync(path.join(dir, '2026-10.jsonl'));
+    fs.rmdirSync(dir);
+  }
+});
+
+test('原文例句过滤本地专用消息，限制按同一会话匹配历史消息编号', t => {
+  const root = tmpDir();
+  const dir = path.join(root,'events');
+  const memoryCardFile = path.join(root,'memory-card.json');
+  t.after(() => {
+    for (const file of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir,file));
+    fs.rmdirSync(dir);
+    if (fs.existsSync(memoryCardFile)) fs.unlinkSync(memoryCardFile);
+    fs.rmdirSync(root);
+  });
+  const key = 'group:20002';
+  const otherKey = 'group:99999';
+  const row = (id,messageId,scope,text,at,extra={}) => ({ id,messageId,key:scope,at,text,
+    platform:'qq',role:'human',senderId:'7',...extra });
+  writeEvents(dir,[
+    row('safe','1',key,'星轨展览另一条可见线索',NOW-30000),
+    row('older-id','2',key,'星轨展览冠军线索',NOW-20000),
+    row('local','3',key,'星轨展览仅本机的笔记',NOW-10000,{localOnly:true}),
+    row('unrelated-group','2',otherKey,'星轨展览外群线索',NOW),
+  ]);
+  const reader = createEventRecall({dir,memoryCardFile});
+  const options = {conversationKey:key,actor:'7',excludeLocalOnly:true};
+  const term='星轨展览';
+  assert.ok(reader.search(term,options).some(hit => hit.id==='older-id'));
+  assert.ok(!reader.termExamples(term,key).some(text => text.includes('仅本机')));
+
+  const locked = {records:[],meta:{restrictedSourceRefs:[`qq:${key}:2`,`qq:${key}:3`]}};
+  fs.writeFileSync(memoryCardFile,JSON.stringify(locked));
+  assert.deepEqual(reader.search(term,options).map(hit=>hit.id),['safe']);
+  assert.deepEqual(reader.termExamples(term,key),['星轨展览另一条可见线索']);
+  assert.deepEqual(reader.search(term,{conversationKey:otherKey}).map(hit=>hit.id),['unrelated-group']);
+
+  fs.writeFileSync(memoryCardFile,'{"meta":{}}');
+  assert.deepEqual(reader.search(term,options),[]);
+});
+
+test('monthly recall rechecks restricted sources before allocating the cached candidate budget', (t) => {
+  const dir = tmpDir();
+  t.after(() => {
+    for (const name of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, name));
+    fs.rmdirSync(dir);
+  });
+  const card = path.join(dir, 'memory-card.json');
+  const room = 'group:20002', actor = '10001', query = '星轨展览';
+  const source = message => `qq:${room}:${message}`;
+  const time = Date.now()-10000;
+  const row = (id, text, at, keys) => ({id,key:room,at,text,role:'human',platform:'qq',senderId:actor,...keys});
+  const oldest = row(source('1'),'第一次筹备星轨展览',time,{messageId:'1'});
+  const other = row(source('2'),'确认了星轨展览时间',time+1,{messageId:'2'});
+  const alias = row('old-archive-id','调整了星轨展览日期',time+2,{messageSeq:'3'});
+  const newest = row(source('4'),'又看到星轨展览公告',time+3,{messageId:'4'});
+  writeEvents(dir,[oldest,other,alias,newest]);
+
+  const recall = createEventRecall({ dir, memoryCardFile:card, maxDocs:2 });
+  const options = { conversationKey:room, actor };
+  function expectRows(rows) {
+    const ids = rows.map(item=>item.id);
+    assert.deepEqual(recall.search(query,options).map(item=>item.id),ids);
+    assert.deepEqual(recall.semanticSnapshot(query,options).rows.map(item=>item.id),ids);
+    assert.deepEqual(recall.termExamples(query,room),rows.map(item=>item.text));
+  }
+  function writeCard(value) {
+    const replacement = card + '.next';
+    fs.writeFileSync(replacement,typeof value==='string'?value:JSON.stringify(value));
+    fs.renameSync(replacement,card);
+  }
+  expectRows([newest,alias]); // Historical archives remain usable with no card yet.
+  const originalSignature = recall.semanticSnapshot(query,options,true).signature;
+
+  const restricted = { meta:{restrictedSourceRefs:[newest.id]},
+    records:[{sourceId:source('3'),conversationKey:room,sensitive:true}] };
+  writeCard(restricted);
+  expectRows([other,oldest]); // Old copies had neither restriction, including the legacy alias.
+  const restrictedSignature = recall.semanticSnapshot(query,options,true).signature;
+  assert.notEqual(restrictedSignature,originalSignature);
+  writeCard({...restricted,updatedAt:'fixture-rewrite'});
+  assert.equal(recall.semanticSnapshot(query,options,true).signature,restrictedSignature);
+
+  writeCard('{');
+  expectRows([]);
+  fs.renameSync(card,card+'.invalid');
+  expectRows([]); // A previously observed policy file disappearing also closes the known reader.
+  writeCard({records:[]});
+  expectRows([newest,alias]);
+  assert.equal(recall.semanticSnapshot(query,options,true).signature,originalSignature);
+});
+
 console.log('test-memory-recall: fixtures only, no production state touched.');

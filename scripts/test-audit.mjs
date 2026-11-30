@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const tests = [
-  'test-qq-codex.mjs', 'test-qq-card-links.mjs', 'test-qq-openai-api.mjs', 'test-qq-context-4o.mjs',
+  'test-qq-codex.mjs', 'test-qq-card-links.mjs', 'test-qq-gif-preview.mjs', 'test-qq-rvc.mjs', 'test-qwen-voice.mjs',
   'test-qq-input-plan.mjs', 'test-qq-jev-preload.mjs', 'test-qq-source-worker.mjs', 'test-session-prompt.mjs', 'test-recall-calibration.mjs', 'test-episode-recall.mjs', 'test-conversation-memory.mjs',
   'test-audit-bridge.mjs', 'test-audit-protocol.mjs', 'test-audit-protocol-helpers.mjs',
   'test-audit-security.mjs', 'test-audit-security-mcp.mjs',
@@ -38,10 +38,12 @@ const tests = [
   'test-identity-guard.mjs',
   // 观看历史：追加/去重/轮转/旧记忆回填/评分合并，以及 debrief·watch·角色迁移的接线契约。
   'test-watch-history.mjs',
+  'test-bili-subtitle-lookup.mjs', 'test-bili-comment-picture.mjs',
   // 观看历史的「操作」：评论分类（主评论/鱼群聚拢/回复/搭话）、收藏、动态、挂到哪次观看。
   'test-watch-actions.mjs',
   // B站 选题器：偏好权重/配额/轮转搜索/去重（含观看历史）纯逻辑。
   'test-feed-core.mjs',
+  'test-bili-feed-growth.mjs',
   // 「一键抓取偏好关键词」：抽词/停用词/标签直取/包含合并/已有偏好排除。
   'test-pref-scan.mjs',
   // B站 扫码登录：鱼号/主人号归属校验（不能互相覆盖、新用户可绑定）。
@@ -60,7 +62,8 @@ const tests = [
   'test-history-catchup.mjs',
   // 目的机制（主动找主人）：从近期 QQ+B站 记忆提炼目的、安静时段/每日上限/重试/去重，
   // 以及真实 bridge.js 里的预览/投递/发送回执/回合回执接线（VM 夹具，不连真 QQ）。
-  'test-purpose-engine.mjs', 'test-purpose-wiring.mjs',
+  'test-purpose-engine.mjs', 'test-purpose-bili-provenance.mjs', 'test-purpose-wiring.mjs', 'test-purpose-state-store.mjs',
+  'test-qq-purpose-request.mjs', 'test-purpose-common-model.mjs', 'test-qq-slang-request.mjs',
   // 对话收尾判断：自己/对方继续意愿、话题闭环、未答提问先答、收尾≠潜水、
   // 冷却只压普通概率唤醒；以及真实 bridge.js 的 close 接口/提示词/重开接线
   // （VM 夹具，不连真 QQ）。
@@ -71,7 +74,7 @@ const tests = [
   // B站 会话权限：workspace-write 在 C:\Users\Mieksido 起不了命令 → 自动切 danger-full-access。
   'test-scheduler-permission.mjs',
   'test-token-economy.mjs', 'test-qq-model-view.mjs', 'test-qq-preset-contract.mjs',
-  'test-qq-modelsnexus.mjs', 'test-qq-model-settings.mjs',
+  'test-qq-modelsnexus.mjs', 'test-qq-gemini-official.mjs', 'test-qq-model-settings.mjs', 'test-qq-provider-usage.mjs',
   'test-reply-wait.mjs', 'test-preset-prompt.mjs', 'test-role-card.mjs',
   // 管理员身份（QQ ⇄ B站 同一个人）+「对管理员温柔 / 绝不回嘴」提示词：
   // 号码规范化、旧字段推导、保存冲突、QQ/B站 两份提示词（B站 不得带 QQ 号）；
@@ -82,6 +85,10 @@ const tests = [
   // selfNote 自我认知层（2026-11-02，借自 qq-dsh-bridge L4）：按角色共享、整句去重、40 条上限、
   // 只在 bootstrap 注入一次；真实 bridge.js 的写入/查询/删除/清空端点与工具描述接线。
   'test-self-notes.mjs', 'test-self-note-wiring.mjs',
+  'test-expression-evaluation-fixtures.mjs', 'test-expression-comparison.mjs',
+  'test-expression-trial-replay.mjs',
+  'test-feedback-reflection-replay.mjs',
+  'test-public-thread-replay.mjs',
   // 场合作用域（2026-10-31 路线 A）：规矩 scope / style-notes 作用域 / 场合档位 /
   // 记忆卡 audience 过滤 / 受控跨场合投递（私聊→白名单群）的纯函数与真实桥接接线。
   'test-scene-scope.mjs', 'test-scene-wiring.mjs',
@@ -179,6 +186,32 @@ const tests = [
   // 插件 → 核心模块的引用一致性（PITFALLS #68）：`?rev=` 必须三处一致、不许裸引用，
   // 并把"改了热重载也不生效"的核心模块清单打出来（2026-10-26 新增）。
   'test-core-rev-sync.mjs',
+  'test-interaction-outcome.mjs',
+  'test-role-growth.mjs',
+  'test-bili-growth-lifecycle.mjs', 'test-whale-request-context.mjs', 'test-bili-compaction.mjs',
+  'test-growth-model-request.mjs',
+  'test-qq-expression-trial.mjs',
+  'test-qq-correction-store.mjs',
+  'test-qq-corrections.mjs',
+  'test-qq-internal-note-egress.mjs',
+  'test-runtime-readiness.mjs',
+  'test-character-p0-backup.mjs',
+  'test-expert-engineering.mjs',
+  'test-quality-carriers.mjs',
+  'test-quality-carrier-layouts.mjs',
+  'test-quality-replay.mjs',
+  'test-quality-rate.mjs',
+  'test-rag-cases.mjs',
+  'test-rag-retrieval.mjs',
+  'test-semantic-recall.mjs',
+  'test-qq-recall-receipts.mjs',
+  'test-qq-slang-tool-producer.mjs',
+  'test-qq-native-compaction.mjs',
+  'test-qq-native-tool-credentials.mjs',
+  'test-qq-native-prequeue.mjs',
+  'test-qq-compaction-receipts.mjs',
+  'test-qq-compact-summary-view.mjs',
+  'test-recall-budget.mjs',
   // 隐私扫描的判据本身（2026-10-26）：编译出的正则必须带 g —— 否则每条规则每个文件
   // 只看到第一个命中（fail-open），还会空转成"扫描不完整"。PITFALLS #74。
   'test-privacy-scan.mjs',
@@ -221,6 +254,8 @@ const tests = [
   // 全部离线 fixture：不读真实 ~/.dsh、不联网、不启真实服务。
   'test-life-settings.mjs', 'test-life-mcp.mjs', 'test-life-qq-runtime.mjs',
   'test-life-bridge-auth.mjs', 'test-life-bili-wiring.mjs',
+  '../plugins/surfcore/scripts/test-bili-listen-reliability.mjs',
+  'test-growth-projection.mjs',
   // 每日生活参数心跳（2026-11-08 用户要求「就在早安一个心跳」）：排程/提示词/与早安合并/每天一次。
   'test-life-review.mjs',
   // 消息撤回（2026-11-08 用户要求「接上群撤回的接口，权限放开，不需要主人点头，自己判断」）：

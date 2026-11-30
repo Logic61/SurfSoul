@@ -11,6 +11,8 @@
  *   现在：偏好清洗、权重、配额、去重、轮换搜索全部是纯函数，feed.mjs 只负责取数。
  */
 
+import { BILI_FEED_INTEREST_WINDOW } from '../../../../src/bili-feed-interest.js';
+
 export const DEFAULT_WEIGHT = 1;
 export const MAX_WEIGHT = 5;
 export const MIN_WEIGHT = 0;
@@ -119,10 +121,10 @@ function latinTokenHit(text, token) {
 }
 
 /** 标题命中了哪些偏好（每条偏好只算一次，不会因为词在标题里出现多次而叠分）。 */
-export function preferenceHits(title, entries) {
+export function preferenceHits(title, entries, { includeDisabled = false } = {}) {
   const text = String(title ?? '').toLowerCase();
   if (!text) return [];
-  return entries.filter((entry) => entry.weight > 0 && entry.tokens.some((token) => (
+  return entries.filter((entry) => (includeDisabled || entry.weight > 0) && entry.tokens.some((token) => (
     /^[a-z0-9+#._-]+$/.test(token) ? latinTokenHit(text, token) : text.includes(token)
   )));
 }
@@ -229,10 +231,10 @@ function compareCandidates(a, b) {
  *
  * @param {Array} candidates 已经算好 `_hits` / `_score` 的候选
  * @param {Array} entries normalizePreferences().enabled
- * @param {{n?:number, perPref?:number, generic?:number}} opts
+ * @param {{n?:number, perPref?:number, generic?:number, promoteGeneric?:Function}} opts
  * @returns {{picked:Array, quotas:Map, counts:Map, shortfall:Array}}
  */
-export function selectDiverse(candidates, entries, { n = 6, perPref = 2, generic = 1, seed = 0 } = {}) {
+export function selectDiverse(candidates, entries, { n = 6, perPref = 2, generic = 1, seed = 0, promoteGeneric } = {}) {
   const total = Math.max(0, Math.floor(safeNumber(n, 6)));
   const genericCap = Math.max(0, Math.floor(safeNumber(generic, 1)));
   const deduped = [];
@@ -322,6 +324,14 @@ export function selectDiverse(candidates, entries, { n = 6, perPref = 2, generic
   if (picked.length < total) {
     const alreadyGeneric = picked.filter((item) => !item._primary).length;
     genericUsed = alreadyGeneric;
+    const promotion = genericUsed < genericCap && unkeyed.length > 1
+      ? promoteGeneric?.(unkeyed.slice(0, BILI_FEED_INTEREST_WINDOW)) : null;
+    const index = promotion?.index;
+    if (Number.isSafeInteger(index) && index > 0 && index < Math.min(BILI_FEED_INTEREST_WINDOW, unkeyed.length) &&
+        typeof promotion.topic === 'string' && promotion.topic) {
+      const [item] = unkeyed.splice(index, 1);
+      unkeyed.unshift({ ...item, _interest: promotion.topic });
+    }
     for (const item of unkeyed) {
       if (picked.length >= total || genericUsed >= genericCap) break;
       if (take(item, '__none__')) genericUsed += 1;

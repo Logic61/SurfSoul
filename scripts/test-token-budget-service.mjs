@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createTokenBudgetService } from '../plugins/surfcore/lib/token-budget.js';
 import { readDailyUsage, readAlert, localDayKey } from '../src/token-budget.js';
+import { readDailyUsageBreakdown, screenUsageReceiptId } from '../src/daily-usage-ledger.js';
 
 let passed = 0;
 let failed = 0;
@@ -28,6 +29,7 @@ const qqStateDir = path.join(dshHome, 'state');
 fs.mkdirSync(qqStateDir, { recursive: true });
 fs.writeFileSync(path.join(qqStateDir, 'sessions.json'), JSON.stringify({ sessions: { 'group:1': 'qq-1' } }), 'utf8');
 fs.writeFileSync(path.join(qqStateDir, 'slang-session.json'), JSON.stringify({ sessionId: 'slang-1' }), 'utf8');
+fs.writeFileSync(path.join(qqStateDir, 'slang-research-session.json'), JSON.stringify({ sessionId: 'research-2' }), 'utf8');
 
 const dayStart = (() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); })();
 const t0 = dayStart + 3 * 3600_000;
@@ -68,9 +70,14 @@ const items = [
     sessionId: 'slang-1', updatedAt: t1,
     projections: { values: {
       agentPreset: 'qq-chat', title: '群聊黑话候选词提取',
-      tokenUsage: tokenUsage(500_000, 50_000),
+      tokenUsage: tokenUsage(400_000, 40_000),
       modelSelection: { lastUsed: { model: 'deepseek-flash' } },
     } },
+  },
+  {
+    sessionId: 'research-2', updatedAt: t1,
+    projections: { values: {agentPreset:'qq-chat',title:'公开资料',tokenUsage:tokenUsage(100_000,10_000),
+      modelSelection:{lastUsed:{model:'deepseek-flash'}}} },
   },
   {
     sessionId: 'cordis-1', updatedAt: t1,
@@ -85,7 +92,8 @@ const eventsBySession = {
   'qq-1': [modelEvent(1, 'deepseek-flash'), usageEvent(2, 1, 1, tokenUsage(1_000_000, 100_000))],
   'bili-whale-char-1': [usageEvent(1, 1, 1, tokenUsage(2_000_000, 200_000))],
   'bili-child-1': [usageEvent(1, 1, 1, tokenUsage(300_000, 30_000))],
-  'slang-1': [usageEvent(1, 1, 1, tokenUsage(500_000, 50_000))],
+  'slang-1': [usageEvent(1, 1, 1, tokenUsage(400_000, 40_000))],
+  'research-2': [usageEvent(1, 1, 1, tokenUsage(100_000, 10_000))],
   'cordis-1': [usageEvent(1, 1, 1, tokenUsage(9_000_000, 900_000))],
 };
 
@@ -123,6 +131,7 @@ check(near(status.usage.total.cost, 1.4 + 3.22 + 0.7), `总额 = 三类之和（
 check(status.sessions['qq-1'] === 'qq' && status.sessions['bili-whale-char-1'] === 'bili', 'QQ / B站 分类正确');
 check(status.sessions['bili-child-1'] === 'bili', 'B站 子会话继承父类');
 check(status.sessions['slang-1'] === 'other', '黑话学习会话归入其他');
+check(status.sessions['research-2'] === 'other','独立公开词面考据按 session ID 归入其他');
 check(status.sessions['cordis-1'] === undefined, '用户自己的 cordis 会话不计入 SurfCore');
 check(status.usage.total.tokens === 1_100_000 + 2_200_000 + 330_000 + 550_000, `总额 token 数正确（实得 ${status.usage.total.tokens}）`);
 
@@ -250,6 +259,110 @@ check(daily.qq.tokens === nextDay2.usage.qq.tokens, 'daily 快照 QQ 用量与�
   check(state3.sessions['qq-cum']?.lastSeq === 1, '回填时写入事件最大 seq');
   service3.dispose();
   fs.rmSync(dshHome2, { recursive: true, force: true });
+}
+
+// A manual compaction can be the only model call a QQ session made that day.
+// Its measured summary usage is not in the host's ordinary token projection.
+{
+  const home=path.join(dshHome,'compaction-accounting');
+  const id='qq-compaction-only';
+  const target={provider:'fixture-summary',model:'actual-summary-model'};
+  const event={type:'compaction/summary',seq:21,time:t0,data:{compactionId:'manual-fixture',...target,
+    llmStreamCall:true,usage:{inputTokens:70,cacheReadTokens:20,outputTokens:10}}};
+  const config={pricing:{models:{['fixture-summary/actual-summary-model']:{off:{cacheMiss:3,cacheHit:2,output:5}}}}};
+  const records=[{type:'compaction/start',seq:20,time:t0,data:{compactionId:event.data.compactionId,turn:null}},event,
+    {type:'compaction/end',seq:23,time:t0,data:{compactionId:event.data.compactionId,turn:null}},
+    {...event,seq:24,data:{...event.data,compactionId:'legacy-unconfirmed',llmStreamCall:undefined}},
+    {...event,seq:25,data:{...event.data,compactionId:'no-reported-usage',usage:undefined}},
+  ];
+  const compactionService=createTokenBudgetService({dshHome:home,qqStateDir:path.join(home,'state'),now:()=>t1,
+    getQqConfig:()=>config,ctx:{sessionController:{
+      list:async()=>({items:[{sessionId:id,updatedAt:t0,projections:{asOfSeq:25,values:{agentPreset:'qq-chat-v2',tokenUsage:{}}}}]}),
+      inspect:async()=>({events:records,header:{id,agentPreset:'qq-chat-v2'}}),
+    }}});
+  try {
+    const compacted=(await compactionService.status()).usage.qq;
+    check(compacted.tokens===100 && near(compacted.cost,0.0003,1e-9),'空对话投影的手动压缩按摘要实际路由和缓存桶入账');
+    const qqSession={id,header:{id,agentPreset:'qq-chat-v2'}};
+    check(compactionService.ingestEvent(qqSession,event)===false,'启动补账和实时事件共用同一压缩凭据');
+    check(compactionService.ingestEvent({id:'standard-dsh',header:{id:'standard-dsh',agentPreset:'standard'}},event)===false,
+      '非 QQ 的维护压缩不计入 QQ 额度');
+    compactionService.ingestEvent(qqSession,usageEvent(26,2,1,tokenUsage(8,2)));
+    compactionService.ingestEvent(qqSession,{type:'llm/retry-started',seq:27,time:t0,data:{turn:2,step:1,retry:1}});
+    compactionService.ingestEvent(qqSession,{...event,seq:28,data:{...event.data,compactionId:'pressure-fixture',usage:tokenUsage(5,1)}});
+    compactionService.ingestEvent(qqSession,usageEvent(29,2,1,tokenUsage(12,3)));
+    check((await compactionService.status()).usage.qq.tokens===131,'压缩计量不吞掉或复计同一步骤的普通重试');
+    const yesterday=t0-24*3600_000;
+    compactionService.ingestEvent(qqSession,{...event,seq:30,time:yesterday,data:{...event.data,compactionId:'late-compaction'}});
+    check(readDailyUsage(path.join(home,'surfcore'),localDayKey(yesterday)).qq.tokens===100 &&
+      (await compactionService.status()).usage.qq.tokens===131,'迟到的压缩回执按事件日期入账，不占今天额度');
+  } finally { compactionService.dispose(); }
+}
+
+{
+  const id='bili-whale-scope-fixture', child='bili-compression-child';
+  const date=localDayKey(t0);
+  const compaction=(compactionId,seq,time=t0)=>({type:'compaction/summary',seq,time,
+    data:{compactionId,provider:'fixture-dsh',model:'fixture-summary',llmStreamCall:true,usage:tokenUsage(30,5,15)}});
+  const parent={id,header:{id,agentPreset:'standard'}}, childSession={id:child,header:{id:child,parentSession:id}};
+  const historical=compaction('bili-manual',21);
+  for (const legacy of [false,true]) {
+    const home=path.join(dshHome,legacy?'bili-compaction-legacy':'bili-compaction-canonical');
+    const dir=path.join(home,'surfcore');
+    if (legacy) {
+      fs.mkdirSync(dir,{recursive:true});
+      const baseline={day:date,at:t0,version:1,categories:{bili:{tokens:120,cost:0.01}},sessions:{}};
+      fs.writeFileSync(path.join(dir,'token-usage-state.json'),JSON.stringify(baseline));
+    }
+    const controller={list:async()=>({items:[
+      {sessionId:id,updatedAt:t0,projections:{asOfSeq:21,values:{agentPreset:'standard',tokenUsage:{}}}},
+      {sessionId:child,parentSessionId:id,updatedAt:t0,projections:{asOfSeq:15,values:{agentPreset:'standard',tokenUsage:tokenUsage(20,5)}}},
+    ]}),inspect:async sessionId=>({events:sessionId===id?[historical]:[
+      usageEvent(15,2,1,tokenUsage(20,5)),compaction('child-missing-model',14),
+    ].map(event=>event.type==='compaction/summary'?{...event,data:{...event.data,model:undefined}}:event)})};
+    const settings={dshHome:home,qqStateDir,now:()=>t1,ctx:{sessionController:controller}};
+    const service=createTokenBudgetService(settings);
+    const ordinary=legacy?145:25;
+    try {
+      check((await service.status()).usage.bili.tokens===ordinary+50,`B 站零普通投影的摘要按回执计量（legacy=${legacy}）`);
+      check(service.ingestEvent(parent,historical)===false,`B 站回填与实时同一摘要幂等（legacy=${legacy}）`);
+      check(service.ingestEvent(childSession,compaction('child-live',24)),`B 站子任务的实时压缩继承载体（legacy=${legacy}）`);
+      const tomorrow=t0+24*3600_000;
+      check(service.ingestEvent(childSession,compaction('child-tomorrow',25,tomorrow)) &&
+        readDailyUsage(dir,localDayKey(tomorrow)).bili.tokens===50,`B 站摘要费用按事件日期归属（legacy=${legacy}）`);
+      const totals=(await service.status()).usage;
+      check(totals.bili.tokens===ordinary+100 && totals.qq.tokens===0,`B 站摘要与普通回复独立，QQ 账未串类（legacy=${legacy}）`);
+      const breakdown=readDailyUsageBreakdown(dir,date).byOperation.find(row=>row.operation==='dsh-compaction');
+      check(breakdown?.category==='bili' && breakdown?.receipts===2 && breakdown?.tokens===100,`B 站摘要可独立查看（legacy=${legacy}）`);
+    } finally { service.dispose(); }
+  }
+}
+
+{
+  const home = path.join(dshHome, 'external-operations');
+  const dir = path.join(home, 'surfcore');
+  const day = localDayKey(t0);
+  check(readDailyUsageBreakdown(dir, day) === null && !fs.existsSync(dir), '读取缺失的账本不初始化状态');
+  const budget = createTokenBudgetService({ ctx: {}, dshHome: home, qqStateDir, now: () => t0 });
+  try {
+    const base = { sessionId: 'pet-screen', model: 'deepseek-flash', at: t0, usage: { inputTokens: 10, outputTokens: 2 } };
+    const tick = screenUsageReceiptId('tick');
+    budget.recordExternalUsage({ ...base, receiptId: 'old-receipt' });
+    budget.recordExternalUsage({ ...base, receiptId: screenUsageReceiptId('chat') });
+    budget.recordExternalUsage({ ...base, receiptId: screenUsageReceiptId('fixture content') });
+    budget.recordExternalUsage({ ...base, receiptId: tick });
+    check(budget.recordExternalUsage({ ...base, receiptId: tick }) === false, '按用途登记后同一回执仍只计一次');
+    budget.recordExternalUsage({ ...base, sessionId: 'fixture-private-id' });
+
+    const breakdown = readDailyUsageBreakdown(dir, day);
+    const result = breakdown.byOperation.map(row => [row.category, row.operation, row.receipts, row.tokens]);
+    assert.deepEqual(result, ['external', 'pet-screen:chat', 'pet-screen:other', 'pet-screen:tick', 'pet-screen:unattributed']
+      .map(operation => ['other', operation, 1, 12]));
+    const status = await budget.status();
+    check(breakdown.coversCanonicalDay && status.usage.other.tokens === 60 &&
+      !JSON.stringify(breakdown).includes('fixture') && !JSON.stringify(breakdown).includes(tick),
+    '日账本按固定用途投影，旧凭据可见且汇总与额度一致');
+  } finally { budget.dispose(); }
 }
 
 service2.dispose();

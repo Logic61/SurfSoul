@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { readOpenAiQqModelIds, rememberOpenAiQqModelIds } from './qq-openai-catalog-cache.js';
+import { beginQqProviderAttempt } from './qq-provider-attempt.js';
 const execFileAsync=promisify(execFile);
 
 // Optional paid transport. Deliberately separate from Codex-login credentials.
@@ -128,14 +129,23 @@ export function openAiQqEnvelopeWeight({model,instructions,input,text,reasoning}
 function hasImageRef(blocks) {
   return Array.isArray(blocks) && blocks.some(b=>Number.isInteger(b?.image) || hasImageRef(b?.content));
 }
-export async function openAiQqTurn({model,system,input,schema,signal,effort,purpose,maxTokens,stablePrefix,cacheFormat=true,imageAmendment=false}, options={}) {
-  const {fetchImpl=fetch,timeoutMs=120000}=options;
+export async function openAiQqTurn({model,system,input,inputForSubmit,schema,signal,effort,purpose,maxTokens,stablePrefix,cacheFormat=true,imageAmendment=false,onAttempt}, options={}) {
+  const {fetchImpl=fetch,timeoutMs=120000,readKey=resolveOpenAiQqKey}=options;
   const details=requireOpenAiQqModel(model);
   if (details.supportsReasoning) requireOpenAiQqEffort(effort);
   signal?.throwIfAborted();
   const compaction=purpose==='compaction';
   const outputBudget=compaction && Number.isSafeInteger(maxTokens) && maxTokens>0?Math.min(maxTokens,QQ_OPENAI_MAX_OUTPUT):QQ_OPENAI_MAX_OUTPUT;
-  const content = input.map(block => {
+  const readyKey = async () => {
+    const key = Object.hasOwn(options,'key') ? options.key : await readKey();
+    if (!key?.trim()) throw new Error('缺少 OPENAI_API_KEY；未发送请求');
+    if (fetchImpl === fetch) await validateApiProxy();
+    signal?.throwIfAborted();
+    return key;
+  };
+  // An active purpose is projected after the credential and proxy waits.
+  const freshKey = inputForSubmit ? await readyKey() : undefined;
+  const content = (inputForSubmit?.() ?? input).map(block => {
     if (block.type === 'text') return {type:'input_text',text:block.text};
     if (block.type === 'image') return {type:'input_image',image_url:block.url,detail:'auto'};
     throw new Error('QQ OpenAI API 输入类型无效');
@@ -185,51 +195,64 @@ export async function openAiQqTurn({model,system,input,schema,signal,effort,purp
   if (compaction && openAiQqEnvelopeWeight(body) + outputBudget > details.contextWindow) {
     throw new Error('QQ 压缩输入按保守估算超出 '+model+' 的上下文预算；未提交到 API，未裁掉旧历史');
   }
-  const key=Object.hasOwn(options,'key')?options.key:await resolveOpenAiQqKey();
-  if (!key?.trim()) throw new Error('缺少 OPENAI_API_KEY；未发送请求');
-  if (fetchImpl === fetch) await validateApiProxy();
-  signal?.throwIfAborted();
+  const key = freshKey ?? await readyKey();
   const timeout=AbortSignal.timeout(timeoutMs);
   const stop=signal?AbortSignal.any([signal,timeout]):timeout;
-  let res;
+  const serialized = JSON.stringify(body);
+  const finish = beginQqProviderAttempt(onAttempt,OPENAI_QQ_PROVIDER,model);
+  let res, data;
+  let status = 'transport_error';
   try {
-    res = await fetchImpl(URL,{
-      method:'POST',redirect:'error',signal:stop,
-      headers:{'Authorization':'Bearer '+key.trim(),'Content-Type':'application/json'},
-      body:JSON.stringify(body),
-    });
-  } catch {
-    if (signal?.aborted) throw new Error('QQ OpenAI API 请求已停止');
-    if (timeout.aborted) throw new Error('QQ OpenAI API 请求超时');
-    throw new Error('QQ OpenAI API 连接失败');
+    try {
+      res = await fetchImpl(URL,{
+        method:'POST',redirect:'error',signal:stop,
+        headers:{'Authorization':'Bearer '+key.trim(),'Content-Type':'application/json'},
+        body:serialized,
+      });
+    } catch {
+      if (signal?.aborted) { status = 'aborted'; throw new Error('QQ OpenAI API 请求已停止'); }
+      if (timeout.aborted) { status = 'timeout'; throw new Error('QQ OpenAI API 请求超时'); }
+      throw new Error('QQ OpenAI API 连接失败');
+    }
+    if (!res.ok) { status = 'http_error'; throw new Error('QQ OpenAI API 请求失败 (HTTP ' + Number(res.status) + ')'); }
+    status = 'invalid_response';
+    try { data = await res.json(); }
+    catch {
+      if (signal?.aborted) { status = 'aborted'; throw new Error('QQ OpenAI API 请求已停止'); }
+      if (timeout.aborted) { status = 'timeout'; throw new Error('QQ OpenAI API 请求超时'); }
+      throw new Error('QQ OpenAI API 响应无效');
+    }
+    if (data?.status !== 'completed' || !Array.isArray(data.output)) {
+      if (data?.incomplete_details?.reason === 'content_filter') status = 'blocked';
+      throw new Error('QQ OpenAI API 未完成生成');
+    }
+    const parts = data.output.filter(i=>i?.type==='message' && i.role==='assistant' && Array.isArray(i.content)).flatMap(i=>i.content);
+    if (parts.some(p=>p?.type==='refusal')) { status = 'blocked'; throw new Error('QQ OpenAI API 拒绝生成'); }
+    const text = parts.filter(p=>p?.type==='output_text' && typeof p.text==='string').map(p=>p.text).join('');
+    let output;
+    if (compaction) {
+      output=text.trim();
+      if (!output) throw new Error('QQ 会话压缩未返回非空文本摘要；旧会话保持不变');
+    } else {
+      try { output=JSON.parse(text); } catch { throw new Error('QQ OpenAI API 未返回结构化结果'); }
+      if (!output || typeof output !== 'object' || Array.isArray(output) ||
+          Object.keys(output).length !== schema.required.length ||
+          !schema.required.every(k => typeof output[k] === 'string') ||
+          !schema.properties.action.enum.includes(output.action)) throw new Error('QQ OpenAI API 结构化结果校验失败');
+    }
+    const u=data.usage;
+    const usage = u ? {inputTokens:safeTokens(u.input_tokens),outputTokens:safeTokens(u.output_tokens),
+      cachedInputTokens:safeTokens(u.input_tokens_details?.cached_tokens),
+      ...(u.input_tokens_details?.cache_write_tokens!==undefined ? {cacheWriteInputTokens:safeTokens(u.input_tokens_details.cache_write_tokens)} : {}),
+      reasoningOutputTokens:safeTokens(u.output_tokens_details?.reasoning_tokens)} : undefined;
+    status = 'success';
+    return {output,usage};
+  } finally {
+    const u=data?.usage;
+    finish({status,httpStatus:res?.status,reportedModel:data?.model,usage:{
+      inputTokens:u?.input_tokens,outputTokens:u?.output_tokens,totalTokens:u?.total_tokens,
+      cachedInputTokens:u?.input_tokens_details?.cached_tokens,cacheWriteInputTokens:u?.input_tokens_details?.cache_write_tokens,
+      reasoningOutputTokens:u?.output_tokens_details?.reasoning_tokens,
+    }});
   }
-  if (!res.ok) throw new Error('QQ OpenAI API 请求失败 (HTTP ' + Number(res.status) + ')');
-  let data;
-  try { data = await res.json(); }
-  catch {
-    if (signal?.aborted) throw new Error('QQ OpenAI API 请求已停止');
-    if (timeout.aborted) throw new Error('QQ OpenAI API 请求超时');
-    throw new Error('QQ OpenAI API 响应无效');
-  }
-  if (data?.status !== 'completed' || !Array.isArray(data.output)) throw new Error('QQ OpenAI API 未完成生成');
-  const parts = data.output.filter(i=>i?.type==='message' && i.role==='assistant' && Array.isArray(i.content)).flatMap(i=>i.content);
-  if (parts.some(p=>p?.type==='refusal')) throw new Error('QQ OpenAI API 拒绝生成');
-  const text = parts.filter(p=>p?.type==='output_text' && typeof p.text==='string').map(p=>p.text).join('');
-  let output;
-  if (compaction) {
-    output=text.trim();
-    if (!output) throw new Error('QQ 会话压缩未返回非空文本摘要；旧会话保持不变');
-  } else {
-    try { output=JSON.parse(text); } catch { throw new Error('QQ OpenAI API 未返回结构化结果'); }
-    if (!output || typeof output !== 'object' || Array.isArray(output) ||
-        Object.keys(output).length !== schema.required.length ||
-        !schema.required.every(k => typeof output[k] === 'string') ||
-        !schema.properties.action.enum.includes(output.action)) throw new Error('QQ OpenAI API 结构化结果校验失败');
-  }
-  const u=data.usage;
-  const usage = u ? {inputTokens:safeTokens(u.input_tokens),outputTokens:safeTokens(u.output_tokens),
-    cachedInputTokens:safeTokens(u.input_tokens_details?.cached_tokens),
-    ...(u.input_tokens_details?.cache_write_tokens!==undefined ? {cacheWriteInputTokens:safeTokens(u.input_tokens_details.cache_write_tokens)} : {}),
-    reasoningOutputTokens:safeTokens(u.output_tokens_details?.reasoning_tokens)} : undefined;
-  return {output,usage};
 }

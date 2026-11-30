@@ -10,6 +10,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
 import { localDayKey } from '../src/token-budget.js';
+import { recordQqHelperUsage } from '../plugins/surfcore/lib/qq-helper-usage.js';
+import { createTokenBudgetService } from '../plugins/surfcore/lib/token-budget.js';
 
 const day = localDayKey();
 const now = Date.now();
@@ -175,6 +177,44 @@ try {
   assert.equal(fallback.source, 'bridge-ledger', '过期快照回落 bridge-ledger');
   assert.equal(fallback.stale, true, '过期快照标记 stale');
   assert.equal(h.tokenGuardWakeBlock('group:456', { wakeTimes: [] }), null, '桥接账本无今天采样时按 0 处理，不误拦');
+
+  const helper = { model: 'deepseek-flash', input: 20, output: 3, at: now, receiptId: 'one-billed-lookup' };
+  const dir = path.join(h.temp, 'dsh', 'surfcore');
+  assert.equal(recordQqHelperUsage('source-worker', helper, { dir }), true);
+  assert.equal(recordQqHelperUsage('source-worker', helper, { dir }), false);
+  assert.equal(h.bridgeDailyUsage().qq.tokens, 23, '旧快照过期时附加 QQ 辅助回执');
+  assert.equal(h.bridgeDailyUsage().total.tokens, 23);
+  writeJson(budgetPath, { version: 1, updatedAt: now, limits: { qq: { tokens: 23 } } });
+  const helperBudgetBlock = h.tokenGuardWakeBlock('group:456', { wakeTimes: [] });
+  assert.equal(helperBudgetBlock?.reason, 'budget');
+  assert.equal(helperBudgetBlock?.hits[0]?.used, 23);
+  writeJson(dailyPath, { day, at: now, source: 'surfcore-plugin', qq: { cost: 0, tokens: 200 } });
+  assert.equal(h.bridgeDailyUsage().qq.tokens, 223, '新鲜旧口径快照也恰好加一次');
+
+  h.setMode('reserved2');
+  const sid=await h.ensureSession('group:456');
+  assert.ok(sid);
+  const summary={type:'compaction/summary',seq:3,time:now,data:{compactionId:'manual-compaction-fixture',
+    provider:'deepseek-official',model:'deepseek-flash',llmStreamCall:true,
+    usage:{inputTokens:70,cacheReadTokens:20,outputTokens:10}}};
+  const snapshot={projections:{asOfSeq:5,values:{tokenUsage:{inputTokens:5,outputTokens:1}}},records:[
+    {type:'compaction/start',seq:2,time:now,data:{compactionId:summary.data.compactionId,turn:null}},summary,
+    {type:'compaction/end',seq:5,time:now,data:{compactionId:summary.data.compactionId,turn:null}},
+  ]};
+  h.recordSessionSnapshot(sid,snapshot);
+  h.recordSessionSnapshot(sid,snapshot);
+  const host=createTokenBudgetService({dshHome:path.join(h.temp,'dsh'),qqStateDir:path.join(h.temp,'state')});
+  try {
+    assert.equal(host.ingestEvent({id:sid,header:{id:sid,agentPreset:'qq-chat-v2'}},summary),false,
+      '重复出现的同一摘要事件与桥接共用一份回执');
+    assert.equal(h.bridgeDailyUsage().qq.tokens,323,'手动压缩无对话回合，仍明确计入 QQ 当日额度一次');
+    assert.equal(h.tokenLedger.dailyUsage().qq.tokens,0,'维护用量不污染旧对话明细或回退时重复加两次');
+    const bili='bili-whale-fixture';
+    assert.equal(host.ingestEvent({id:bili,header:{id:bili}},summary),true,'宿主的 B 站摘要另记到 B 站');
+    writeJson(dailyPath, {day,at:now-20*60*1000,source:'surfcore-plugin',bili:{cost:0,tokens:200}});
+    assert.equal(h.bridgeDailyUsage().bili.tokens,300,'旧 B 站快照过期时已合并的摘要只计一次');
+    assert.equal(h.bridgeDailyUsage().total.tokens,423,'总额度只计一次 B 站摘要及一份 QQ 辅助账');
+  } finally { host.dispose(); }
 } finally {
   await h.close();
 }

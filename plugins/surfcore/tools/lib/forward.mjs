@@ -7,6 +7,7 @@
 // 找 AV 动态的办法：翻 UP 主自己的空间动态，找 `major.archive.bvid === 目标BV` 的那条。
 //   找不到就返回 null（daily.mjs 会退回"文字 + 链接"）。
 import { accountBili, biliState, biliStateDir } from './state-paths.mjs'
+import { biliWrite } from './write-role.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -62,6 +63,7 @@ export async function createForward(origId, text) {
   fd.append('csrf', String(c.bili_jct))
   fd.append('csrf_token', String(c.bili_jct))
   fd.append('type', '1')
+  biliWrite.assertCurrent()
   const r = await fetch('https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/create', {
     method: 'POST',
     headers: { 'user-agent': UA, referer: REF, cookie: cookieOf(c) },

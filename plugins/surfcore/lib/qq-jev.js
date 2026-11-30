@@ -1,4 +1,5 @@
-import {redactForMemory} from '../../../src/memory-card.js?rev=memfix-26a980c2b3';
+import {randomUUID} from 'node:crypto';
+import {redactForMemory} from './memory-engine.js';
 
 const model='typesafe/jev-1.14';
 const endpoint='https://openrouter.ai/api/alpha/decisions';
@@ -113,6 +114,7 @@ export function createQqPreloader({decide=jevDecision,mode=configuredMode,hasKey
     if (prior) state.上一条助手消息=excerpt(prior,180);
     const criteria={standard:'沿用已有工具与主模型流程。',...Object.fromEntries([...names.keys()].map(n=>[n,tools[n][1]]))};
     const started=performance.now();
+    const receiptId=randomUUID();
     let result;
     try {
       result=await decide(state,{type:'choice',instructions:'根据最新来信及直接前文，哪一个只读工具需要提前展示？若无需新工具、意图不明或仍需权衡，选 standard。',criteria},{signal});
@@ -126,7 +128,7 @@ export function createQqPreloader({decide=jevDecision,mode=configuredMode,hasKey
     const {choice,probabilities}=result.answer??{},prob=probabilities?.[choice];
     const selected=names.has(choice) && Number.isFinite(prob) && prob>=0.60 && prob<=1 ? names.get(choice) : undefined;
     cache.set(cacheKey,{until:Date.now()+120000,name:selected});
-    onMetric({source:'jev',choice:selected?choice:'standard',model:result.model,input:result.input,output:result.output,cost:result.cost,ms:result.ms});
+    onMetric({source:'jev',choice:selected?choice:'standard',model:result.model,input:result.input,output:result.output,cost:result.cost,ms:result.ms,receiptId,at:Date.now()});
     return selected;
   };
 }

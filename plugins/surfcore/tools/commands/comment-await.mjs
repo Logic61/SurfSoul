@@ -17,11 +17,10 @@
 //
 // 命中时打印一行 `COMMENT_HIT` 和一条完整的"回复坐标"（直接能拿去发 comment）
 // 退出码: 0 = 有命中 / 3 = 守到超时没命中 / 1 = 出错
-import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
+import { accountBili } from '../lib/state-paths.mjs'
 import fs from 'node:fs'
 import { config } from '../lib/config.mjs'
-import path from 'node:path'
-import { makeHeaders, pullFeed, resolveLatestReply, ME, OWNER } from '../lib/msgfeed.mjs'
+import { createIncomingReplyReader, formatIncomingReply, makeHeaders, pullFeed, OWNER } from '../lib/msgfeed.mjs'
 
 const args = process.argv.slice(2)
 const get = (k, d) => {
@@ -94,20 +93,11 @@ for (;;) {
       // 最老的那条先报（按时间正序，方便一条条处理）
       fresh.sort((a, b) => a.t - b.t)
       console.log(`\nCOMMENT_HIT ${fresh.length} 条（第 ${rounds} 轮）\n`)
+      const readIncomingReply = createIncomingReplyReader({ headers: H })
       for (const [i, x] of fresh.entries()) {
-        // 字段真相（2026-10-14 实测）：
-        //   source_content = 他说的话 ✓   source_id = 他这条评论的 rpid（回他时用它当 parent）✓
-        //   title          = 不可靠的陈旧字段 ✗（多条 item 常常是同一句，别用）
-        // 只有 source_content 为空时才回读楼层兜底。
-        let text = (x.source || x.title || '').replace(/\n/g, ' ')
-        let parent = x.parent
-        if (!text) {
-          const real = await resolveLatestReply({ business: x.business, oid: x.oid, root: x.root, mid: x.mid, parentRpid: x.parent, headers: H }).catch(() => null)
-          if (real) { text = real.text.replace(/\n/g, ' '); parent = real.rpid }
-        }
-        console.log(`[${i + 1}] ${hhmm(x.t)} · ${x.who}（mid ${x.mid}）`)
-        console.log(`     说：${text || '(读不到正文，去楼层看看)'}`)
-        console.log(`     回复坐标：type=${x.business} oid=${x.oid} root=${x.root} parent=${parent}`)
+        const real = await readIncomingReply(x)
+        console.log(`[${i + 1}] ${hhmm(real.ctime)} · ${x.who}（mid ${x.mid}）`)
+        for (const line of formatIncomingReply(real, 240)) console.log(`     ${line}`)
         if (x.uri) console.log(`     位置：${x.uri}`)
       }
       process.exit(0)

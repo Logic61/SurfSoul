@@ -1,0 +1,919 @@
+diff --git a/README.md b/README.md
+index 1ab252a..b100629 100644
+--- a/README.md
++++ b/README.md
+@@ -81,6 +81,18 @@
+ 
+ > 它用**你自己的账号**说话 —— 所以默认是"少说、看准了再说"。
+ 
++## 共享角色的发送边界
++
++在 SurfCore 的独立 bili-whale 0.4.6 补丁链中，依次应用 `dsh-bili-whale-shared-memory.patch`、`dsh-bili-whale-reply-context.patch` 和 `dsh-bili-whale-role-public-send.patch`。启用共享角色后，宿主为当前角色和世代维护独立会话。切角色、切回旧角色或回档时保留旧会话供查看，旧会话的工具调用会被拒绝。未确认的私信投递保留原会话与回执，核对原回执后才继续交付。
++
++DSH 0.2.2-rc.5 的普通 Bash 将宿主会话 ID 作为 `DSH_SESSION_ID` 传给子进程，持久 Bash 通过终端控制器传入会话 ID。命令使用宿主传入的会话世代。没有独立会话来源的手动命令使用启动时的当前角色。旧任务即使在角色切换后才启动命令，仍然保留旧会话世代。固定旧会话及状态文件可识别的旧轮换会话在迁移后失效。应用补丁前已存在且缺少独立插件记录的裸 UUID 历史会话，无法从 ID 反查角色世代。
++
++发评论、删评论、直播弹幕、动态发布、编辑和删除、动态上传图片、收藏及 B 站私信都经同一发送前核验。核验在本地请求保护层完成等待后、发起网络请求前执行。被阻止的请求退出本地发送队列并归还当期写预算。平台请求一旦发出，继续依据实际响应确认成功或标记结果未知。账号账本保留发起时的角色世代键，成功时照常出具回执、记录配额及报备。图文动态上传已完成但发布尚未发出时，后续发布会被拦截，已上传的图片由平台管理。
++
++在应用前给独立插件目录保留源文件快照。在隔离副本用 `npm test` 验证，发送测试使用本地模拟网络。回退时从该快照恢复补丁涉及的程序文件并保留发送账本和会话状态，按采用的宿主版本核对会话归属。
++
++启用共享角色后，`feed` 可在本地重新排序得分接近、未命中手动偏好的候选，最多提升一条符合已应用偏好的视频。B 站检索词和请求次数沿原选题逻辑，原片和感想继续留在现有来源记录中。旧版 SurfCore 仍按原选题顺序运行。
++
+ ---
+ 
+ ## 人设：你想让她是谁
+diff --git a/lib/scheduler.js b/lib/scheduler.js
+index d039255..b409c68 100644
+--- a/lib/scheduler.js
++++ b/lib/scheduler.js
+@@ -1,9 +1,10 @@
+ import { inspectSessionContext } from './session-context.js'
+-import { createSessionDelivery } from './session-delivery.js'
++import { createSessionDelivery, roleToolGate } from './session-delivery.js'
+ import { sharedApi } from './shared-memory.js'
+ import { mentionSummaryLines } from './mention-summary.js'
+ import { trafficGuard } from '../tools/lib/traffic.mjs'
+ import { pollDelay } from '../tools/lib/poll-policy.mjs'
++import { currentRoleKey } from '../tools/lib/role-scope.mjs'
+ /**
+  * 自主生物钟（2026-10-18 加，主人要求）——
+  *
+@@ -158,6 +159,7 @@ export function startScheduler(ctx, opts) {
+   // 2026-10-22：tick() 里拿不到别处闭包的 cfg ✗（实测 ReferenceError: cfg is not defined）
+   //   给一个「每次现读」的小函数 —— 顺带好处：设置页一保存，下一次唤醒就用新值 ✓
+   const readCfgNow = () => { try { return JSON.parse(fs.readFileSync(CFG_FILE_REF, 'utf8')) } catch { return {} } }
++  const roleKey = () => currentRoleKey({home:dshHome,config:CFG_FILE_REF})
+   const networkPaused = () => { try { const c=JSON.parse(fs.readFileSync(CRED_REF,'utf8')); return !!trafficGuard().pauseReason(makeHeaders(c)) } catch { return true } }
+   const writeState = (o) => {
+     fs.mkdirSync(path.dirname(STATE), { recursive: true })
+@@ -288,6 +290,7 @@ export function startScheduler(ctx, opts) {
+   let commentFailures = 0
+   // 直播间监听（2026-10-18 加）：插件替主人管着 `danmaku await` ✓
+   let liveProc = null
++  let liveScope
+   let liveRetryAt = 0
+   let liveWaking = false
+   let liveStopping = false   // 主动停（关开关）→ 退出回调不要当成"异常退出" ✗
+@@ -331,9 +334,10 @@ export function startScheduler(ctx, opts) {
+     return result.reason === 'eligible' ? result : null
+   }
+   const sharedView = async binding => (await sharedApi(dshHome)).sharedView(binding)
+-  const delivery = createSessionDelivery({controller:ctx.sessionController,dshHome,cwd,sessionId,config:readCfgNow,persona:personaBlock,sharedView,cli:biliMjs,isBusy:sheIsBusy,log,inspectContext,onSession:id=>{ if(activeSessionId!==id) { activeSessionId=id; sessionFileCache=null } }})
++  const delivery = createSessionDelivery({controller:ctx.sessionController,dshHome,cwd,sessionId,config:readCfgNow,persona:personaBlock,sharedView,roleKey,cli:biliMjs,isBusy:sheIsBusy,log,inspectContext,onSession:id=>{ if(activeSessionId!==id) { activeSessionId=id; sessionFileCache=null } }})
+   const detach = []
+   if (ctx.on) {
++    detach.push(ctx.on('tools/pre-execute', roleToolGate(delivery), { prepend: true }))
+     detach.push(ctx.on('session/created', s => delivery.resetContext(s?.id)))
+     detach.push(ctx.on('session/event', (s,e) => { if (e?.type === 'compaction/end') delivery.resetContext(s?.id) }))
+   }
+@@ -366,6 +370,7 @@ export function startScheduler(ctx, opts) {
+       dmBusyAt = Date.now()
+     dmBusyWarned = false
+       try {
++        const scope = roleKey()
+         const r = await runBili(["dm-await", "--once", "--json", "--peek"])
+         const line = String(r.out ?? "").trim().split("\n").pop() ?? ""
+         let j = null
+@@ -397,7 +402,7 @@ export function startScheduler(ctx, opts) {
+               "3) 回完写进日记「偏好校准」✓（主人的话算反馈 ✓）",
+             ].join("\n"),
+           }],
+-        }, lifecycle.signal, {retainUntilAck:true})
++        }, lifecycle.signal, {retainUntilAck:true,scope})
+         const ack = await runBili(['dm-await', '--ack', j.receipt])
+         if (!ack.ok) throw new Error('私信已交付但确认失败：' + ack.err)
+         await delivery.confirm(`bili-whale-dm-${j.receipt}`)
+@@ -447,6 +452,7 @@ export function startScheduler(ctx, opts) {
+     listeningWarned = false
+     try {
+       const cred = JSON.parse(fs.readFileSync(CRED_REF, 'utf8'))
++      const scope = roleKey()
+       const H = makeHeaders(cred)
+       const listenerState = readL() ?? {}
+       const since = Number(listenerState.lastSeen ?? 0)
+@@ -506,7 +512,7 @@ export function startScheduler(ctx, opts) {
+             ].join('\n'),
+           }],
+         },
+-        lifecycle.signal,
++        lifecycle.signal, {scope},
+       )
+       const lastSeen = Math.max(...fresh.map((x) => Number(x.t)))
+       writeL({ lastSeen, lastIds: [...new Set([...(lastSeen === since ? lastIds : []), ...fresh.filter(x => Number(x.t) === lastSeen).map(itemKey)])] })
+@@ -525,6 +531,14 @@ export function startScheduler(ctx, opts) {
+   async function liveTick() {
+     if (stopped) return
+     if (networkPaused()) { if (liveProc) { liveStopping=true; try { liveProc.kill() } catch {} ;liveProc=null }; return }
++    let scope
++    try { scope = roleKey() } catch {}
++    if (liveProc && liveScope !== scope) {
++      liveStopping = true
++      try { liveProc.kill() } catch {}
++      return
++    }
++    if (!scope) return
+     // ⚠️ 2026-10-18 主人定：直播间是**独立开关** —— 点开就开始、关掉就停（不受作息影响 ✓）
+     if (ctx.sessionController) {
+       let cur = {}
+@@ -562,6 +576,7 @@ export function startScheduler(ctx, opts) {
+     const args = [awaitScript, '--room', room]
+     if (String(L.liveScope ?? 'owner') === 'owner' && cfg.owner?.mid) args.push('--operator-uid', String(cfg.owner.mid))
+     if (!NODE_EXE) return
++    liveScope = scope
+     liveProc = execFile(NODE_EXE, args, {   // ⚠️ 必须真 node（主程序会让 gethistory 返回空 ✗）
+       // ⚠️ 千万不要写 `timeout: 0` ✗ —— 实测它会把子进程立刻 SIGTERM 掉（探针验过 ✓）；
+       //   直播间监听本来就是长驻的，**不设 timeout** 才对 ✓
+@@ -595,7 +610,7 @@ export function startScheduler(ctx, opts) {
+                   '   发弹幕：`node bili.mjs danmaku send --msg "…" --reply-mid <对方mid> --reply-name <对方昵称>` → `--dry` → `--go` ✓（**不用审核 ✓ 也不用报备 ✗ 2026-10-18 主人定**）',
+                 ].join('\n'),
+               }],
+-            }, lifecycle.signal)
++            }, lifecycle.signal, {scope})
+             log(`[bili-whale] 直播间命中 → 已叫醒 · ${lines.slice(0, 80)}`)
+           } catch (e) {
+             log(`[bili-whale] 直播间叫醒失败：${String(e.message).slice(0, 120)}`)
+diff --git a/lib/session-delivery.js b/lib/session-delivery.js
+index 1668efe..1a3a0b1 100644
+--- a/lib/session-delivery.js
++++ b/lib/session-delivery.js
+@@ -2,9 +2,19 @@ import fs from 'node:fs'
+ import path from 'node:path'
+ import crypto from 'node:crypto'
+ import { recoveryNote } from './session-context.js'
++import { keyForIdentity, keyFromSessionId, legacySession, roleSessionId, StaleRoleError } from '../tools/lib/role-scope.mjs'
++
++export function roleToolGate(delivery) {
++  return (exec, next) => {
++    const session = exec?.agent?.session
++    const id = session?.header?.id ?? session?.id
++    if (!id || delivery.allowsSession(id)) return next()
++    return { kind: 'deny', reason: '此独立 B 站会话的角色世代已经失效，请在当前会话重新决定' }
++  }
++}
+ 
+ // One queue owns session selection and persona acknowledgement for all channels.
+-export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,persona,sharedView,cli,isBusy=()=>false,now=Date.now,log=()=>{},onSession=()=>{},inspectContext=async()=>null}) {
++export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,persona,sharedView,roleKey,cli,isBusy=()=>false,now=Date.now,log=()=>{},onSession=()=>{},inspectContext=async()=>null}) {
+   const file=path.join(dshHome,'whale-session.json')
+   let state={id:sessionId,startedAt:now()},ready=false,tail=Promise.resolve(),lastDelivered=0
+   // 2026-10-24：进程启动后有没有投递过 —— 用来做「重启后首次必注入人设」
+@@ -23,17 +33,38 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+     const tmp=file+'.'+crypto.randomUUID()+'.tmp'
+     try {fs.writeFileSync(tmp,JSON.stringify(next));fs.renameSync(tmp,file)} finally {fs.rmSync(tmp,{force:true})}
+   }
++  function allowsSession(id) {
++    const key = keyFromSessionId(id)
++    const retired = state.retiredLegacySessions?.includes(id)
++    if (retired) return false
++    const legacy = id === state.id || id === state.rotatedFrom || id === sessionId || legacySession(id)
++    if (!key && !legacy) return true
++    try { return (key ?? (state.sharedCharacter ? null : 'local')) === roleKey() }
++    catch { return false }
++  }
+   return {
++    allowsSession,
+     resetContext(id) {
+       if (id === state.id) { generation++; sharedReceipt = null }
+     },
+-    send(request,signal,{retainUntilAck=false,allowContextRotation=false}={}) {
++    async send(request,signal,{retainUntilAck=false,allowContextRotation=false,scope=roleKey?.()}={}) {
+       const job=tail.then(async()=>{
+         signal?.throwIfAborted()
+         const cfg=config(),days=Number(cfg.sessionRotateDays??0),once=cfg.personaOncePerSession===true
+         if (state.sharedCharacter && cfg.sharedMemory === undefined) throw Error('共享配置暂时缺失，保留投递')
+-        if (cfg.sharedMemory && state.sharedCharacter && cfg.sharedMemory.character !== state.sharedCharacter)
+-          throw Error('新角色需要独立的 B 站会话')
++        const checkScope = () => { if (roleKey && scope !== roleKey()) throw new StaleRoleError() }
++        checkScope()
++        let shared = null
++        if (cfg.sharedMemory) {
++          shared = await sharedView(cfg.sharedMemory)
++          if (typeof shared?.identity !== 'string') throw Error('共享人格暂时不可用')
++          if (!shared.identity.startsWith(cfg.sharedMemory.character + '/')) throw Error('新角色需要独立的 B 站会话')
++        }
++        const targetKey = shared ? keyForIdentity(shared.identity) : 'local'
++        if (roleKey && targetKey !== scope) throw new StaleRoleError()
++        const scopedKey = keyFromSessionId(state.id)
++        const migrating = targetKey !== (scopedKey ?? (state.sharedCharacter ? null : 'local'))
++        if (migrating && state.pendingRequest) throw Error('上一条私信仍待确认，保留原会话与回执')
+         const threshold = cfg.contextRotateTokens ?? 0
+         const ageDue = Number.isFinite(days) && days > 0 && now()-state.startedAt >= days*86400000
+         const idle = () => !state.pendingRequest && now()-lastDelivered >= 8*60000 && !isBusy()
+@@ -41,21 +72,30 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+           try { return await inspectContext(state.id,threshold,signal) }
+           catch { signal?.throwIfAborted(); return null }
+         }
+-        let candidate = allowContextRotation && threshold && idle() ? await inspect() : null
++        let candidate = !migrating && allowContextRotation && threshold && idle() ? await inspect() : null
+         signal?.throwIfAborted()
+-        let rotating = Boolean((candidate || ageDue) && idle())
+-        const rotatedId = rotating ? (candidate ? 'bili-whale-' : '') + crypto.randomUUID() : state.id
++        checkScope()
++        let rotating = migrating || Boolean((candidate || ageDue) && idle())
++        let rotatedId = state.id
++        if (rotating) {
++          const uuid = crypto.randomUUID()
++          rotatedId = shared || scopedKey || migrating ? roleSessionId(targetKey, uuid) : (candidate ? 'bili-whale-' : '') + uuid
++        }
+         let next = rotating ? {id:rotatedId,startedAt:now(),rotatedFrom:state.id,
+-          ...(candidate ? {rotationContextTokens:candidate.tokens} : {})} : state
++          ...(candidate ? {rotationContextTokens:candidate.tokens} : {}),
++          ...(state.retiredLegacySessions ? {retiredLegacySessions:state.retiredLegacySessions} : {}),
++        } : state
++        if (migrating && !scopedKey) {
++          next.retiredLegacySessions = [...new Set([...(state.retiredLegacySessions ?? []),state.id,state.rotatedFrom].filter(Boolean))]
++        }
+         const persist = !!cfg.sharedMemory || !!state.sharedCharacter || retainUntilAck || !!state.pendingRequest || once || days > 0 || threshold > 0 || !!state.rotatedFrom
+         if(retainUntilAck){
+           if(!request.requestId)throw Error('可靠交付需要 requestId')
+           if (state.pendingRequest && state.pendingRequest !== request.requestId) throw Error('上一条私信仍待确认')
+           next={...next,pendingRequest:request.requestId}
+         }
+-        let created = null
+         if(!ready||rotating) {
+-          try {created = await controller.create({sessionId:next.id,cwd,...(rotating && candidate ? {agentPreset:candidate.agentPreset} : {})})}
++          try {await controller.create({sessionId:next.id,cwd,...(rotating && candidate ? {agentPreset:candidate.agentPreset} : {})})}
+           catch(e) {if(rotating)throw e;log('沿用现有会话；若投递失败将保留重试状态')}
+         }
+         // 2026-10-24 修第二版（审查报告第 3 条 + 复审）：
+@@ -76,10 +116,8 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+           }
+         }
+         const bootFirst = !booted
+-        let shared = null
+-        if (cfg.sharedMemory) {
+-          shared = await sharedView(cfg.sharedMemory)
+-          if (!shared?.identity) throw Error('共享人格暂时不可用')
++        checkScope()
++        if (shared) {
+           next = {...next,sharedCharacter:cfg.sharedMemory.character}
+         } else if (next.sharedCharacter) {
+           next = {...next}; delete next.sharedCharacter
+@@ -106,6 +144,7 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+         const content=[...(request.content??[])]
+         if(prefix && content[0]?.type==='text')content[0]={...content[0],text:prefix+'\n'+content[0].text}
+         else if(prefix)content.unshift({type:'text',text:prefix})
++        checkScope()
+         try {
+           const reply = await controller.prompt({...request,sessionId:state.id,content},signal)
+           if (reply?.ok === false || reply?.accepted === false || reply?.result?.ok === false) throw Error('宿主拒绝了本次投递')
+diff --git a/tests/role-send-scope.test.mjs b/tests/role-send-scope.test.mjs
+new file mode 100644
+index 0000000..ea5cb4a
+--- /dev/null
++++ b/tests/role-send-scope.test.mjs
+@@ -0,0 +1,231 @@
++import assert from 'node:assert/strict'
++import { spawnSync } from 'node:child_process'
++import { randomUUID } from 'node:crypto'
++import fs from 'node:fs'
++import os from 'node:os'
++import path from 'node:path'
++import { fileURLToPath, pathToFileURL } from 'node:url'
++import test from 'node:test'
++import { createSessionDelivery, roleToolGate } from '../lib/session-delivery.js'
++import { currentRoleKey, keyForIdentity, roleSessionId, StaleRoleError } from '../tools/lib/role-scope.mjs'
++import { createTrafficGuard, RISK_DEFAULTS } from '../tools/lib/traffic.mjs'
++
++const reply = 'https://api.bilibili.com/x/v2/reply/add'
++const write = { method: 'POST', body: 'message=fixture' }
++const task = { content: [{ type: 'text', text: 'offline task' }] }
++
++function fixture(t) {
++  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-role-send-'))
++  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
++  const config = path.join(directory, 'bili-whale.config.json')
++  const pointer = path.join(directory, 'surfcore', 'characters', 'current.json')
++  fs.mkdirSync(path.dirname(pointer), { recursive: true })
++  function setRole(id, epoch, binding = id) {
++    fs.writeFileSync(config, JSON.stringify({
++      sharedMemory: binding === false ? false : { character: binding, topics: false },
++      risk: { minGapMs: 500 },
++    }))
++    fs.writeFileSync(pointer, JSON.stringify({ id, epoch }))
++  }
++  setRole('one', 1)
++  return {
++    directory, pointer, config, setRole,
++    read: () => currentRoleKey({ home: directory, config }),
++    cfg: () => JSON.parse(fs.readFileSync(config, 'utf8')),
++  }
++}
++
++test('a role switched during the final traffic wait makes zero dispatches and releases write charges', async t => {
++  const f = fixture(t)
++  const expected = f.read()
++  let time = 1000000000, dispatched = 0
++  let enteredWait, resumeWait
++  const waiting = new Promise(resolve => { enteredWait = resolve })
++  const released = new Promise(resolve => { resumeWait = resolve })
++  fs.writeFileSync(path.join(f.directory, 'traffic-state.json'), JSON.stringify({ lastDispatch: time }))
++  const options = {
++    directory: f.directory,
++    settings: () => ({ ...RISK_DEFAULTS, writeDaily: 1 }),
++    now: () => time,
++    sleep: async ms => {
++      if (ms > 0) {
++        enteredWait()
++        await released
++      }
++      time += ms
++    },
++    transport: async () => { dispatched++; return Response.json({ code: 0 }) },
++  }
++  const guardFor = key => createTrafficGuard({
++    ...options,
++    verifyWrite: () => { if (key !== f.read()) throw new StaleRoleError() },
++  })
++  const first = guardFor(expected)
++  const pending = first.fetch(reply, write)
++  const rejected = assert.rejects(pending, { code: 'BILI_ROLE_STALE' })
++  await waiting
++  assert.equal(Object.values(first.status().operations)[0].status, 'pending')
++  f.setRole('two', 2)
++  f.setRole('one', 3)
++  resumeWait()
++  await rejected
++  assert.equal(dispatched, 0)
++  assert.deepEqual(first.status().operations, {})
++  assert.equal(first.status().active, undefined)
++  assert.equal(Object.values(first.status().accounts)[0].writeDay, 0)
++  const current = guardFor(f.read())
++  await current.fetch(reply, write)
++  assert.equal(dispatched, 1)
++  assert.equal(Object.values(current.status().operations)[0].status, 'confirmed')
++})
++
++test('queued work stays on its launch role; future host calls from the old session are rejected', async t => {
++  const f = fixture(t)
++  const started = Promise.withResolvers(), finish = Promise.withResolvers()
++  const created = [], prompted = []
++  const delivery = createSessionDelivery({
++    controller: {
++      create: async request => { created.push(request) },
++      prompt: async request => {
++        prompted.push(request)
++        if (prompted.length === 1) {
++          started.resolve()
++          await finish.promise
++        }
++        return { ok: true }
++      },
++    },
++    dshHome: f.directory, cwd: f.directory, sessionId: 'bili-whale', cli: '/fixture/bili.mjs',
++    config: f.cfg, roleKey: f.read, persona: () => 'local',
++    sharedView: () => {
++      const role = JSON.parse(fs.readFileSync(f.pointer, 'utf8'))
++      return { identity: role.id + '/' + role.epoch, persona: role.id }
++    },
++  })
++  const invoke = id => roleToolGate(delivery)({ agent: { session: { header: { id } } } }, () => ({ kind: 'allow' }))
++  assert.equal(invoke('bili-whale').kind, 'deny')
++  assert.equal(invoke('bili-whale-workspace-other').kind, 'allow')
++  const first = delivery.send(task)
++  await started.promise
++  const originalSession = prompted[0].sessionId
++  assert.equal(invoke(originalSession).kind, 'allow')
++  const queued = assert.rejects(delivery.send(task), { code: 'BILI_ROLE_STALE' })
++  f.setRole('two', 2)
++  f.setRole('one', 3)
++  const denied = invoke(originalSession)
++  assert.equal(denied.kind, 'deny')
++  assert.ok(denied.reason)
++  finish.resolve()
++  await first
++  await queued
++  await delivery.send(task)
++  assert.equal(prompted.length, 2)
++  assert.equal(created.length, 2)
++  assert.notEqual(prompted[1].sessionId, originalSession)
++  assert.equal(invoke(prompted[1].sessionId).kind, 'allow')
++})
++
++test('a pending DM receipt is preserved rather than delivered as another character', async t => {
++  const f = fixture(t)
++  const prompted = []
++  const delivery = createSessionDelivery({
++    controller: { create: async () => {}, prompt: async request => { prompted.push(request) } },
++    dshHome: f.directory, cwd: f.directory, sessionId: 'bili-whale', cli: '/fixture/bili.mjs',
++    config: f.cfg, roleKey: f.read, persona: () => 'local',
++    sharedView: () => {
++      const role = JSON.parse(fs.readFileSync(f.pointer, 'utf8'))
++      return { identity: role.id + '/' + role.epoch, persona: role.id }
++    },
++  })
++  await delivery.send({ ...task, requestId: 'held' }, undefined, { retainUntilAck: true })
++  f.setRole('two', 2)
++  await assert.rejects(delivery.send({ ...task, requestId: 'held' }, undefined, { retainUntilAck: true }), /保留原会话与回执/)
++  assert.equal(prompted.length, 1)
++  const saved = JSON.parse(fs.readFileSync(path.join(f.directory, 'whale-session.json'), 'utf8'))
++  assert.equal(saved.pendingRequest, 'held')
++  assert.equal(saved.id, prompted[0].sessionId)
++  await delivery.confirm('held')
++  await delivery.send(task)
++  assert.notEqual(prompted[1].sessionId, saved.id)
++})
++
++function commentFixture(f, sessionId, changePhase = '') {
++  const data = path.join(f.directory, '.bili-ai')
++  const writes = path.join(data, 'mock-writes.log')
++  const mock = path.join(f.directory, 'mock-fetch.mjs')
++  fs.mkdirSync(data, { recursive: true })
++  fs.writeFileSync(path.join(data, 'credentials.json'), JSON.stringify({ sessdata: 'fixture', bili_jct: 'a'.repeat(32) }))
++  fs.writeFileSync(mock, `
++    import fs from 'node:fs'
++    globalThis.fetch = async (input, options) => {
++      const url = new URL(input)
++      if (url.pathname === '/x/web-interface/nav') {
++        if (process.env.TEST_CHANGE_PHASE === 'preflight') {
++          fs.writeFileSync(process.env.TEST_POINTER, JSON.stringify({ id: 'one', epoch: 3 }))
++        }
++        return Response.json({ code: 0, data: { uname: 'fixture', mid: 1 } })
++      }
++      if (url.pathname === '/x/v2/reply/add' && options.method === 'POST') {
++        fs.appendFileSync(process.env.TEST_WRITES, url.pathname + '\\n')
++        if (process.env.TEST_CHANGE_PHASE === 'accepted') {
++          fs.writeFileSync(process.env.TEST_POINTER, JSON.stringify({ id: 'two', epoch: 2 }))
++        }
++        return Response.json({ code: 0, data: { rpid_str: '888' } })
++      }
++      throw Error('unmocked request ' + url.pathname)
++    }
++  `)
++  const env = {
++    ...process.env,
++    USERPROFILE: f.directory, DSH_HOME: f.directory, DSH_NODE: process.execPath,
++    DSH_SESSION_ID: sessionId, BILI_WHALE_CONFIG: f.config,
++    TEST_WRITES: writes, TEST_POINTER: f.pointer, TEST_CHANGE_PHASE: changePhase,
++    NODE_OPTIONS: '--import=' + pathToFileURL(mock).href,
++  }
++  delete env.BILI_TRAFFIC_TEST
++  delete env.BILI_WHALE_WRITE_SCOPE
++  const cli = fileURLToPath(new URL('../tools/bili.mjs', import.meta.url))
++  const result = spawnSync(process.execPath, [cli, 'comment', '--oid', '1', '--bvid', 'BV1234567890',
++    '--message', 'fixture publication', '--go'], { env, encoding: 'utf8', timeout: 15000 })
++  return { result, writes, data }
++}
++
++test('an actual comment command started after a role switch identifies the old DSH session', t => {
++  const f = fixture(t)
++  const old = roleSessionId(keyForIdentity('one/1'), randomUUID())
++  f.setRole('one', 3)
++  const { result, writes, data } = commentFixture(f, old)
++  assert.notEqual(result.status, 0)
++  assert.match(result.stderr, /BILI_ROLE_STALE/)
++  assert.equal(fs.existsSync(writes), false)
++  assert.equal(fs.existsSync(path.join(data, 'quota.json')), false)
++})
++
++test('an accepted actual comment still returns and records its receipt after a role switch', t => {
++  const f = fixture(t)
++  const active = roleSessionId(keyForIdentity('one/1'), randomUUID())
++  const { result, writes, data } = commentFixture(f, active, 'accepted')
++  assert.equal(result.status, 0, result.stderr + result.stdout)
++  assert.match(result.stdout, /rpid=888/)
++  assert.equal(fs.readFileSync(writes, 'utf8').trim(), '/x/v2/reply/add')
++  const traffic = JSON.parse(fs.readFileSync(path.join(data, 'traffic-state.json'), 'utf8'))
++  assert.equal(Object.values(traffic.operations)[0].status, 'confirmed')
++  assert.equal(Object.values(traffic.operations)[0].roleScope, keyForIdentity('one/1'))
++  assert.match(fs.readFileSync(path.join(data, 'quota.json'), 'utf8'), /fixture publication/)
++})
++
++test('a manual shared comment carries its original role through asynchronous preflight', t => {
++  const f = fixture(t)
++  const { result, writes } = commentFixture(f, '', 'preflight')
++  assert.notEqual(result.status, 0)
++  assert.match(result.stderr, /BILI_ROLE_STALE/)
++  assert.equal(fs.existsSync(writes), false)
++})
++
++test('a manual local comment still goes through the same transport', t => {
++  const f = fixture(t)
++  f.setRole('two', 2, false)
++  const { result, writes } = commentFixture(f, '')
++  assert.equal(result.status, 0, result.stderr + result.stdout)
++  assert.equal(fs.readFileSync(writes, 'utf8').trim(), '/x/v2/reply/add')
++})
+diff --git a/tools/bili.mjs b/tools/bili.mjs
+index c0e6823..51bd996 100644
+--- a/tools/bili.mjs
++++ b/tools/bili.mjs
+@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process'
+ import path from 'node:path'
+ import { fileURLToPath } from 'node:url'
+ import { NODE_EXE } from './lib/nodebin.mjs'   // 2026-10-21：别用 process.execPath（Electron 里它是主程序 ✗）
++import { captureWriteScope, ROLE_SCOPE_ENV } from './lib/role-scope.mjs'
+ 
+ const here = path.dirname(fileURLToPath(import.meta.url))
+ const map = {
+@@ -75,5 +76,7 @@ if (!entry) {
+   console.error(`未知命令: ${cmd}\n跑 "node bili.mjs help" 看清单。`)
+   process.exit(2)
+ }
+-const r = spawnSync(NODE_EXE, [path.join(here, entry[0]), ...translateNamed(cmd, rest)], { stdio: 'inherit' })
++const r = spawnSync(NODE_EXE, [path.join(here, entry[0]), ...translateNamed(cmd, rest)], {
++  stdio: 'inherit', env: { ...process.env, [ROLE_SCOPE_ENV]: captureWriteScope() },
++})
+ process.exit(r.status ?? 1)
+diff --git a/tools/lib/role-scope.mjs b/tools/lib/role-scope.mjs
+new file mode 100644
+index 0000000..d816a5e
+--- /dev/null
++++ b/tools/lib/role-scope.mjs
+@@ -0,0 +1,80 @@
++import fs from 'node:fs'
++import path from 'node:path'
++import { createHash } from 'node:crypto'
++import { DSH_HOME, configPath } from './paths.mjs'
++
++export const ROLE_SCOPE_ENV = 'BILI_WHALE_WRITE_SCOPE'
++const rolePrefix = 'bili-whale-scope-'
++const rolePattern = /^bili-whale-scope-(local|[0-9a-f]{24})-[0-9a-f-]{36}$/
++const legacyPattern = /^bili-whale(?:-[0-9a-f-]{36})?$/
++
++export class StaleRoleError extends Error {
++  constructor() {
++    super('B 站角色或世代已变更，或共享角色暂不可用；本次未发送，请由当前会话重新决定')
++    this.code = 'BILI_ROLE_STALE'
++  }
++}
++
++export function keyForIdentity(identity) {
++  return createHash('sha256').update(identity).digest('hex').slice(0, 24)
++}
++
++export function roleSessionId(key, uuid) {
++  return rolePrefix + key + '-' + uuid
++}
++
++export function keyFromSessionId(id) {
++  return typeof id === 'string' ? rolePattern.exec(id)?.[1] ?? null : null
++}
++
++export function legacySession(id) {
++  return typeof id === 'string' && legacyPattern.test(id)
++}
++
++function roleKeyForCaller(id) {
++  const key = keyFromSessionId(id)
++  if (key || !id) return key
++  // Old age-based rotations used bare UUIDs. Retain the known IDs when we
++  // migrate so a subprocess from that former session cannot assume a new role.
++  try {
++    const state = JSON.parse(fs.readFileSync(path.join(DSH_HOME, 'whale-session.json'), 'utf8'))
++    if (Array.isArray(state.retiredLegacySessions) && state.retiredLegacySessions.includes(id)) return 'unavailable'
++    if (state.id === id || state.rotatedFrom === id) return state.sharedCharacter ? 'unavailable' : 'local'
++  } catch {
++    // Fixed and context-rotation session IDs are identifiable without metadata.
++  }
++  return legacySession(id) ? 'local' : null
++}
++
++export function currentRoleKey({ home = DSH_HOME, config = configPath } = {}) {
++  let binding
++  try {
++    const raw = JSON.parse(fs.readFileSync(config, 'utf8'))
++    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new StaleRoleError()
++    binding = raw.sharedMemory
++  } catch (error) {
++    if (error.code === 'ENOENT') return 'local'
++    throw new StaleRoleError()
++  }
++  if (binding === undefined || binding === false) return 'local'
++  try {
++    const role = JSON.parse(fs.readFileSync(path.join(home, 'surfcore', 'characters', 'current.json'), 'utf8'))
++    const epoch = role.epoch === undefined ? 1 : Number(role.epoch)
++    if (typeof binding?.character !== 'string' || !binding.character ||
++        role.id !== binding.character || !Number.isSafeInteger(epoch) || epoch < 1) throw new StaleRoleError()
++    return keyForIdentity(role.id + '/' + epoch)
++  } catch {
++    throw new StaleRoleError()
++  }
++}
++
++// A CLI can do reads while stale; only the eventual write is rejected.
++export function captureWriteScope() {
++  try { return roleKeyForCaller(process.env.DSH_SESSION_ID) ?? process.env[ROLE_SCOPE_ENV] ?? currentRoleKey() }
++  catch { return 'unavailable' }
++}
++
++export function assertWriteScope(expected) {
++  if (expected !== currentRoleKey()) throw new StaleRoleError()
++  return expected
++}
+diff --git a/tools/lib/traffic.mjs b/tools/lib/traffic.mjs
+index 30135d5..4459e83 100644
+--- a/tools/lib/traffic.mjs
++++ b/tools/lib/traffic.mjs
+@@ -3,6 +3,7 @@ import path from 'node:path'
+ import crypto from 'node:crypto'
+ import { setTimeout as delay } from 'node:timers/promises'
+ import { configPath } from './paths.mjs'
++import { assertWriteScope, captureWriteScope } from './role-scope.mjs'
+ 
+ export const RISK_DEFAULTS = { minGapMs: 1500, readHourly: 600, readDaily: 3000, writeHourly: 12, writeDaily: 30, writeGapSec: 120, dmGapSec: 60 }
+ const digest = value => crypto.createHash('sha256').update(value).digest('hex')
+@@ -29,7 +30,7 @@ export class TrafficError extends Error { constructor(message) { super(message);
+ 
+ // One state and lock per local plugin data directory, shared by CLI children and
+ // the Electron host. The lock covers reservation/update only, never network I/O.
+-export function createTrafficGuard({ directory, transport = (...a) => globalThis.fetch(...a), settings = riskSettings, now = Date.now, sleep = delay } = {}) {
++export function createTrafficGuard({ directory, transport = (...a) => globalThis.fetch(...a), settings = riskSettings, now = Date.now, sleep = delay, verifyWrite = () => {} } = {}) {
+   const stateFile = path.join(directory, 'traffic-state.json'), lockFile = stateFile + '.lock'
+   function read() {
+     try { const s = JSON.parse(fs.readFileSync(stateFile, 'utf8')); if (!s || typeof s !== 'object') throw Error('invalid state'); return s }
+@@ -94,6 +95,7 @@ export function createTrafficGuard({ directory, transport = (...a) => globalThis
+     const headers = options.headers ?? input.headers ?? {}, account = identity(headers)
+     const method = String(options.method ?? input.method ?? 'GET').toUpperCase()
+     const writing = !['GET','HEAD','OPTIONS'].includes(method)
++    const roleScope = writing ? verifyWrite() : undefined
+     const body = options.body ?? (writing && input instanceof Request ? await input.clone().text() : undefined)
+     const operation = writing ? await fingerprint(url, body) : null
+     const id = operation ? account.slice(0,16) + ':' + operation : null
+@@ -103,6 +105,7 @@ export function createTrafficGuard({ directory, transport = (...a) => globalThis
+     const requestToken = crypto.randomUUID()
+     let reservation
+     for (;;) {
++    if (writing) verifyWrite()
+     timestamp=now()
+     try { reservation = await locked(s => {
+       blocked(s, account)
+@@ -122,8 +125,17 @@ export function createTrafficGuard({ directory, transport = (...a) => globalThis
+       const slot = Math.max(timestamp, Number(s.nextAt ?? 0))
+       if (slot - timestamp > 30000) throw new TrafficError('请求队列已满，本次停止')
+       s.nextAt = slot + cfg.minGapMs
+-      if (writing) { a.writeHour=(a.writeHour??0)+1; a.writeDay=(a.writeDay??0)+1; a.lastWrite=timestamp; s.operations[id]={at:timestamp,status:'pending',endpoint:url.pathname} }
+-      else { a.readHour=(a.readHour??0)+1; a.readDay=(a.readDay??0)+1 }
++      if (writing) {
++        const previousLastWrite = a.lastWrite
++        const previousWriteToken = a.lastWriteToken
++        a.writeHour=(a.writeHour??0)+1; a.writeDay=(a.writeDay??0)+1; a.lastWrite=timestamp
++        a.lastWriteToken=requestToken
++        s.operations[id]={at:timestamp,status:'pending',endpoint:url.pathname,
++          ...(roleScope ? { roleScope } : {}),
++        }
++        return { slot, date, hourAt: a.hourAt, previousLastWrite, previousWriteToken }
++      }
++      a.readHour=(a.readHour??0)+1; a.readDay=(a.readDay??0)+1
+       return { slot }
+     })
+       break
+@@ -154,6 +166,7 @@ export function createTrafficGuard({ directory, transport = (...a) => globalThis
+         options.signal?.throwIfAborted()
+       }
+       const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000)
++      if (writing) verifyWrite()
+       dispatched = true
+       const response = await transport(input, { ...options, signal })
+       let payload
+@@ -185,7 +198,23 @@ export function createTrafficGuard({ directory, transport = (...a) => globalThis
+       })
+       return response
+     } catch (e) {
+-      await locked(s => { if(s.active?.token===requestToken)delete s.active; if (id) { if (!dispatched) delete s.operations[id]; else if (s.operations[id]) s.operations[id].status='unknown' } })
++      await locked(s => {
++        if (s.active?.token === requestToken) delete s.active
++        if (!id) return
++        if (dispatched) {
++          if (s.operations[id]) s.operations[id].status = 'unknown'
++          return
++        }
++        delete s.operations[id]
++        if (e.code !== 'BILI_ROLE_STALE') return
++        const a = s.accounts[account]
++        if (a.date === reservation.date) a.writeDay--
++        if (a.hourAt === reservation.hourAt) a.writeHour--
++        if (a.lastWriteToken === requestToken) {
++          a.lastWrite = reservation.previousLastWrite
++          a.lastWriteToken = reservation.previousWriteToken
++        }
++      })
+       if (dispatched && writing) throw new TrafficError(`发送结果不确定，已禁止自动重发。请回读核查；操作 ID：${id}`)
+       throw e
+     }
+@@ -206,7 +235,13 @@ export function createTrafficGuard({ directory, transport = (...a) => globalThis
+   }
+ }
+ let singleton
+-export function trafficGuard() { return singleton ??= createTrafficGuard({ directory: path.join(process.env.USERPROFILE || process.env.HOME || '.', '.bili-ai') }) }
++const writeScope = captureWriteScope()
++export function trafficGuard() {
++  return singleton ??= createTrafficGuard({
++    directory: path.join(process.env.USERPROFILE || process.env.HOME || '.', '.bili-ai'),
++    verifyWrite: () => assertWriteScope(writeScope),
++  })
++}
+ export function guardedFetch(...args) {
+   // Legacy fixture suites replace fetch and opt out explicitly. Production
+   // BILI_NO_CACHE does NOT disable traffic protection.
+diff --git a/tools/commands/feed.mjs b/tools/commands/feed.mjs
+index 4c786ad..e6d05c6 100644
+--- a/tools/commands/feed.mjs
++++ b/tools/commands/feed.mjs
+@@ -9,9 +9,11 @@ import { guardedFetch as fetch } from '../lib/traffic.mjs'
+ // 所以"看什么"不该由别人喂，而该由她自己的偏好决定 —— 偏好写在日记里，这个脚本只负责照它去捞。
+ import fs from 'node:fs'
+ import path from 'node:path'
+-import { config } from '../lib/config.mjs'
++import { config, DEFAULTS } from '../lib/config.mjs'
+ import crypto from 'node:crypto'
+-import { dshPath } from '../lib/paths.mjs'
++import { configPath, dshPath } from '../lib/paths.mjs'
++import { captureWriteScope, currentRoleKey } from '../lib/role-scope.mjs'
++import { sharedApi } from '../../lib/shared-memory.js'
+ 
+ 
+ const argv = process.argv.slice(2)
+@@ -33,8 +35,11 @@ const diary = dshPath('whale-diary.md')
+ const audit = path.join(HOME, '.bili-ai', 'commented-videos.md')
+ 
+ // ── 偏好与"看过"名单：都从日记里读 ──
+-let prefs = [...(config().preferences?.like ?? [])]   // 偏好来自统一配置（首选）
+-let dislike = [...(config().preferences?.dislike ?? [])]
++const cfg = config()
++let prefs = [...(cfg.preferences?.like ?? [])]   // 偏好来自统一配置（首选）
++const interestBinding = cfg.sharedMemory
++// The launcher scope includes the bound role epoch before the first fetch.
++const interestScope = interestBinding && captureWriteScope()
+ let seen = new Set()
+ try {
+   const text = fs.readFileSync(diary, 'utf8')
+@@ -122,7 +127,7 @@ for (const [kwIndex, kw] of searchKeywords.entries()) {
+       for (const it of (j?.data?.result ?? []).slice(0, Math.ceil(POOL / Math.max(1, searchKeywords.length)) + 4)) {
+         pool.push({
+           bv: it.bvid, t: String(it.title).replace(/<[^>]+>/g, ''), d: secs(it.duration),
+-          dm: Number(it.danmaku ?? 0), play: Number(it.play ?? 0), up: it.author, kw,
++          dm: Number(it.danmaku ?? 0), play: Number(it.play ?? 0), up: it.author, kw, category: it.typename,
+         })
+       }
+     } catch { /* 这个词没结果就跳过 */ }
+@@ -138,14 +143,14 @@ async function fetchPopular() {
+   const j = await (await fetch('https://api.bilibili.com/x/web-interface/popular?pn=1&ps=20', { headers: H })).json()
+   for (const it of (j?.data?.list ?? [])) {
+     pool.push({ bv: it.bvid, t: String(it.title ?? '').replace(/<[^>]+>/g, ''), d: Number(it.duration ?? 0),
+-      dm: Number(it.stat?.danmaku ?? 0), play: Number(it.stat?.view ?? 0), up: it.owner?.name ?? '', kw: '热门' })
++      dm: Number(it.stat?.danmaku ?? 0), play: Number(it.stat?.view ?? 0), up: it.owner?.name ?? '', kw: '热门', category: it.tname })
+   }
+ }
+ async function fetchRank() {
+   const j = await (await fetch('https://api.bilibili.com/x/web-interface/ranking/v2?rid=0&type=all', { headers: H })).json()
+   for (const it of (j?.data?.list ?? []).slice(0, 20)) {
+     pool.push({ bv: it.bvid, t: String(it.title ?? '').replace(/<[^>]+>/g, ''), d: Number(it.duration ?? 0),
+-      dm: Number(it.stat?.danmaku ?? 0), play: Number(it.stat?.view ?? 0), up: it.owner?.name ?? '', kw: '排行' })
++      dm: Number(it.stat?.danmaku ?? 0), play: Number(it.stat?.view ?? 0), up: it.owner?.name ?? '', kw: '排行', category: it.tname })
+   }
+ }
+ // 关注的人发了什么（2026-10-18 加）：真人才会"刷关注"——只搜关键词等于只刷"搜索"，不像人
+@@ -160,7 +165,7 @@ async function fetchFollowing() {
+     const p = dt.split(':').map(Number)
+     const secs = p.length === 2 ? p[0] * 60 + p[1] : p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : 0
+     pool.push({ bv: ar.bvid, t: String(ar.title ?? '').replace(/<[^>]+>/g, ''), d: secs,
+-      dm: 0, play: Number(ar.stat?.play ?? 0), up: a?.name ?? '', kw: '关注' })
++      dm: 0, play: Number(ar.stat?.play ?? 0), up: a?.name ?? '', kw: '关注', category: ar.tname })
+   }
+ }
+ try { if (SOURCE_HOT === 'popular' || SOURCE_HOT === 'all') await fetchPopular() } catch { console.error('（热门源取不到，跳过）') }
+@@ -283,6 +288,36 @@ for (const x of uniq) {
+   diversified.push(x)
+ }
+ 
++// Consult approved interests only for an existing unkeyed slot, after all
++// fetches and legacy ranking. The normal selection survives old SurfCore.
++const genericSlots = diversified.flatMap((item, index) => item._hits.length ? [] : [index])
++const firstGeneric = genericSlots[0]
++if (interestScope && firstGeneric < N && genericSlots.length > 1) {
++  try {
++    if (currentRoleKey() === interestScope) {
++      const api = await sharedApi()
++      if (api.biliFeedInterests && api.biliFeedPromotion && currentRoleKey() === interestScope) {
++        const start = api.boundCharacter(interestBinding)
++        const topics = api.biliFeedInterests(interestBinding, start)
++        const { preferences } = JSON.parse(fs.readFileSync(configPath, 'utf8'))
++        const dislike = preferences?.dislike ?? DEFAULTS.preferences.dislike
++        const disabled = Object.entries(preferences?.weights ?? {})
++          .filter(([,weight]) => weight === 0 || weight === '0').map(([label]) => label)
++        const blocked = [...dislike, ...disabled].map(label => String(label).trim().toLowerCase()).filter(Boolean)
++        const generic = uniq.filter(candidate => !candidate._hits.length).slice(0, api.BILI_FEED_INTEREST_WINDOW)
++        const promotion = api.biliFeedPromotion(generic, topics, (candidate, topic) =>
++          blocked.some(label => topic.includes(label) || candidate.t.toLowerCase().includes(label) ||
++            String(candidate.category ?? '').toLowerCase().includes(label)))
++        const promoted = promotion?.index
++        if (promoted > 0 && promoted < generic.length && currentRoleKey() === interestScope) {
++          generic.unshift(...generic.splice(promoted, 1))
++          genericSlots.forEach((slot, index) => { diversified[slot] = generic[index] })
++        }
++      }
++    }
++  } catch { /* Shared preferences are optional for standalone selection. */ }
++}
++
+ console.log(`偏好（来自日记）: ${prefs.join(' · ')}`)
+ console.log(`反馈回流: 被赞 ${likedEvents.length} 条 · 她收藏 ${favItems.length} 条 → 学会 ${learnedTokens.length} 个主题词`)
+ console.log(`已看过/已评论过（已排除）: ${seen.size} 个 BV`)
+diff --git a/tests/feed-interests.test.mjs b/tests/feed-interests.test.mjs
+new file mode 100644
+index 0000000..e3cf8b5
+--- /dev/null
++++ b/tests/feed-interests.test.mjs
+@@ -0,0 +1,102 @@
++import assert from 'node:assert/strict'
++import { execFileSync } from 'node:child_process'
++import fs from 'node:fs'
++import os from 'node:os'
++import path from 'node:path'
++import test from 'node:test'
++import { fileURLToPath, pathToFileURL } from 'node:url'
++
++test('feed changes one generic choice after fetching without using the role interest for searches', t => {
++  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-feed-interest-'))
++  t.after(() => fs.rmSync(scratch, { recursive:true, force:true }))
++  const cli = fileURLToPath(new URL('../tools/bili.mjs', import.meta.url))
++  const shared = process.env.SURFCORE_BILI_FEED_PROMOTION_MODULE
++  const documentary = 'BVFeedTst004'
++  const watched = 'BVFeedTst005'
++  const beyondWindow = 'BVFeedTst008'
++  const items = [
++    { bvid:'BVFeedTst001', title:'猫咪打盹', danmaku:500 },
++    { bvid:'BVFeedTst002', title:'自然笔记', danmaku:370 },
++    { bvid:'BVFeedTst003', title:'手工整理', danmaku:340 },
++    { bvid:'BVFeedTst006', title:'收纳笔记', danmaku:285 },
++    { bvid:'BVFeedTst007', title:'雨天随拍', danmaku:250 },
++    { bvid:documentary, title:'沿海岸线', danmaku:198, typename:'纪录片' },
++    { bvid:beyondWindow, title:'走动的画框', danmaku:197, typename:'动画' },
++    { bvid:watched, title:'看过的纪录片', danmaku:400, typename:'纪录片' },
++  ].map(item => ({ duration:'1:40', play:500, author:'合成作者', ...item }))
++
++  function run(name, { legacy=false, stale=false, disableWhileFetching=false, topics=['纪录片'], dislike=[], weights={} }={}) {
++    const dir = path.join(scratch, name)
++    const home = path.join(dir, '.dsh')
++    const configPath = path.join(home, 'bili-whale.config.json')
++    const apiPath = path.join(home, 'plugins', 'surfcore')
++    const current = path.join(home, 'surfcore', 'characters', 'current.json')
++    const trace = path.join(dir, 'trace.jsonl')
++    fs.mkdirSync(path.join(apiPath, 'lib'), { recursive:true })
++    fs.mkdirSync(path.dirname(current), { recursive:true })
++    fs.mkdirSync(path.join(dir, '.bili-ai'), { recursive:true })
++    fs.writeFileSync(path.join(dir, '.bili-ai', 'credentials.json'), '{}')
++    fs.writeFileSync(path.join(home, 'whale-diary.md'), '看过：' + watched)
++    fs.writeFileSync(current, JSON.stringify({ id:'fixture', epoch:2 }))
++    const settings = { sharedMemory:{ character:'fixture' }, preferences:{ like:['猫咪'], dislike, weights } }
++    fs.writeFileSync(configPath, JSON.stringify(settings))
++    fs.writeFileSync(path.join(apiPath, 'package.json'), '{"type":"module"}')
++    fs.writeFileSync(path.join(apiPath, 'lib', 'whale-memory.js'), legacy ? 'export function sharedView() { throw Error("unexpected prompt view") }' : `
++      import assert from 'node:assert/strict'
++      export function boundCharacter(binding) { return { id:binding.character, epoch:2 } }
++      export function biliFeedInterests(binding, start) {
++        assert.deepEqual(binding, { character:'fixture' })
++        assert.deepEqual(start, { id:'fixture', epoch:2 })
++        return ${JSON.stringify(topics)}
++      }
++      export function sharedView() { throw Error('unexpected prompt view') }
++      ${shared ? `export { BILI_FEED_INTEREST_WINDOW, biliFeedPromotion } from ${JSON.stringify(pathToFileURL(path.resolve(shared)).href)}` : `
++      export const BILI_FEED_INTEREST_WINDOW = 5
++      export function biliFeedPromotion(candidates, topics, blocked) {
++        assert.deepEqual(candidates.map(({bv}) => bv), ['BVFeedTst002','BVFeedTst003','BVFeedTst006','BVFeedTst007','BVFeedTst004'])
++        assert.equal(candidates[4].category, '纪录片')
++        return topics.includes('纪录片') && !blocked(candidates[4],'纪录片') ? { index:4, topic:'纪录片' } : null
++      }`}
++    `)
++    const transport = path.join(dir, 'mock-fetch.mjs')
++    fs.writeFileSync(transport, `
++      import fs from 'node:fs'
++      globalThis.fetch = async input => {
++        const url = new URL(input)
++        fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify([url.pathname, url.searchParams.get('keyword'), url.searchParams.get('order'), url.searchParams.get('page')]) + '\\n')
++        if (url.pathname.endsWith('/nav')) {
++          if (${stale}) fs.writeFileSync(${JSON.stringify(current)}, '{"id":"fixture","epoch":3}')
++          if (${disableWhileFetching}) fs.writeFileSync(${JSON.stringify(configPath)}, JSON.stringify(${JSON.stringify({
++            ...settings, preferences:{ ...settings.preferences, weights:{ 纪录片:0 } },
++          })}))
++          return Response.json({code:0,data:{wbi_img:{img_url:'https://fixture/'+ 'a'.repeat(32)+'.png',sub_url:'https://fixture/'+'b'.repeat(32)+'.png'}}})
++        }
++        if (url.pathname.endsWith('/search/type')) return Response.json({code:0,data:{result:${JSON.stringify(items)}}})
++        throw Error('Unhandled offline feed route')
++      }
++    `)
++    const env = {...process.env, USERPROFILE:dir, HOME:dir, DSH_HOME:home, DSH_NODE:process.execPath,
++      BILI_WHALE_CONFIG:configPath, BILI_TRAFFIC_TEST:'1',
++      NODE_OPTIONS:[process.env.NODE_OPTIONS, '--import=' + pathToFileURL(transport).href].filter(Boolean).join(' ')}
++    delete env.DSH_SESSION_ID
++    delete env.BILI_WHALE_WRITE_SCOPE
++    const result = execFileSync(process.execPath, [cli,'feed','--source','search','--n','3'], { env, encoding:'utf8' })
++    const picks = result.split(/\r?\n/).filter(line => /^\s*\d+\. BV/.test(line)).map(line => line.match(/BV[0-9A-Za-z]{10}/)[0])
++    const requests = fs.readFileSync(trace,'utf8').trim().split('\n').map(line => JSON.parse(line))
++    assert.deepEqual(requests, [
++      ['/x/web-interface/nav',null,null,null],
++      ['/x/web-interface/wbi/search/type','猫咪','click','1'],
++    ])
++    return picks
++  }
++
++  const legacy = run('legacy', { legacy:true })
++  assert.deepEqual(legacy, ['BVFeedTst001','BVFeedTst002','BVFeedTst003'])
++  assert.deepEqual(run('approved'), ['BVFeedTst001',documentary,'BVFeedTst002'])
++  assert.deepEqual(run('withdrawn', { topics:[] }), legacy)
++  assert.deepEqual(run('beyond-window', { topics:['动画'] }), legacy)
++  assert.deepEqual(run('disliked', { dislike:['纪录片'] }), legacy)
++  assert.deepEqual(run('disabled', { weights:{ 纪录片:0 } }), legacy)
++  assert.deepEqual(run('disabled-during-fetch', { disableWhileFetching:true }), legacy)
++  assert.deepEqual(run('changed-epoch', { stale:true }), legacy)
++})

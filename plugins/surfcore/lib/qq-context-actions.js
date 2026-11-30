@@ -1,3 +1,4 @@
+import { QQ_CONTEXT_LIMITS } from '../../../src/context-broker.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
@@ -5,6 +6,7 @@ import {createHash, randomUUID} from 'node:crypto';
 const publicReads=new Set(['web_fetch','web_search','bilibili_video','bilibili_search']);
 const core=new Set(['qq_send_message','qq_reply','qq_send_sticker','qq_send_voice','qq_get_unread_messages',
   'qq_get_recent_messages','qq_get_message_detail','qq_mark_read','qq_close_conversation','qq_set_wake_config','qq_recall','qq_slang_query']);
+const systemCore=new Set([...core,'qq_send_private_message','qq_send_group_message','qq_bridge_send','qq_wait_for_messages','qq_end_turn']);
 const short=name=>name.split('__').at(-1);
 export const READ='surfcore_read_receipt', LOAD='surfcore_load_tools';
 const day=24*60*60*1000;
@@ -40,6 +42,28 @@ function saveReceipt(archive,receipt) {
     fs.writeFileSync(tmp,JSON.stringify(receipt),{mode:0o600,flag:'wx'});
     fs.renameSync(tmp,dest);
   } catch { try { fs.unlinkSync(tmp); } catch {} }
+}
+
+function prepareToolMenu(tools, visible) {
+  const adaptive=tools.length>QQ_CONTEXT_LIMITS.menuThreshold && !tools.some(t=>t.name===LOAD || t.name===READ) &&
+    visible.size>0 && visible.size<tools.length;
+  return {
+    menu: () => adaptive ? tools.filter(t=>visible.has(t.name)) : tools,
+    catalog: () => adaptive ? tools.filter(t=>!visible.has(t.name)).map(t=>t.name) : [],
+    load(args) {
+      const names=Array.isArray(args.names) ? args.names.slice(0,QQ_CONTEXT_LIMITS.loadTools) : [];
+      const found=tools.filter(t=>names.includes(t.name));
+      for (const t of found) visible.add(t.name);
+      return {loaded:found.map(t=>t.name),unknown:names.filter(n=>!found.some(t=>t.name===n))};
+    },
+  };
+}
+
+// The system job may need its durable history to finish a reminder or reconcile
+// a former action. Defer only tool definitions, without changing its messages.
+export function prepareQqSystemToolMenu(tools, names) {
+  const visible=new Set(tools.filter(t=>systemCore.has(short(t.name)) || names.has(t.name) || names.has(short(t.name))).map(t=>t.name));
+  return prepareToolMenu(tools,visible);
 }
 
 // Inspect the already masked model view. DSH's original messages and attachments stay intact.
@@ -84,17 +108,12 @@ export function prepareQqContext(messages,tools,archive,{skipVisible=false}={}) 
   try { query=JSON.parse(packet?.[1]).messages.map(m=>m.plain || m.text || '').join(' '); } catch {}
   const search=/网页|网站|搜索|检索|来源|出处|链接|https?:|B站|哔哩/u.test(query) || [...used].some(n=>publicReads.has(short(n)));
   const visible=new Set(tools.filter(t=>core.has(short(t.name)) || used.has(t.name) || (search && publicReads.has(short(t.name)))).map(t=>t.name));
-  const adaptive=tools.length>24 && !tools.some(t=>t.name===LOAD || t.name===READ) && visible.size>0;
+  const {menu,catalog,load}=prepareToolMenu(tools,visible);
   let feedback;
-  function menu() { return adaptive ? tools.filter(t=>visible.has(t.name)) : tools; }
-  function catalog() { return adaptive ? tools.filter(t=>!visible.has(t.name)).map(t=>t.name) : []; }
   function ids() { return [...new Set([...receipts.keys(),...saved.map(x=>x.id)])].filter(id=>!skipVisible || !inFull.has(id)); }
   function inspect(action,args) {
     if (action===LOAD) {
-      const names=Array.isArray(args.names)?args.names.slice(0,12):[];
-      const found=tools.filter(t=>names.includes(t.name));
-      for (const t of found) visible.add(t.name);
-      feedback={loaded:found.map(t=>t.name),unknown:names.filter(n=>!found.some(t=>t.name===n))};
+      feedback=load(args);
       return;
     }
     let r=receipts.get(args.id);
@@ -109,7 +128,7 @@ export function prepareQqContext(messages,tools,archive,{skipVisible=false}={}) 
       if (match<0) {feedback={id:r.id,error:'原文中没有找到该字串',length:r.text.length};return;}
       start=Math.max(start,match-200);
     }
-    const size=Math.max(256,Math.min(6000,Number.isSafeInteger(args.limit)?args.limit:3000));
+    const size=Math.max(256,Math.min(QQ_CONTEXT_LIMITS.receiptChars,Number.isSafeInteger(args.limit)?args.limit:3000));
     feedback={id:r.id,tool:r.name,offset:start,length:r.text.length,text:r.text.slice(start,start+size)};
   }
   return {messages:view,pending,recovering,menu,catalog,ids,inspect,get feedback(){return feedback;}};

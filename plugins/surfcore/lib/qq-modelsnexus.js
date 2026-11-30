@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { beginQqProviderAttempt } from './qq-provider-attempt.js';
 
 export const MODELSNEXUS_ENGINE = 'modelsnexus';
 export const MODELSNEXUS_PROVIDER = 'surfcore-modelsnexus';
@@ -39,13 +40,16 @@ async function readWindowsKey(name) {
   return value;
 }
 
-export async function resolveModelsNexusKey(family,{env=process.env,platform=process.platform,readUserKey=readWindowsKey}={}) {
-  if (!Object.hasOwn(families,family)) return '';
-  const name = families[family];
+export async function resolveModelEnvironmentKey(name,{env=process.env,platform=process.platform,readUserKey=readWindowsKey}={}) {
+  if (!/^[A-Z][A-Z0-9_]*$/.test(name)) return '';
   const inherited = env[name]?.trim();
   if (inherited) return inherited;
   if (platform !== 'win32') return '';
   try { return (await readUserKey(name))?.trim() || ''; } catch { return ''; }
+}
+
+export function resolveModelsNexusKey(family,options) {
+  return Object.hasOwn(families,family) ? resolveModelEnvironmentKey(families[family],options) : Promise.resolve('');
 }
 
 export async function discoverModelsNexusModels({fetchImpl=fetch,readKey=resolveModelsNexusKey,force=false}={}) {
@@ -81,14 +85,33 @@ export async function discoverModelsNexusModels({fetchImpl=fetch,readKey=resolve
 
 const safeTokens = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
 
-export async function modelsNexusTurn({model,system,input,schema,signal,purpose,maxTokens},
+export function parseQqAction(text,schema,provider) {
+  const json = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text)?.[1] ?? text;
+  let action;
+  try { action = JSON.parse(json); } catch { throw new Error(`${provider} 未返回动作 JSON`); }
+  if (!action || typeof action !== 'object' || Array.isArray(action) ||
+      Object.keys(action).length !== schema.required.length ||
+      !schema.required.every(k=>typeof action[k]==='string') || !schema.properties.action.enum.includes(action.action)) {
+    throw new Error(`${provider} 动作校验失败`);
+  }
+  return action;
+}
+
+export async function modelsNexusTurn({model,system,input,inputForSubmit,schema,signal,purpose,maxTokens,onAttempt},
   {fetchImpl=fetch,readKey=resolveModelsNexusKey,timeoutMs=120000}={}) {
   const details = requireModelsNexusModel(model);
   signal?.throwIfAborted();
   const compaction = purpose === 'compaction';
   const max_tokens = compaction && Number.isSafeInteger(maxTokens) && maxTokens>0 ? Math.min(maxTokens,outputLimit) : outputLimit;
   const instructions = compaction ? system : system+'\n只输出一个 JSON 对象。字段与动作必须符合此 JSON Schema：\n'+JSON.stringify(schema);
-  const content = input.map(block=>{
+  const readyKey = async () => {
+    const key = (await readKey(details.family))?.trim();
+    if (!key) throw new Error(`缺少 ${families[details.family]}；未向 ModelsNexus 发送请求`);
+    signal?.throwIfAborted();
+    return key;
+  };
+  const freshKey = inputForSubmit ? await readyKey() : undefined;
+  const content = (inputForSubmit?.() ?? input).map(block=>{
     if (block.type === 'text') return {type:'text',text:block.text};
     if (block.type === 'image') return {type:'image_url',image_url:{url:block.url}};
     throw new Error('ModelsNexus 输入类型无效');
@@ -98,44 +121,52 @@ export async function modelsNexusTurn({model,system,input,schema,signal,purpose,
   if (compaction && weight+max_tokens>details.contextWindow) {
     throw new Error('ModelsNexus 压缩输入超出保守上下文预算；未提交，历史保持不变');
   }
-  const key = (await readKey(details.family))?.trim();
-  if (!key) throw new Error(`缺少 ${families[details.family]}；未向 ModelsNexus 发送请求`);
-  signal?.throwIfAborted();
+  const key = freshKey ?? await readyKey();
   const timeout = AbortSignal.timeout(timeoutMs);
   const stop = signal ? AbortSignal.any([signal,timeout]) : timeout;
   const body = {model,max_tokens,messages:[{role:'system',content:instructions},{role:'user',
     content:content.every(c=>c.type==='text') ? content.map(c=>c.text).join('\n') : content}]};
+  const serialized = JSON.stringify(body);
+  const finish = beginQqProviderAttempt(onAttempt,MODELSNEXUS_PROVIDER,model);
   let response, data;
+  let status = 'transport_error';
   try {
-    response = await fetchImpl(`${MODELSNEXUS_URL}/v1/chat/completions`,{method:'POST',redirect:'error',signal:stop,
-      headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body)});
-    if (response.ok) data = await response.json();
-  } catch {
-    if (signal?.aborted) throw new Error('ModelsNexus 请求已停止');
-    if (timeout.aborted) throw new Error('ModelsNexus 请求超时');
-    throw new Error(response ? 'ModelsNexus 响应无效' : 'ModelsNexus 连接失败');
-  }
-  if (!response.ok) throw new Error(`ModelsNexus 请求失败 (HTTP ${Number(response.status)})`);
-  const choice = data?.choices?.[0];
-  if (choice?.finish_reason !== 'stop' || choice.message?.refusal || typeof choice.message?.content !== 'string') {
-    throw new Error('ModelsNexus 未正常完成生成');
-  }
-  let output = choice.message.content.trim();
-  if (compaction) {
-    if (!output) throw new Error('ModelsNexus 未返回非空文本摘要；历史保持不变');
-  } else {
-    const json = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(output)?.[1] ?? output;
-    try { output = JSON.parse(json); } catch { throw new Error('ModelsNexus 未返回动作 JSON'); }
-    if (!output || typeof output !== 'object' || Array.isArray(output) ||
-        Object.keys(output).length !== schema.required.length ||
-        !schema.required.every(k=>typeof output[k]==='string') || !schema.properties.action.enum.includes(output.action)) {
-      throw new Error('ModelsNexus 动作校验失败');
+    try {
+      response = await fetchImpl(`${MODELSNEXUS_URL}/v1/chat/completions`,{method:'POST',redirect:'error',signal:stop,
+        headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:serialized});
+      status = response.ok ? 'invalid_response' : 'http_error';
+      if (response.ok) data = await response.json();
+    } catch {
+      if (signal?.aborted) { status = 'aborted'; throw new Error('ModelsNexus 请求已停止'); }
+      if (timeout.aborted) { status = 'timeout'; throw new Error('ModelsNexus 请求超时'); }
+      throw new Error(response ? 'ModelsNexus 响应无效' : 'ModelsNexus 连接失败');
     }
+    if (!response.ok) throw new Error(`ModelsNexus 请求失败 (HTTP ${Number(response.status)})`);
+    const choice = data?.choices?.[0];
+    if (choice?.finish_reason !== 'stop' || choice.message?.refusal || typeof choice.message?.content !== 'string') {
+      if (choice?.finish_reason === 'content_filter' || choice?.message?.refusal) status = 'blocked';
+      throw new Error('ModelsNexus 未正常完成生成');
+    }
+    let output = choice.message.content.trim();
+    if (compaction) {
+      if (!output) throw new Error('ModelsNexus 未返回非空文本摘要；历史保持不变');
+    } else {
+      output = parseQqAction(output,schema,'ModelsNexus');
+    }
+    const u = data.usage;
+    const usage = u ? {inputTokens:safeTokens(u.prompt_tokens),outputTokens:safeTokens(u.completion_tokens),
+      cachedInputTokens:safeTokens(u.prompt_tokens_details?.cached_tokens),
+      cacheWriteInputTokens:safeTokens(u.prompt_tokens_details?.cache_write_tokens),
+      reasoningOutputTokens:safeTokens(u.completion_tokens_details?.reasoning_tokens)} : undefined;
+    status = 'success';
+    return {output,usage};
+  } finally {
+    const u = data?.usage;
+    finish({status,httpStatus:response?.status,reportedModel:data?.model,usage:{
+      inputTokens:u?.prompt_tokens,outputTokens:u?.completion_tokens,totalTokens:u?.total_tokens,
+      cachedInputTokens:u?.prompt_tokens_details?.cached_tokens,
+      cacheWriteInputTokens:u?.prompt_tokens_details?.cache_write_tokens,
+      reasoningOutputTokens:u?.completion_tokens_details?.reasoning_tokens,
+    }});
   }
-  const u = data.usage;
-  const usage = u ? {inputTokens:safeTokens(u.prompt_tokens),outputTokens:safeTokens(u.completion_tokens),
-    cachedInputTokens:safeTokens(u.prompt_tokens_details?.cached_tokens),
-    cacheWriteInputTokens:safeTokens(u.prompt_tokens_details?.cache_write_tokens),
-    reasoningOutputTokens:safeTokens(u.completion_tokens_details?.reasoning_tokens)} : undefined;
-  return {output,usage};
 }

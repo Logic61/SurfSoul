@@ -2352,7 +2352,7 @@ button:active:not(:disabled) {
       <div id="v2MemoryOutput" class="tool-log-table">（空）</div>
 
       </div></details>
-<details class="settings-group"><summary>自我记录（selfNote：她自己写的「我最近变成什么样」，换新会话第一轮读一次）</summary><div class="settings-content">
+<details class="settings-group"><summary>自我记录（selfNote 历史档案）</summary><div class="settings-content">
       <div class="row">
         <input type="text" id="v2SelfNoteText" placeholder="一句关于她自己的观察（≤200 字；不用写日记）" style="flex:1">
         <button id="v2SelfNoteAdd" class="small">添加</button>
@@ -2361,8 +2361,7 @@ button:active:not(:disabled) {
         <span class="meta" id="v2SelfNoteMsg"></span>
       </div>
       <div class="meta" style="margin-bottom:6px">
-        按<b>角色</b>共享（不按会话）、上限 40 条、同一句重复只刷新时间。只在换新 DSH 会话的第一轮注入一次，
-        平时唤醒不带（不会每轮背人设）。文件：<code>memory/self-notes.json</code>
+        按角色保存，仅供控制台查看。最多保存 40 条，重复提交会更新时间。需要改变角色表达时，请在主人私聊中提交 <code>/growth</code> 提案。
       </div>
       <div id="v2SelfNoteOutput" class="tool-log-table">（空）</div>
 
@@ -2717,7 +2716,7 @@ button:active:not(:disabled) {
       </div>
       <div class="row usage-controls">
         <button id="usageRefresh" class="small">刷新</button>
-        <button id="usageClear" class="small danger">清空账本</button>
+        <button id="usageClear" class="small danger">清空 QQ 用量明细</button>
         <span class="meta" id="usageMsg">读取中…</span>
       </div>
       <h3 class="usage-h3">消耗走势</h3>
@@ -2877,7 +2876,12 @@ function renderSnowlumaHealth(sl) {
 async function refresh() {
   try {
     const s = await api('/api/status');
-    document.querySelectorAll('#modeRow button').forEach(b => (b.classList.toggle('active', b.dataset.mode === s.mode), b.setAttribute('aria-pressed', String(b.dataset.mode === s.mode))));
+    document.querySelectorAll('#modeRow button').forEach(b => {
+      b.classList.toggle('active', b.dataset.mode === s.mode);
+      b.setAttribute('aria-pressed', String(b.dataset.mode === s.mode));
+      b.disabled = Array.isArray(s.availableModes) && !s.availableModes.includes(b.dataset.mode);
+      b.hidden = b.disabled && b.dataset.mode !== s.mode;
+    });
     document.getElementById('roleText').textContent = s.role || '无';
     document.getElementById('roleModeText').textContent = s.roleMode === 'silent' ? '静默' : '正常';
     const modeLabel = s.mode === 'reserved' ? '一代仿真模式' : s.mode === 'reserved2' ? '二代仿真模式' : s.mode === 'closed-agent' ? '封闭 Agent' : '聊天模式';
@@ -5435,7 +5439,7 @@ document.getElementById('usageKeySelect').addEventListener('change', (ev) => {
   refreshUsageTurns();
 });
 document.getElementById('usageClear').addEventListener('click', async () => {
-  if (!confirm('确定清空 token 用量账本？累计花费与逐轮明细都会被删除，且不可恢复（下一次同步会从 DSH 重新拉取会话累计值）。')) return;
+  if (!confirm('确定清空 QQ 诊断账本的累计值和逐轮明细？DSH 可重新同步会话累计值。每日额度独立使用实际计费回执。')) return;
   const msg = document.getElementById('usageMsg');
   try {
     const r = await api('/api/tokens/reset', 'POST', {});

@@ -147,7 +147,7 @@ try {
     pkg?.dsh?.client?.platform === 'web' && Array.isArray(pkg?.dsh?.client?.inject), JSON.stringify(pkg?.dsh?.client));
   assert('files whitelist includes runtime dirs',
     Array.isArray(pkg?.files) && ['src', 'plugins', 'dsh', 'scripts'].every((dir) => pkg.files.includes(dir)));
-  const explicitExports = ['.', './client', './qq-mode', './qq-tool-restrict.mjs', './qq-owner-approval.mjs', './icon', './package.json'];
+  const explicitExports = ['.', './client', './qq-mode', './qq-tool-restrict.mjs', './qq-owner-approval.mjs', './bili-native-compaction', './whale-memory', './icon', './package.json'];
   const exportChecks = explicitExports.map((subpath) => ({ subpath, ok: targetExists(pkgDir, exportsTargetFor(pkg?.exports, subpath)) }));
   assert('exports explicit subpaths point at existing files', exportChecks.every((item) => item.ok),
     exportChecks.filter((item) => !item.ok).map((item) => item.subpath).join(',') || `${explicitExports.length} subpaths`);
@@ -219,7 +219,7 @@ try {
 
   // 6) ESM exports resolution from inside the fake profile
   const specs = ['surfcore', 'surfcore/client', 'surfcore/qq-mode', 'surfcore/qq-tool-restrict.mjs',
-    'surfcore/qq-owner-approval.mjs', 'surfcore/locale/zh.json', 'surfcore/icon', 'surfcore/package.json'];
+    'surfcore/qq-owner-approval.mjs', 'surfcore/bili-native-compaction', 'surfcore/whale-memory', 'surfcore/locale/zh.json', 'surfcore/icon', 'surfcore/package.json'];
   const probeFile = path.join(profileDir, '__resolve_probe.mjs');
   fs.writeFileSync(probeFile, `
 import fs from 'node:fs';

@@ -13,8 +13,10 @@
  * 插件会重写这个文件（每 2 分钟一次），桌宠重连时会重新读。
  */
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { studyReply, cloudSpeech, deepSeekVoiceId } from './study-model.js';
 import { createStudyAudio } from './study-audio.js';
+import { studyGrowthAllowed, studyGrowthRefs } from './study-growth.js';
 import { transcribe, fastVoiceReply } from './voice-input.js';
 import { screenDetailVisible } from './screen-watch-core.js';
 import path from 'node:path';
@@ -39,8 +41,10 @@ export function createPetApiService({ chat, purpose, petService, screen = null, 
   const hostFile = path.join(root, 'host.json');
   let lastHostWrite = 0;
   let studyRequest = null;
+  let studyConversation = null;
+  const activeStudies = new Set();
   const speechPrefix = '/study/audio/';
-  const studyAudio = createStudyAudio({ chat, keyFor: ref => screen.resolveApiKey(ref),
+  const studyAudio = createStudyAudio({ chat,
     audioUrlFor, prefix: API_PREFIX + speechPrefix, token });
 
   function token() {
@@ -89,6 +93,12 @@ export function createPetApiService({ chat, purpose, petService, screen = null, 
     return false;
   }
 
+  function rejectChangedRole(res, role) {
+    if (chat.isRoleCurrent(role)) return false;
+    json(res, 409, { ok: false, code: 'role-changed', error: '角色已切换，本次结果已作废' });
+    return true;
+  }
+
   function statusForPet() {
     const base = petService?.status ? petService.status() : {};
     const chatStatus = chat.status();
@@ -101,6 +111,7 @@ export function createPetApiService({ chat, purpose, petService, screen = null, 
       presence: chatStatus.presence,
       voice: chatStatus.voice,
       llm: chatStatus.llm,
+      study: { busy: activeStudies.size > 0, audioBusy: studyAudio.isBusy() },
       focus: chatStatus.focus,
       purpose: {
         carrier: purpose?.config?.().carrier ?? 'qq',
@@ -162,7 +173,9 @@ export function createPetApiService({ chat, purpose, petService, screen = null, 
     if (req.method === 'POST' && suffix === '/purpose/screen/look') {
       if (!screen?.enabled()) { json(res, 403, { ok: false, error: '看屏幕未开启' }); return; }
       try {
+        const role = chat.roleInfo();
         const result = await screen.look({ reason: 'qq-private' });
+        if (rejectChangedRole(res, role)) return;
         const verdict = result?.verdict;
         if (!result?.ok || !verdict?.ok || !screen.enabled()) {
           json(res, 503, { ok: false, error: '这次没看清' }); return;
@@ -181,11 +194,16 @@ export function createPetApiService({ chat, purpose, petService, screen = null, 
       }
       let body = {};
       try { body = JSON.parse((await readBody(req, PET_BODY_LIMIT)) || '{}'); } catch {}
+      const role = chat.roleInfo();
       try {
         const decision = await screen.decide({
           ownerName: String(body?.ownerName ?? '').slice(0, 40),
           reason: String(body?.reason ?? 'bridge-gate').slice(0, 40),
         });
+        if (!chat.isRoleCurrent(role)) {
+          json(res, 200, { ok: true, allow: false, reason: 'role-changed' });
+          return;
+        }
         json(res, 200, {
           ok: true,
           allow: decision?.allow === true,
@@ -222,9 +240,10 @@ export function createPetApiService({ chat, purpose, petService, screen = null, 
     }
     if (req.method === 'GET' && suffix.startsWith('/chat/audio/')) {
       const id = suffix.slice('/chat/audio/'.length);
+      const role = chat.roleInfo();
       const message = chat.cloudVoiceMessage(id);
       if (!message) { res.writeHead(404); res.end(); return; }
-      await studyAudio.serveChat(id, message, res);
+      await studyAudio.serveChat(id, message, res, role);
       return;
     }
     if (req.method === 'POST' && suffix === '/voice/transcribe') {
@@ -246,39 +265,81 @@ export function createPetApiService({ chat, purpose, petService, screen = null, 
       res.once('close', cancel);
       try {
         const body = JSON.parse(await readBody(req, 1024 * 1024));
+        const role = chat.roleInfo();
+        // The installed client sends an empty recent field at the start of each screen share.
+        // It may reset context. Its text cannot supply history or identify the role.
+        const keep = typeof body.turnId === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(body.turnId);
+        const source = keep && typeof body.id === 'string' ? body.id.slice(0, 200) : '';
+        const continueStudy = source && studyConversation?.source === source
+          && chat.isRoleCurrent(studyConversation.role, role) && typeof body.recent === 'string' && body.recent.length > 0;
+        const conversation = continueStudy ? studyConversation : (keep ? {
+          id: randomUUID(), role: { id: role.id, epoch: role.epoch }, source,
+        } : null);
         if (studyRequest) {
-          if (body.question && !studyRequest.question) studyRequest.controller.abort();
+          if (studyRequest.controller.signal.aborted || !chat.isRoleCurrent(studyRequest.role)
+              || (source && studyRequest.conversation !== conversation) || (body.question && !studyRequest.question)) studyRequest.controller.abort();
           else { json(res, 409, { ok: false, error: '上一帧还在处理' }); return; }
         }
-        studyRequest = { controller, question: Boolean(body.question) };
-        const role = chat.roleInfo();
+        if (source) studyConversation = conversation;
+        const request = { controller, question: Boolean(body.question), role, conversation };
+        studyRequest = request;
+        activeStudies.add(controller);
         // Legacy callers and diagnostic probes may request a verdict without opening a chat.
-        const keep = typeof body.turnId === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(body.turnId);
         const userMessage = keep && body.question ? chat.recordStudyMessage(role, body.turnId, 'user',
-          String(body.question).slice(0, 2000), body.inputModality === 'voice' ? 'voice' : 'text') : null;
-        const result = await studyReply(body, { role, keyFor: screen.resolveApiKey,
+          String(body.question).slice(0, 2000), body.inputModality === 'voice' ? 'voice' : 'text', conversation.id) : null;
+        const assertStudyCurrent = (current) => {
+          if (!chat.isRoleCurrent(role, current)) throw Object.assign(new Error('角色已切换，本次结果已作废'), { code: 'role-changed' });
+          controller.signal.throwIfAborted();
+          if (studyRequest !== request) throw Object.assign(new Error('已切换到新伴学请求'), { code: 'study-changed' });
+        };
+        const readRoleForSubmit = () => {
+          const current = chat.roleInfo();
+          assertStudyCurrent(current);
+          return current;
+        };
+        const readRecentForSubmit = (current, growth) => keep ? chat.studyContext(current, conversation.id, body.turnId, growth) : '';
+        const result = await studyReply(body, { role, readRoleForSubmit, readRecentForSubmit, keyFor: screen.resolveApiKey,
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(body.provider === 'deepseek' ? 95000 : 200000)]) });
         chat.recordUsage(result.usage, result.model);
-        controller.signal.throwIfAborted();
+        const growthRefs = result.text ? result.growthRefs : [];
+        const growthStillAllowed = current => studyGrowthAllowed(growthRefs, studyGrowthRefs(current.growth));
+        const assertResultCurrent = () => {
+          if (!growthRefs.length) { assertStudyCurrent(); return; }
+          if (!growthStillAllowed(readRoleForSubmit())) {
+            throw Object.assign(new Error('伴学答复所用规则已变化，本次结果已作废'), { code:'study-growth-changed' });
+          }
+        };
+        const maySpeak = growthRefs.length ? () => {
+          const current = chat.roleInfo();
+          return chat.isRoleCurrent(role, current) && growthStillAllowed(current);
+        } : undefined;
+        assertResultCurrent();
         let audio, voiceError;
         if (result.text && body.progressiveAudio === true && ['pet','deepseek'].includes(body.voice)) {
-          audio = studyAudio.issue(result.text, body.voice, body.voiceId);
+          audio = studyAudio.issue(result.text, body.voice, body.voiceId, role, maySpeak);
         } else if (result.text && body.voice === 'deepseek') {
-          try { audio = await cloudSpeech(result.text, screen.resolveApiKey, AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]), body.voiceId); }
+          try { audio = await cloudSpeech(result.text, AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]),
+            body.voiceId, { canSubmit:maySpeak }); }
           catch (error) { voiceError = String(error.message); }
         } else if (result.text && body.voice === 'pet') {
-          const spoken = await chat.synthesize(result.text);
+          const deliveryBlock = maySpeak ? () => maySpeak() ? '' : 'study-growth-changed' : undefined;
+          const spoken = await chat.synthesize(result.text, deliveryBlock);
           if (spoken.ok) audio = { url: audioUrlFor(spoken.key), durationMs: spoken.durationMs };
           else voiceError = spoken.error;
         }
-        controller.signal.throwIfAborted();
+        assertResultCurrent();
         const reply = keep && result.text ? chat.recordStudyMessage(role, body.turnId, 'assistant',
-          result.text, audio ? 'voice' : 'text') : null;
+          result.text, audio ? 'voice' : 'text', conversation.id, growthRefs) : null;
         json(res, 200, { ok: true, text: result.text, audio, voiceError, userMessage, reply });
       } catch (error) {
-        if (!res.destroyed) json(res, controller.signal.aborted ? 409 : 400, { ok: false, error: controller.signal.aborted ? '已切换到新问题' : String(error.message).slice(0, 200) });
+        if (!res.destroyed) {
+          if (error.code === 'role-changed' || error.code === 'study-growth-changed') json(res, 409, { ok: false, code: error.code, error: error.message });
+          else if (error.code === 'study-changed' || controller.signal.aborted) json(res, 409, { ok: false, code: 'study-changed', error: '已切换到新伴学请求' });
+          else json(res, 400, { ok: false, error: String(error.message).slice(0, 200) });
+        }
       } finally {
         res.off('close', cancel);
+        activeStudies.delete(controller);
         if (studyRequest?.controller === controller) studyRequest = null;
       }
       return;
@@ -287,10 +348,12 @@ export function createPetApiService({ chat, purpose, petService, screen = null, 
       let body = {};
       try { body = JSON.parse((await readBody(req, PET_BODY_LIMIT)) || '{}'); } catch { json(res, 400, { ok: false, error: '请求体不是合法 JSON' }); return; }
       const fast = body.voiceModel === 'deepseek';
-      const result = await chat.chat({ text: body.text, modality: body.modality, inputModality: body.inputModality, allowScreenLook: body.allowScreenLook !== false, voiceProvider: body.voiceProvider,
+      const role = chat.roleInfo();
+      const result = await chat.chat({ role, text: body.text, modality: body.modality, inputModality: body.inputModality, allowScreenLook: body.allowScreenLook !== false, voiceProvider: body.voiceProvider,
         voiceId: deepSeekVoiceId(body.voiceId),
         voiceComplete: fast ? args => fastVoiceReply(args, screen.resolveApiKey, AbortSignal.timeout(35000)) : undefined });
-      json(res, result.ok ? 200 : 400, result);
+      if (result.ok && rejectChangedRole(res, role)) return;
+      json(res, result.ok ? 200 : result.code === 'role-changed' ? 409 : 400, result);
       return;
     }
     if (req.method === 'POST' && suffix === '/focus') {
@@ -304,7 +367,9 @@ export function createPetApiService({ chat, purpose, petService, screen = null, 
       // 设置页/排障用：让桌宠那边也弹一次气泡（结果通过事件推给所有连着的主进程）。
       let body = {};
       try { body = JSON.parse((await readBody(req, PET_BODY_LIMIT)) || '{}'); } catch {}
-      const result = await chat.chat({ text: body.text || '在吗', modality: body.modality === 'voice' ? 'voice' : 'text' });
+      const role = chat.roleInfo();
+      const result = await chat.chat({ role, text: body.text || '在吗', modality: body.modality === 'voice' ? 'voice' : 'text' });
+      if (result.ok && rejectChangedRole(res, role)) return;
       if (result.ok && result.reply) {
         chat.emit({
           type: 'reply',
@@ -312,9 +377,9 @@ export function createPetApiService({ chat, purpose, petService, screen = null, 
           modality: result.reply.modality,
           audioKey: result.reply.audio?.key || '',
           messageId: result.reply.id,
-        });
+        }, role);
       }
-      json(res, result.ok ? 200 : 400, result);
+      json(res, result.ok ? 200 : result.code === 'role-changed' ? 409 : 400, result);
       return;
     }
     if (req.method === 'GET' && suffix === '/events') {
@@ -324,6 +389,7 @@ export function createPetApiService({ chat, purpose, petService, screen = null, 
       const client = String(url.searchParams.get('client') || 'pet').slice(0, 40);
       const result = await chat.poll({
         since: Number.isFinite(since) ? since : null,
+        priorBootId: url.searchParams.get('bootId'),
         waitMs: Number.isFinite(wait) ? wait : 0,
         clientId: client,
       });

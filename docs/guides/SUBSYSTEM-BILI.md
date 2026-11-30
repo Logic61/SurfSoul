@@ -21,10 +21,7 @@
 - **谁在活动**：一个 **B站 账号**（cookie 落在 `bili/credentials.json`），人格来自与 QQ **同一张**人设卡；
   她在 B站 的身份由 `bili.config.json` 的 `self` 段（`mid` / `name`）声明（`tools/lib/config.mjs:22-60` 的默认值里 **没有** `self`，
   它由扫码登录写回，见 `lib/bili-qr-login.mjs:244-263`）。
-- **谁在驱动**：插件宿主里常驻的**生物钟调度器**（`lib/scheduler.js`），每 60 秒一个 tick（`lib/scheduler.js:181`），
-  到点用 `ctx.sessionController.prompt({ sessionId, mode:'queue' })` 往**她自己那条固定 DSH 会话**里塞一个回合
-  （`lib/scheduler.js:483`、`:660-668`）；会话 id 形如 `bili-whale` / `bili-whale-<角色id>`（`lib/index.js:259-260`）。
-  跨天保留上下文，不是每天开新会话（`lib/scheduler.js:14-16`）。
+- **谁在驱动**：插件宿主里的生物钟调度器到点用 `ctx.sessionController.prompt({ sessionId, mode:'queue' })` 投递。内置会话 `bili-whale-workspace-<键>` 随角色代次变化，同一代次跨天复用。账号写入前核对发起角色，平台已经接受的动作归原角色。独立 bili-whale 有自己的调度器和会话。 [专用会话](../../plugins/surfcore/lib/bili-session-workspace.js) · [写入边界](../../plugins/surfcore/tools/lib/write-role.mjs)
 - **和 QQ 的关系**：**同一个人，两个世界**（`ARCHITECTURE.md:111-116`）。
   QQ 侧由桥接进程驱动，B站 侧由插件调度器驱动；两边共享**人格卡 / 衰减记忆卡 / 身份对齐表**，
   但 **B站 侧绝不出现 QQ 号与群号**（`lib/scheduler.js:54-69`、`:93-95`）。
@@ -210,14 +207,50 @@
 
 ### 2.7 评论区倾听（`listenTick`）
 
-`lib/scheduler.js:788-858`：
+[调度入口](../../plugins/surfcore/lib/scheduler.js)与[收件箱进度](../../plugins/surfcore/lib/bili-comment-inbox.js)共管这条链路。
 
-- 开关：`listen.comment !== false`；间隔 `max(60, commentIntervalSec ?? 300)`；`listen.allDay` 关掉时**只在作息窗口内听**（`:794-800`、`:696-706`）。
-- 数据源：`/x/msgfeed/reply` +（`listen.scope !== 'reply'` 时）`/x/msgfeed/at`（`:807-810`）。
-- **首次只建基线**：`whale-listen.json` 没有 `lastSeen` 时写入"现在"，不倒历史（`:812`）。
-- 有新消息 → prompt，提示里给的是 `comment-digest` 合并看一眼、`--once-per-person` 只在开关=开时才加、
-  动态回复要用 `--type 11/17` 和 `comment-digest` 打印的 19 位 oid（`:829-846`）。
-- 投递完把 `lastSeen` 推到 `max(fresh.t)`（`:851`）。
+- `listen.comment` 控制开关，默认五分钟一轮，下限一分钟。`listen.allDay` 关掉时只在作息窗口内读取。`listen.scope = "reply"` 暂停 @ 路，保留原进度。
+- `whale-listen.json` 按回复和 @ 各存秒级时间与该秒已确认的精确通知编号。首次从当前时间开始。旧 `lastSeen` 迁移给两路，迁移前水位对应的整秒保持原有已略过语义。更换已知账号会用各自的文件。旧凭证缺少已验证 MID 时仍使用配置的 `self.mid`。
+- 每路每轮最多读三页。结构化游标使用 `id` 和 `reply_time`，扫描可跨轮及重启继续。读失败保留该路上次已确认的水位，另一条健康收件箱仍可投递。命中历史水位后按从旧到新分批，每批最多八条。[公开客户端协议实现](https://github.com/seiuna/bilibili-api/blob/main/src/api/message.ts#L252-L312)
+- 宿主提示直接携带本批来信、引用与出站坐标。优先用平台通知自己的 `--type`、`--oid`、`--root`、`--parent` 和 `--bvid` 或 `--referer`。图文页号与评论 `oid` 分别保存。缺正文或父评时按来信编号回查，最多三条。缺发言页面时先查清原帖。回复上限和 `--auto` 闸口沿现有逻辑。`comment-digest --only-unread` 分别使用两路平台已读时间，和本地投递进度独立。
+- 监听、`comment-digest` 和 `comment-await` 从已有楼层回查中提取附图的张数及所属位置。父评就是主楼时只列一次，读到图的地址也只给张数。信息齐全的通知照既有条件决定是否回查。 [读取和格式化入口](../../plugins/surfcore/tools/lib/msgfeed.mjs)
+- 已核实的本人改口如果明确否定了旧引文中唯一一处归属，当前回复材料会标明撤回范围并保留原来信。旧引文中另有明确编号的上文仍可展示。独立 bili-whale 的文字与 JSON 摘要使用同一规则。
+- 取得新 `rpid` 后可用 `thread --type <1|11|17> --oid <id> --root <id> --rpid <id>` 查可见性。`unconfirmed` 时保留原回执。旧 `thread <aid> <BV> <root>` 仍提供视频楼中楼全文。
+- 本地先保存批次与请求编号。宿主明确受理，且可用的持久化接口确认后，才消费该批水位。超时沿同一会话与同一编号重试。换会话或监听范围后，从原宿主回查正向事件。结果未知时仅暂停该批涉及的收件箱，待原配置恢复或确认受理后继续。
+
+独立 bili-whale 有自己的 `comment-digest` 与调度。0.4.6 的配套补丁在唤醒后使用 `--thread-context`，按实际来信编号回查最近四条回复的父楼和根楼，共用十秒预算。2026-11-28 的独立安装已更新，重载后通过本机调度器与共享角色读取检查。真实平台回合仍按各自的原评论、模型处理和出站回执验收。[独立插件补丁](../patches/dsh-bili-whale-reply-context.patch) · [部署与回退记录](../HANDOFF.md#2026-11-28--独立-bili-whale-更新并重载-dsh)
+
+独立插件启用 `sharedMemory.topics` 时，允许从配置选定的 QQ 群生成主题标签。标作「主人在群里说过的偏好」的内容还要求当前 QQ 账号有来源凭据，且当事人在最近十四天的角色卡中明确表达了该主题。允许共享的最近一句用于当前提示。撤回较新依据会收起该主题的偏好，旧话仍可按原场合和权限查证。
+
+新的合装候选使用 `surfcore/whale-memory` 包导出，对源码链接和发布包均适用。附图补丁须跟随对应楼层核验版本，最新版组合给出从独立 `0.4.6` 已安装状态出发的顺序和散列。文档中旧附图补丁对应原单项基线。
+
+独立回复坐标候选接在定点字幕相关补丁之后，`--thread-context` 可输出完整参数。图文草稿审批与失败回队保留真实类型、评论 `oid` 与作品页面。生产安装状态见交接记录。[独立候选补丁](../patches/dsh-bili-whale-listener-reply-target.patch) · [安装状态](../HANDOFF.md#2026-11-28--b-站可执行回复坐标和回执查证)
+
+### 按来信取评论附图
+
+收件箱已有回查证据时标注附图所在楼层，短文本回复可以直接沿原收件箱处理。确实需要看图时，把来信号填入 `--rpid` 并选择 `--from source`（来信）、`--from parent`（直接父评）或 `--from root`（主楼）。同一楼的多张可取图用 `--index` 从 1 计。以下是实际认牌楼的直接父评。
+
+```powershell
+node plugins/surfcore/tools/bili.mjs comment-picture --type 1 --oid 116100851306774 --root 290541049457 --rpid 290556355617 --from parent
+```
+
+回执为 `downloaded` 时把 `file` 给 `read_image`，并以 `comment` 确认发图评论。图保存在系统临时目录。拿不到图、画面糊或辨别不了名称时，答复只说能确认的部分，可以请对方补图或指出哪个位置。独立 bili-whale 用同样参数，需接入本轮候选补丁。  · [独立补丁](../patches/dsh-bili-whale-comment-picture.patch)
+
+### 定点查字幕
+
+遇到已知原话或时间的明确查找，可以沿 `bili.mjs subtitles` 查看短片段。比如在已明确的小品合集第 25 分 P，用原话找回字幕所在的位置。
+
+```powershell
+node plugins/surfcore/tools/bili.mjs subtitles BV1Sx411E7qE --part 25 --quote "咱们敬老院那么些老太太，干嘛非得我去呀"
+```
+
+`--at 00:57` 按时间查。可与 `--quote` 同时给出，两项必须指向同一个字幕区间。JSON 返回该分 P、字幕轨、片段起止和可打开的定位链接。自动转写标为 `automatic`，精度以该轨的字幕区间为准。多 P 没有给 `--part` 时返回 `part-required`。同一句多处出现且无法用时间区分时返回 `ambiguous-match`。普通全文字幕命令继续生成原有的三个文件，定点模式只打印结果。评论监听仍沿既有父链，自动触发只做了离线核对。
+
+只拿到视频来信坐标时，定点模式也可用 `--aid` 接收 `type=1` 的稿件号。真正问当前视频的位置、且已经掌握来信里的引文、时间或经核的直接父评时，内置评论回合才会给出这条用法。提示由已有收件箱资料生成，不会自行查字幕。独立配套提示只接受楼层核实后的来信本人引文或时间，须与支持定点模式的独立命令一起安装。
+
+来信明确求原片、指路、期数或完整版且暂未定位时，内置评论回合与独立摘要的楼层语境会说明回复坐标只定位当前评论。此时可沿原话给具体搜索词，或问一个能缩小范围的线索。普通来信或已给出定点入口的来信不追加这条说明。
+
+独立 bili-whale `0.4.6` 有同参数的配套补丁，与内置入口共用相同的匹配和源代码。补丁沿用独立工具的限流，同版隔离安装已通过应用和反向检查。实际安装的五个相关路径仍处于旧版本。[独立配套补丁](../patches/dsh-bili-whale-subtitle-lookup.patch)
 
 ### 2.8 私信监听（`dmTick`）
 
@@ -271,7 +304,7 @@
 | `fav` | 收藏（"我想留着"） | `<BV> --reason --dry\|--go [--kind] [--better]`；`--list`；`--check` | ✅ B站 收藏夹（私有但有账号痕迹） | 5 条判据（理由≥6 字 / 3 条/天 / 30 天不重复 / 同类≥2 需 `--better` / 先 dry 后 go） | `tools/commands/fav.mjs:93-108`、`:137-165` |
 | `fish-guard` | 鱼群保护 `status/plan/like` | `--bvid\|--oid [--type] [--json] [--dry] [--max]` | ⚠️ `like` 会**点赞**（公开） | 日 6 / 次 4 / 随机间隔 / 风控熔断（§7） | `tools/commands/fish-guard.mjs:119-143` |
 | `notify` | 通知分发（把"自主发言必须报备"落到代码） | `"正文" [--title] [--dry]`；`--test` | ⚠️ 桌面通知 / Webhook / 自定义命令（非 B站） | 无（`config.notify`） | `tools/commands/notify.mjs:44-70` |
-| `attack` | 疑似被攻击的待审队列 | `add/list/show/approve/reject/nudge` | ⚠️ 间接：`add` 会**私信报备**主人 | 记录不占额度；回复前 `comment` 会拦 pending/rejected | `tools/commands/attack.mjs:33-56`、`tools/lib/attacks.mjs:90-97` |
+| `attack` | 疑似被攻击的待审队列 | `add/list/show/approve/reject/nudge` | 首次 `add` 走配置的通知方式 | 记录不占额度，同一来信当日重试复用既有审批，回复前 `comment` 拦 pending/rejected |  |
 | `reply-draft` | 待审回复队列（B 档：发前审核） | `add/list/show/drop/take` | ⚠️ 间接：`add` 会推送报备 | 不入队就不能发；`comment` 侧仍有全套闸门 | `tools/commands/reply-draft.mjs:44-81` |
 | `quota` | 限额闸 CLI（status/check/record/ask/react/silence） | `check --type --target [--auto\|--share]`；`record …` | ❌ 只写账本 | 它**自己就是闸** | `tools/commands/quota.mjs:129-174`、`:176-198` |
 | `score` | 记分（当天动态的输入） | `<BV> --score 0-20 [--reason] [--title]`；`--today/--best` | ❌ 只写 `scores.json` | 无（分数越界拒） | `tools/commands/score.mjs:38-46` |
@@ -397,7 +430,7 @@
 
 | 机制 | 写入 | 谁读 | 作用 |
 | --- | --- | --- | --- |
-| `attacks.json` | `attack add`（自动编号 + 私信报备）（`tools/commands/attack.mjs:33-56`） | `comment`（回复前拦 pending/rejected，`tools/commands/comment.mjs:337-352`）、`dynTick` 23:00 提醒（`lib/scheduler.js:987-1020`） | 疑似被攻击 → 不回，等主人批 |
+| `attacks.json` | `attack add` 首次编号及通知，重复沿原决定 | `comment` 回复前核对，`dynTick` 提醒待审 | 疑似被攻击时先等审，旧默认类型记录也可拦截 |
 | `pending-replies.json` | `reply-draft add`（去重同 parent + 推送报备）（`tools/commands/reply-draft.mjs:44-81`） | 设置页（`take` 取出→插件跑 `comment --go`） | B 档"发前审核"的落点 |
 | `whale-log.jsonl` | `diary log`、`daily`、`scheduler` 的 `logEvent` | `diary show/tail`、设置页 | 结构化事件流（不是叙事） |
 | 报备 | `notify`（`none/desktop/dm/webhook/command`） | 主人 | **自主发言之后必须报备**（`tools/commands/comment.mjs:509-524`） |
@@ -418,17 +451,19 @@
 | `search` | 关键词搜视频（WBI + cookie） | `<关键词> [页码]` | ❌ | `tools/commands/search.mjs:31-46` |
 | `subtitles` | 拉官方字幕全文（带时间戳） | `<BV> [--lan] [--out] [--print]` | 落 `~/.dsh/shots/subs/` | `tools/commands/subtitles.mjs:52-101` |
 | `video`（`video-content`） | 不点开视频还原它讲什么（简介/标签/字幕/弹幕） | `<BV>` | ❌ | `tools/commands/video-content.mjs:30-83` |
-| `debrief` | 看懂一条视频：封面+简介+字幕+弹幕热区+热评+抽帧 | `<BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames] [--substrip] [--comments 8] [--score] [--no-history]` | `watch-history.jsonl` + 截图 | `tools/commands/debrief.mjs:89-303` |
-| `watch-video`（`bili-watch`） | 真"看"视频：直链 → 下载 → 抽帧九宫格 / 字幕条 | `<BV> [3x3\|4x4] [outDir] [--uniform]` | 原片 + 图 + 历史 | `tools/commands/bili-watch.mjs:29-149` |
+| `debrief` | 准备复盘素材。成功生成非空分镜时记为「复盘素材（含抽帧）」，其余记为查资料 | `<BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames] [--substrip] [--comments 8] [--score] [--no-history]` | `watch-history.jsonl` + 可用截图 | [复盘登记](../../plugins/surfcore/tools/commands/debrief.mjs) |
+| `watch-video`（`bili-watch`） | 下载视频并生成抽帧九宫格或字幕条 | `<BV> [3x3\|4x4] [outDir] [--uniform] [--no-history]` | 原片 + 图 + 历史 | [抽帧入口](../../plugins/surfcore/tools/commands/bili-watch.mjs) |
 | `watch-storyboard` | 可引用分镜：官方字幕对齐 + 编号格 + 音频条 + cell 清单（插件缺失自动退回九宫格；`--download-only` 只备素材给原生工具） | `<BV> [--cells 1-16] [--from S] [--to S] [--detail low\|med\|high] [--lan] [--no-subs] [--download-only] [--out] [--subs-out] [--no-history]` | 原片 + 分镜图 + 清单 + 历史 | `tools/commands/watch-storyboard.mjs`、`tools/lib/watch-storyboard.mjs` |
-| `watch-history` | 她看过什么 + 之后做过什么 | `list [--limit --q --days --json]` | ❌ | `tools/commands/watch-history.mjs:26-66` |
+| `watch-history` | 查资料、抽帧或复盘的历史，以及后续平台操作 | `list [--limit --q --days --json]` | ❌ |  |
 | `likes` | 「收到的赞」通知流（谁赞了她，含 mid/昵称） | `[--hours 24] [--owner] [--json]` | ❌ | `tools/commands/likes.mjs:34-74` |
-| `comment-digest` | 今天谁找过她（回复+@ 两个收件箱，正文回读核实） | `[--hours 24] [--pages 2] [--only-unread] [--max-resolve] [--raw]` | ❌ | `tools/commands/comment-digest.mjs:25-86` |
+| `comment-digest` | 谁找过她。来信保留 80 字窗口，另列被回复的上文、已核对的主楼与回复坐标 | `[--hours 24] [--pages 2] [--only-unread] [--max-resolve] [--raw]` | ❌ | [`comment-digest.mjs`](../../plugins/surfcore/tools/commands/comment-digest.mjs) |
 | `comment-await` | 评论版"叫我起床"：廉价进程守收件箱，命中即退出（0 token） | `[--minutes] [--interval ≥60] [--only-owner] [--since] [--quiet] [--scope]` | ❌ | `tools/commands/comment-await.mjs:69-124` |
 | `dm-await` | 私信监听（`--owner` 老行为 / `--any` 谁找她都算） | `--baseline\|--once [--json] [--any]` | `dm-await-state.json` | `tools/commands/dm-await.mjs:62-155` |
 | `await`（`danmaku-await`） | 直播间"叫我起床"：出现该回的弹幕就退出叫醒 | `--room [--operator-uid --anchor-uid --timeout --scope --watch poll\|ws --interval --seed --ignore-uid --selftest --debug]` | `wait-state.json` | `tools/commands/danmaku-await.mjs:84-377` |
 | `selftest` | 启动测试（配置/凭据/登录态/目录/deps + 下一步两件事） | 无 | `selftest-passed.json` | `tools/commands/selftest.mjs:29-106` |
 | `deps` | 依赖体检（cookie 真请求 nav / ffmpeg / Node / 目录可写） | `--json` | ❌ | `tools/commands/deps.mjs:19-84` |
+
+这三个内置取材命令在开始时固定角色和代次。中途换角色或切回原角色后返回的素材仍可使用，已过期的任务会跳过角色登记。`--no-history` 只生成素材，观看历史与取帧记忆都跳过，复盘调用子命令时也沿用该选项。分镜渲染器不可用时，降级九宫格沿用同一规则。独立 bili-whale 补丁中的 `debrief` 与 `watch-video` 同样支持该选项，经历写入走自己的角色核对。 [历史绑定](../../plugins/surfcore/tools/lib/watch-history.mjs) · [长任务与降级回归](../../scripts/test-watch-history.mjs) · [独立补丁](../patches/dsh-bili-whale-watch-no-history.patch)
 
 ### 4.1 选题（`feed`）：从"关键词搜索"升级成"按口味配额"
 
@@ -487,10 +522,10 @@
   官方字幕 JSON（`{body:[{from,to,content}]}`）直接当 `transcriptFile`，**不需要 ASR / yt-dlp / cookies.txt**。
 - 产出 `STORYBOARD:` / `MANIFEST:` / `INDEX:` 三个 marker。看图后**引用画面说「第 N 格」**；
   要读小字/界面细节用 `--from/--to --cells 4` 重出，**别重抽全片**（两段式：392 token 看结构 → 392 token 看细节）。
-- **插件不是硬依赖**：没装时自动退回 `watch-video` 九宫格并打印原因（`tools/lib/watch-storyboard.mjs` 的 `resolveStoryboardCli`）；
+- **插件不是硬依赖**。缺少插件时用同一份已下载的原片生成分格图和底部字幕条，`--from`、`--to` 继续生效。窗口内等距抽帧，输出的时间对应各格，原生分镜的清单和音频条由分镜插件提供。
   ffmpeg 可从 `$FFMPEG / PATH / <repo>/bin / ~/.dsh/tools/ffmpeg/bin / ~/.dsh/surfcore/bili/bin` 任一处解析。
 - 图片成本（2026-10-30 实测）：旧深读 3 张 2160×1215 ≈ 2.4–2.8k token；分镜 1 张 1009×620 ≈ 392 + 清单 250–400。
-- 观看历史记 `mode:frames / source:watch-storyboard`（`--no-history` 可关；父进程调用时按 `SURFCORE_WATCH_PARENT` 防重复）。
+- 观看历史记 `mode:frames / source:watch-storyboard`。父进程调用时按 `SURFCORE_WATCH_PARENT` 防重复。指定 `--no-history` 时只返回素材。
 
 **本机推荐：两步走 = 原生工具直出（路线 A，2026-10-30 加；仅装了插件的机器可用）**：
 
@@ -523,7 +558,7 @@
 | 命令 | 关键实现点 |
 | --- | --- |
 | `likes` | 结构是 `{latest:{items}, total:{items}}`，**不是** `data.items`；按 `id` 去重（`tools/commands/likes.mjs:42-45`） |
-| `comment-digest` | `item.title` 语义不可靠 → 正文以 `source_content` 为准，为空才回读楼层（`tools/commands/comment-digest.mjs:58-69`） |
+| `comment-digest` / `comment-await` | 共用来信读取器。字段齐全直接显示收件箱正文和引用。缺字段时用 `source_id` 和发言人查原楼，再按父级编号取短上文。显示的出站 `parent` 仍为本条来信编号。 |
 | `comment-await` | 默认守到**当前作息窗口结束**（最少 10 分钟）；`allDay` 才守 0=永久（`tools/commands/comment-await.mjs:34-51`） |
 | `dm-await` | `--any` 首次运行只建基线，不倒历史；跳过 `talker_id < 1000`（系统/官方号）（`tools/commands/dm-await.mjs:73`、`:97-105`） |
 | `danmaku-await` | 默认**轮询** `gethistory`（WebSocket 实测连接即断，降级为可选）；命中输出 `AWAIT_HIT`、超时 `AWAIT_TIMEOUT`、连续 8 次空数据 `AWAIT_DEAD`（`tools/commands/danmaku-await.mjs:286-377`） |
@@ -902,7 +937,7 @@
 | 坑 | 表现 | 现在的写法 |
 | --- | --- | --- |
 | 19 位动态 id 被 JS 精度截断 | `JSON.parse` 后末几位变 0 → 拿去当 oid 会 -404 | 优先从 `item.uri` 取值；`subject_id` 只在安全整数内用（`tools/lib/msgfeed.mjs:24-39`） |
-| 收件箱 `title` 不可靠 | 多条 item 的 title 是同一句 | 正文以 `source_content` 为准，为空才回读楼层（`tools/lib/msgfeed.mjs:1-8`、`:81-104`） |
+| 收件箱 `title` 和来信的父级 | 多条通知重复旧标题，同一个人后来又回了一句 | 正文用 `source_content` 或能对上编号的楼层原文。核对失败时提示缺失，`--raw` 可看带标注的旧标题，缺正文时省略回复坐标。[共用读取](../../plugins/surfcore/tools/lib/msgfeed.mjs) |
 | 翻页 cursor 给重叠数据 | 每条出现两遍 | 按 `id` 去重（`tools/lib/msgfeed.mjs:73-76`） |
 | 动态 oid ≠ dyn_id | 评论 oid 是 `basic.comment_id_str` | `feed/space` 拉映射 + 10 分钟缓存（`tools/lib/my-dynamics.mjs:1-8`、`:40-65`） |
 | `attach_card` 被忽略 | 发不出视频卡片 | 改成**转发已有 AV 动态**（`tools/lib/forward.mjs:1-8`） |

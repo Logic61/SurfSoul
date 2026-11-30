@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {isIP} from 'node:net';
-import {redactForMemory} from '../../../src/memory-card.js?rev=memfix-26a980c2b3';
+import {redactForMemory} from './memory-engine.js';
 
 const fetchNames=['mcp__web-search-safe__web_fetch'];
 const searchNames=['mcp__web-search-safe__web_search'];
@@ -124,12 +124,14 @@ export function createSourceWorker({ask=decide,enabled=()=>{const s=qqWorkerStat
     const state={task:job.question,requested:job.required.map((_,i)=>'S'+(i+1)),search:job.search,
       sources:job.pages.map(({ref,text,partial})=>({ref,text,partial})),available:choices};
     const started=Date.now();
+    const receiptId=randomUUID();
     let reply;
     try {reply=await ask(state,signal);}
     catch(error){signal?.throwIfAborted();onMetric({model,status:'unavailable',ms:Date.now()-started});return;}
     signal?.throwIfAborted();
     const u=reply?.usage;
-    onMetric({model,status:'decision',ms:Date.now()-started,input:u?.prompt_tokens,hit:u?.prompt_cache_hit_tokens,output:u?.completion_tokens});
+    const at=Date.now();
+    onMetric({model,status:'decision',ms:at-started,input:u?.prompt_tokens,hit:u?.prompt_cache_hit_tokens,output:u?.completion_tokens,receiptId,at});
     let answer;
     try {answer=JSON.parse(reply.text);} catch {return;}
     const evidence=acceptedEvidence(job,answer);

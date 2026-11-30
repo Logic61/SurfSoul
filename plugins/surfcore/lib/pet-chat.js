@@ -12,7 +12,7 @@
  *   · 这里直接调 DSH 的 `llm` 服务：人设/记忆/规则由本模块拼成 system prompt，一次调用出结果；
  *   · 用量会回报给 token 额度服务（分类 other），额度过期就不会再聊。
  *
- * 语音：复用 SurfCore 已有的 TTS 配置（socialV2.voice.tts）和 src/voice-tts.js 的内容寻址缓存。
+ * 语音：使用 Qwen 3.1 原声，复用 SurfCore 的 TTS 开关、超时与缓存。
  *   合成后的 wav 落在 ~/.dsh/surfcore/pet/voice/，通过 pet-api 的 /audio/<key>.wav 回给桌宠播放。
  *   气泡永远显示文字（语音只是附加），合成失败也照常返回文字。
  */
@@ -21,17 +21,29 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { readBiliConfig, readQqConfig, readUnified, writeJsonAtomic } from './store.js';
 import { resolvePersonaFile } from './persona.js';
-import { memoryCardPromptBlock } from './memory-card.js';
-import { activeMemoryPaths, readCurrentCharacter } from '../../../src/character-persona.js';
+import { growthBlock } from '../../../src/role-growth.js';
+import { currentGrowthContext } from './growth-context.js';
+import { studyGrowthAllowed, studyGrowthRefs } from './study-growth.js';
+import { petMemoryPrompt } from './memory-card.js';
+import { characterPaths, legacyMemoryPaths, readCurrentCharacter } from '../../../src/character-persona.js';
+import { createMemorySourceAccess } from '../../../src/memory-source-policy.js';
+import { normalizePurposeState, projectPurposeFollowups, projectPurposeState, purposeSourceRefs, purposeSourcesAllowed } from '../../../src/purpose-engine.js';
 import { adminFromSources } from '../../../src/admin-identity.js';
-import { appendMemoryInboxEvent } from '../../../src/memory-card.js?rev=memfix-26a980c2b3';
+import { createPetInteractionRecorder } from './pet-interaction.js';
+import { bindPetHistorySource, petHistorySourceRefs, projectPetRecentContext } from './pet-recent-context.js';
+import { createBiliActionReader } from './bili-action-reader.js';
+import { petReplyMemoryOrigin, petUserMemoryOrigin } from '../../../src/pet-memory-provenance.js';
+import { appendMemoryInboxEvent } from './memory-engine.js';
 import { synthesizeToFile, wavDurationMs } from '../../../src/voice-tts.js';
+import { QWEN_VOICE_ENDPOINT, qwenLanguageForPetText } from '../../../src/qwen-voice.js';
 import { buildChatScreenBlock, wantsScreenLook } from './screen-watch-core.js';
 
 const ONE_SECOND = 1000;
 const MAX_INPUT_CHARS = 1200;
 const MAX_HISTORY_MESSAGES = 200;
 const EVENT_LIMIT = 200;
+const ROLE_CHANGED = Object.freeze({ ok: false, code: 'role-changed', error: '角色已切换，本次结果已作废' });
+const PURPOSE_SOURCE_CHANGED = Object.freeze({ ok: false, code: 'purpose-source-changed', error: '回复依据已变化，本次结果已作废' });
 // 模型调用超时（F1，2026-10-30 审计）：默认 90s，可在 config.json 的 pet.chat.llmTimeoutMs 调；
 // 太小会截断正常长回答（400–600 token 的桌宠回复 90s 足够），太大等于没有护栏。
 const DEFAULT_LLM_TIMEOUT_MS = 90 * ONE_SECOND;
@@ -43,7 +55,7 @@ const MAX_LLM_TIMEOUT_MS = 180 * ONE_SECOND;
  *
  * `chat()` 与 60s tick 的 `proactive()` 可能同时走到「readHistory → append → saveHistory」：
  * 各自读到同一份快照，后写者整份覆盖先写者 —— 丢一条消息，且事件/记忆 inbox/历史三份状态不一致。
- * 这里用和 lib/memory-card.js:48-52 相同的 promise 串行链，**只包历史读写**；
+ * 这里用 promise 串行链提交历史、记忆和事件；
  * LLM / TTS 调用一律留在锁外（否则一次模型调用会把另一条消息堵在门外几十秒）。
  * 链是 module 级的：一个插件进程只有一个桌宠服务实例，它天然安全；多实例（测试）只是多等一会儿。
  */
@@ -53,6 +65,25 @@ function serializeHistory(task) {
   const next = historyChain.then(task, task);
   historyChain = next.catch(() => {});
   return next;
+}
+
+export function createPetPurposeSourceReader() {
+  let reader;
+  return (role = readCurrentCharacter()) => {
+    const file = role?.id ? characterPaths(role.id).memoryJson : legacyMemoryPaths().json;
+    if (reader?.file !== file) reader = { file, read: createMemorySourceAccess(file, {ownerAudience:true}) };
+    const unified = readUnified();
+    const qq = readQqConfig();
+    const bili = qq.config.biliBridge;
+    const ownerId = (String(qq.config.purpose?.ownerUin ?? '').replace(/[^\d]/g,'') ||
+      String(qq.config.ownerQQ ?? '').replace(/[^\d]/g,'')).slice(0,12);
+    return {
+      ...reader.read(),
+      ...(ownerId ? {ownerKey:`private:${ownerId}`} : {}),
+      memoryEnabled: !unified.corrupt && unified.config.memoryCard?.enabled !== false,
+      biliEnabled: !qq.corrupt && bili?.enabled !== false && bili?.memory?.enabled !== false,
+    };
+  };
 }
 
 /** 流被超时掐断时抛的错：message 说人话（会原样进 status().lastError），code 给调用方分辨。 */
@@ -131,10 +162,12 @@ export function stripStageDirections(text) {
  * 用户消息和她的回复分开写：插件摄取时会把回复并进最近一条 pet-owner 记录，
  * 形成「主人说 → 她回」的一条记忆。
  */
-export function buildPetMemoryEvents({ userText = '', replyText = '', at = Date.now(), roleName = '' } = {}) {
+export function buildPetMemoryEvents({ userText = '', replyText = '', at = Date.now(), roleName = '', replyLocalOnly = false,
+  userMessage, replyMessage } = {}) {
   const events = [];
   const say = String(userText ?? '').trim();
   const reply = String(replyText ?? '').trim();
+  const origin = petUserMemoryOrigin(userMessage);
   if (say) {
     events.push({
       at: at - 1,
@@ -146,6 +179,7 @@ export function buildPetMemoryEvents({ userText = '', replyText = '', at = Date.
       direct: true,
       conversationKey: 'pet',
       text: say,
+      ...origin,
     });
   }
   if (reply) {
@@ -159,6 +193,8 @@ export function buildPetMemoryEvents({ userText = '', replyText = '', at = Date.
       direct: true,
       conversationKey: 'pet',
       text: reply,
+      ...petReplyMemoryOrigin(replyMessage, origin?.messageId),
+      ...(replyLocalOnly ? { localOnly: true } : {}),
     });
   }
   return events;
@@ -169,10 +205,6 @@ function localTimeText(at = Date.now()) {
   const week = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()];
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}（周${week}）`;
-}
-
-function tokenHash(text) {
-  return crypto.createHash('sha1').update(String(text ?? '')).digest('hex').slice(0, 20);
 }
 
 /**
@@ -191,6 +223,9 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
   const voiceDir = path.join(root, 'voice');
   const tokenFile = path.join(root, 'host-token');
   const focusFile = path.join(root, 'focus.json');
+  const purposeSourceAccess = createPetPurposeSourceReader();
+  const readBiliAction = createBiliActionReader();
+  const interactions = createPetInteractionRecorder({stateDir,isRoleCurrent,log:pluginLog});
 
   // 只有显式传了正数才覆盖：让 test-pet-chat 能把超时压到 200ms，不必真等 90s。
   const timeoutOverrideMs = Number.isFinite(Number(llmTimeoutMs)) && Number(llmTimeoutMs) > 0
@@ -249,18 +284,12 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
     const cfg = qqConfig();
     const v = cfg?.socialV2?.voice ?? {};
     const t = v?.tts ?? {};
-    const route = ['local', 'cloud'].includes(String(t.route)) ? String(t.route) : 'local';
-    const endpoints = {
-      local: String(t.endpoints?.local || 'http://127.0.0.1:8765'),
-      cloud: String(t.endpoints?.cloud || 'http://127.0.0.1:8767'),
-    };
     return {
       enabled: t.enabled === true,
       maxChars: clampInt(t.maxChars, 120, 20, 300),
-      route,
-      baseUrl: endpoints[route] || String(t.baseUrl || 'http://127.0.0.1:8765'),
+      route: 'cloud',
+      baseUrl: QWEN_VOICE_ENDPOINT,
       timeoutMs: clampInt(t.timeoutMs, 60000, 3000, 180000),
-      character: String(t.character || ''),
       cacheVersion: Number(t.cacheVersion) || 0,
     };
   }
@@ -299,67 +328,67 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
     let cur = null;
     try { cur = readCurrentCharacter(); } catch {}
     let personaFile = '';
-    try { personaFile = resolvePersonaFile() || ''; } catch {}
+    try { personaFile = cur ? characterPaths(cur.id).persona : resolvePersonaFile() || ''; } catch {}
     const persona = personaFile ? textFile(personaFile) : '';
+    let growth = '';
+    if (cur?.dir) {
+      const { config, corrupt } = readUnified();
+      growth = currentGrowthContext(!corrupt && config.memoryCard?.enabled !== false
+        ? growthBlock(path.join(cur.dir, 'memory'), 'pet')
+        : '');
+    }
     let name = String(cur?.name || '').trim();
     if (!name) {
       const heading = persona.match(/^#\s*([^\n#]{1,40})/m);
       name = heading ? heading[1].trim() : '小肥鱼';
     }
-    return { id: cur?.id || '', name, persona, personaFile, hasPersona: Boolean(persona) };
+    return { id: cur?.id || '', epoch: cur?.epoch || 0, name, persona, growth, personaFile, hasPersona: Boolean(persona) };
   }
 
-  function memoryBlock() {
-    const unified = unifiedConfig();
-    if (unified?.memoryCard?.enabled === false) return '';
-    try {
-      // 2026-11-01（P0）：优先读桌宠专用注入块 memory-card-prompt-pet.md。
-      // 它由记忆卡维护器按「桌宠 → 今天 → 和主人 → 最近 → 叙事尾巴」渲染，并已裁到
-      // injectMaxChars.pet 预算内，所以这里**不再按字数切**（旧的 2600 硬编码会把
-      // 桌宠小节/最近 QQ 记忆永远切掉——叙事层一占满，2600 字里只剩旧回忆）。
-      const petBlock = String(memoryCardPromptBlock('pet') || '').trim();
-      if (petBlock) return petBlock;
-      // 兼容：还没跑到新维护（文件不存在）时退回旧的 QQ 块前缀，行为不劣化。
-      return String(memoryCardPromptBlock('qq') || '').trim().slice(0, 2600);
-    } catch { return ''; }
+  function isRoleCurrent(role, current = readCurrentCharacter()) {
+    return role.id === (current?.id || '') && role.epoch === (current?.epoch || 0);
   }
 
-  function purposeStateFile() {
-    let cur = null;
-    try { cur = readCurrentCharacter(); } catch {}
-    if (cur?.id) {
-      try {
-        return path.join(stateDir, 'characters', cur.id, 'purpose-outreach.json');
-      } catch {}
-    }
-    return path.join(stateDir, 'purpose-outreach.json');
+  function memoryPrompt(baseRefs, access) {
+    return petMemoryPrompt(unifiedConfig(), baseRefs, access);
+  }
+
+  function purposeStateFile(role = readCurrentCharacter()) {
+    const dir = role?.id ? path.join(stateDir, 'characters', role.id) : stateDir;
+    return path.join(dir, 'purpose-outreach.json');
   }
 
   /** 目的状态里的「惦记着的事」：让桌宠聊天接得上她最近的心思，而不是每次从零开始。 */
-  function purposeBackground() {
-    const state = readJson(purposeStateFile(), null);
-    if (!state || typeof state !== 'object') return { pending: [], lastPurpose: '', emotion: '' };
-    const pending = (Array.isArray(state.pending) ? state.pending : [])
-      .filter((p) => p && p.text)
-      .slice(-4)
-      .map((p) => String(p.text).slice(0, 80));
+  function purposeBackground(role) {
+    const state = readJson(purposeStateFile(role), null);
+    if (!state) return { pending: [], goals: [], lastPurpose: '', emotion: '', sourceRefs: [] };
+    const view = projectPurposeState(normalizePurposeState(state), purposeSourceAccess(role));
+    const followups = projectPurposeFollowups(view);
+    const pending = followups.pending.filter(p => p?.text).slice(-4);
+    const goals = view.goals.filter(g => g?.intent && g.status !== 'rejected').slice(0, 3);
     return {
-      pending,
-      lastPurpose: String(state.lastPurpose || '').slice(0, 100),
-      emotion: String(state.lastEmotionText || '').slice(0, 40),
-      goals: (Array.isArray(state.goals) ? state.goals : []).slice(0, 3).map((g) => String(g?.intent || '').slice(0, 80)).filter(Boolean),
+      pending: pending.map(p => String(p.text).slice(0, 80)),
+      lastPurpose: String(followups.lastPurpose || '').slice(0, 100),
+      emotion: String(view.lastEmotionText || '').slice(0, 40),
+      goals: goals.map(g => String(g.intent).slice(0, 80)),
+      sourceRefs: purposeSourceRefs(pending, goals, followups.lastPurpose ? view.lastPurposeRefs : [],
+        view.lastEmotionText ? view.lastEmotionRefs : []),
     };
   }
 
   // ── 记忆卡：把对话写进和 QQ / B站 同一张卡 ─────────────────────────────
   // 只追加 inbox（轻量、原子），真正的评分/脱敏/衰减由插件的记忆卡维护器做。
-  function rememberEvents(events) {
+  function canRememberChat() {
+    return settings().chat.remember && unifiedConfig()?.memoryCard?.enabled !== false;
+  }
+
+  function rememberEvents(role, events) {
     if (!Array.isArray(events) || !events.length) return 0;
-    if (!settings().chat.remember) return 0;
-    if (unifiedConfig()?.memoryCard?.enabled === false) return 0;
+    if (!canRememberChat()) return 0;
     let written = 0;
     try {
-      const paths = activeMemoryPaths();
+      const character = role.id ? characterPaths(role.id) : null;
+      const paths = character ? { dir: character.memoryDir, inbox: character.memoryInbox } : legacyMemoryPaths();
       for (const event of events) {
         if (appendMemoryInboxEvent(paths, event)) written += 1;
       }
@@ -387,25 +416,61 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
     }
   }
 
-  function recordStudyMessage(role, turnId, sender, text, modality) {
+  function recordStudyMessage(role, turnId, sender, text, modality, studySession = '', growthRefs) {
     if (!text) return null;
     const messages = studyMessages(role);
     const id = 'study-' + turnId + '-' + sender;
     const existing = messages.find(message => message.id === id);
-    if (existing) return existing;
+    if (existing) {
+      if (sameStudySession(existing, role, studySession) &&
+          (existing.role !== 'assistant' || existing.growthRefs === undefined ||
+            studyGrowthAllowed(existing.growthRefs, studyGrowthRefs(roleInfo().growth)))) {
+        interactions.restore(role, 'study', messages.slice(-MAX_HISTORY_MESSAGES));
+        return visibleStudyMessage(existing);
+      }
+      return null;
+    }
     const message = { id, role: sender, source: 'study', text, modality, at: Date.now() };
+    if (studySession) Object.assign(message, { studySession, roleEpoch: role.epoch });
+    if (sender === 'assistant') {
+      if (growthRefs?.length) message.growthRefs = growthRefs;
+      interactions.mark(role, message, turnId);
+    }
     messages.push(message);
     ensureDirs();
-    writeJsonAtomic(historyFile('study', role), { messages: messages.slice(-MAX_HISTORY_MESSAGES) });
+    const retained = messages.slice(-MAX_HISTORY_MESSAGES);
+    writeJsonAtomic(historyFile('study', role), { messages: retained });
+    if (sender === 'user') {
+      const recent = messages.slice(0, -1).filter(item => sameStudySession(item, role, studySession)).slice(-2);
+      interactions.incoming(role, 'study', message, retained, recent);
+    } else interactions.restore(role, 'study', retained);
+    return visibleStudyMessage(message);
+  }
+
+  function visibleStudyMessage({ studySession, roleEpoch, growthRefs, petReceipt, ...message }) {
     return message;
   }
 
-  function readHistory() {
-    const raw = readJson(historyFile(), null);
+  function sameStudySession(message, role, studySession) {
+    if (!message) return false;
+    return studySession ? message.studySession === studySession && message.roleEpoch === role.epoch : !message.studySession;
+  }
+
+  function studyContext(role, studySession, turnId, growth = studyGrowthRefs(role.growth)) {
+    if (!studySession) return '';
+    const prefix = 'study-' + turnId + '-';
+    return studyMessages(role).filter((message) => sameStudySession(message, role, studySession)
+      && typeof message.id === 'string' && !message.id.startsWith(prefix) && typeof message.text === 'string'
+      && (message.role === 'user' || (message.role === 'assistant' && studyGrowthAllowed(message.growthRefs, growth))))
+      .slice(-12).map((message) => `${message.role === 'user' ? '学习者' : '桌宠'}：${message.text}`).join('\n').slice(-1000);
+  }
+
+  function readHistory(role = roleInfo()) {
+    const raw = readJson(historyFile('history', role), null);
     const messages = Array.isArray(raw?.messages) ? raw.messages : [];
     return {
       version: 1,
-      characterId: String(raw?.characterId || roleInfo().id || ''),
+      characterId: role.id,
       messages: messages.filter((m) => m && (m.role === 'user' || m.role === 'assistant') && m.text).slice(-MAX_HISTORY_MESSAGES),
       lastUserAt: Number(raw?.lastUserAt) || 0,
       lastProactiveAt: Number(raw?.lastProactiveAt) || 0,
@@ -413,10 +478,10 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
     };
   }
 
-  function saveHistory(history) {
+  function saveHistory(role, history) {
     ensureDirs();
     try {
-      writeJsonAtomic(historyFile(), {
+      writeJsonAtomic(historyFile('history', role), {
         version: 1,
         characterId: history.characterId,
         messages: history.messages.slice(-MAX_HISTORY_MESSAGES),
@@ -425,8 +490,10 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
         lastAssistantAt: history.lastAssistantAt,
         updatedAt: new Date().toISOString(),
       });
+      return true;
     } catch (error) {
       pluginLog('[pet-chat] 写对话历史失败：', String(error?.message ?? error));
+      return false;
     }
   }
 
@@ -462,6 +529,20 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
       } catch {}
     }
     return out;
+  }
+
+  function replySourcesCurrent(role, refs) {
+    return !refs.length || purposeSourcesAllowed(refs, purposeSourceAccess(role));
+  }
+
+  function cloudVoiceMessage(id) {
+    const role = roleInfo();
+    const message = readHistory(role).messages.find(item => item.id === id && item.role === 'assistant' && item.voiceProvider === 'deepseek');
+    if (!message) return undefined;
+    const refs = petHistorySourceRefs(message, purposeSourceAccess(role));
+    if (!refs.length) return message;
+    const canSynthesize = () => replySourcesCurrent(role, refs);
+    return canSynthesize() ? { ...message, canSynthesize } : undefined;
   }
 
   /** 音频播放地址（带本地令牌；桌宠用 <audio> 直接拉，不需要 Cookie）。 */
@@ -506,9 +587,11 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
   }
 
   // ── 事件队列（主动搭话推给桌宠）──────────────────────────────────────────
-  function emit(event) {
+  function emit(event, role = null) {
+    if (role && !isRoleCurrent(role)) return null;
     eventSeq += 1;
-    events.push({ id: eventSeq, at: Date.now(), ...event });
+    const scope = role ? { id: role.id, epoch: role.epoch } : null;
+    events.push({ id: eventSeq, at: Date.now(), ...event, scope });
     if (events.length > EVENT_LIMIT) events.splice(0, events.length - EVENT_LIMIT);
     return eventSeq;
   }
@@ -527,16 +610,17 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
     return { online: presence.size > 0, lastSeenAt: last || 0 };
   }
 
-  async function poll({ since = null, waitMs = 20000, clientId = 'pet' } = {}) {
+  async function poll({ since = null, waitMs = 20000, clientId = 'pet', priorBootId = null } = {}) {
     notePresence(clientId);
-    const known = Number.isFinite(Number(since)) ? Number(since) : null;
+    const known = since != null && since !== '' && Number.isSafeInteger(Number(since)) && Number(since) >= 0 ? Number(since) : null;
     const deadline = Date.now() + Math.max(0, Math.min(60000, Number(waitMs) || 0));
     // 首次连接（桌宠刚启动 / 插件重启）：只告诉当前水位，不重放历史弹幕。
-    if (known === null) {
+    if (known === null || (priorBootId && priorBootId !== bootId)) {
       return {
         ok: true,
         bootId,
         cursor: eventSeq,
+        gap: priorBootId && priorBootId !== bootId ? 'restart' : null,
         events: [],
         config: publicConfig(),
         serverTime: Date.now(),
@@ -546,6 +630,7 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
     if (known > eventSeq) {
       return {
         ok: true,
+        gap: 'restart',
         bootId,
         cursor: eventSeq,
         events: [],
@@ -557,11 +642,13 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
       const fresh = events.filter((e) => e.id > known);
       if (fresh.length) {
         const last = fresh[fresh.length - 1].id;
+        const current = readCurrentCharacter();
         return {
           ok: true,
           bootId,
           cursor: last,
-          events: fresh.map(publicEvent),
+          gap: events[0].id > known + 1 ? 'overflow' : null,
+          events: fresh.filter(e => !e.scope || isRoleCurrent(e.scope, current)).map(publicEvent),
           config: publicConfig(),
           serverTime: Date.now(),
         };
@@ -613,7 +700,7 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
   }
 
   // ── 语音 ────────────────────────────────────────────────────────────────
-  async function synthesize(text) {
+  async function synthesize(text, deliveryBlock) {
     const v = voiceSettings();
     if (!v.enabled) return { ok: false, error: '语音合成未开启（设置 → 语音 → TTS）' };
     const spoken = clipForVoice(stripStageDirections(text), v.maxChars);
@@ -622,11 +709,15 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
     try {
       const result = await synthesizeToFile({
         text: spoken,
-        character: v.character,
-        baseUrl: v.baseUrl,
+        language: qwenLanguageForPetText(spoken),
         timeoutMs: v.timeoutMs,
         cacheVersion: v.cacheVersion,
         outDir: voiceDir,
+        fetchImpl: deliveryBlock ? (...args) => {
+          const code = deliveryBlock();
+          if (code) throw Object.assign(new Error('语音提交前来源或会话已变化'), { code });
+          return fetch(...args);
+        } : undefined,
       });
       const key = path.basename(result.path, '.wav');
       audioFiles.set(key, result.path);
@@ -681,7 +772,7 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
    * 到点 abort 流并抛 code='timeout'；定时器一定在 finally 里清掉。超时错误同样走
    * 「一个字都没吐出来才换档重试」的既有规则，所以最坏是两次尝试各等一个超时。
    */
-  async function complete({ system, user, maxTokens = 800, temperature = 1, signal = null, reasoningEffort } = {}) {
+  async function complete({ system, systemForSubmit, user, promptForSubmit, maxTokens = 800, temperature = 1, signal = null, reasoningEffort } = {}) {
     const llm = ctx.get('llm');
     if (!llm?.stream) throw new Error('DSH 的 llm 服务不可用（无法发起模型调用）');
     const target = resolveModel();
@@ -692,7 +783,6 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
       provider: target.provider,
       model: target.model,
       system: String(system || ''),
-      messages: [{ role: 'user', content: [{ type: 'text', text: String(user || '') }] }],
       maxTokens: clampInt(maxTokens, 800, 128, 4000),
       temperature: Math.min(2, Math.max(0, Number(temperature) || 1)),
     };
@@ -702,7 +792,11 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
       : [undefined];
     let lastFailure = null;
     for (const effort of attempts) {
-      const options = effort ? { ...base, reasoningEffort: effort } : base;
+      // A replacement attempt must read current approvals before it starts. A stale role ends here.
+      const prompt = promptForSubmit?.() ?? {system:systemForSubmit?.() ?? base.system,user};
+      const options = { ...base, system:String(prompt.system || ''),
+        messages: [{ role:'user', content:[{ type:'text', text:String(prompt.user || '') }] }] };
+      if (effort) options.reasoningEffort = effort;
       let text = '';
       let usage = null;
       let timedOut = false;
@@ -738,6 +832,8 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
         return { text, usage, model: target.model };
       } catch (error) {
         const failure = timedOut ? llmTimeoutError(timeoutMs) : error;
+        // A failed attempt can still provide usage. The caller settles a returned attempt only.
+        recordUsage(usage, target.model);
         lastFailure = failure;
         // 只有「一个字都没吐出来」才换档重试，避免重复计费/半截回复。
         if (text) throw failure;
@@ -778,9 +874,10 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
       lines.push(role.persona.slice(0, 4200));
       lines.push('');
     }
+    if (role.growth) lines.push(role.growth, '');
     if (memory) {
       lines.push('【记忆卡（你记得的事；越早的事记得越模糊，别把模糊的事说得很确定）】');
-      // memoryBlock() 返回的已经按 injectMaxChars.pet 裁过；这里不再二次截断（P1，2026-11-01）。
+      // 渲染器按 injectMaxChars.pet 一并裁剪文字和来源。
       lines.push(memory);
       lines.push('');
     }
@@ -807,20 +904,18 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
     return lines.join('\n');
   }
 
-  function formatHistory(history, turns, currentText, ownerName) {
-    const messages = history.messages.slice(-Math.max(1, turns) * 2);
+  function formatHistory(messages, ownerName) {
     const lines = [];
     for (const m of messages) {
       if (!m.text) continue;
       const who = m.role === 'user' ? ownerName : '你';
       lines.push(`${who}：${clip(m.text, 200)}`);
     }
-    lines.push(`${ownerName}（现在）：${clip(currentText, 500)}`);
     return lines.join('\n');
   }
 
   // ── 对外：聊天 ──────────────────────────────────────────────────────────
-  async function chat({ text = '', modality = 'text', inputModality = modality, allowScreenLook = true, voiceProvider, voiceId, voiceComplete } = {}) {
+  async function chat({ text = '', modality = 'text', inputModality = modality, allowScreenLook = true, voiceProvider, voiceId, voiceComplete, role = roleInfo() } = {}) {
     const s = settings();
     if (!s.chat.enabled) return { ok: false, error: '桌宠对话已关闭（设置 → 桌宠 → 对话）' };
     const say = String(text ?? '').trim().slice(0, MAX_INPUT_CHARS);
@@ -833,90 +928,129 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
         if (gate?.blocked) return { ok: false, error: `今天的 token 额度用完了（其他类）：${gate.message || '已到上限'}` };
       } catch {}
     }
+    if (!isRoleCurrent(role)) return ROLE_CHANGED;
 
     inFlight += 1;
     const startedAt = Date.now();
-    const history = readHistory();
-    const role = roleInfo();
-    const owner = ownerInfo();
-    // 对话里问到屏幕（"能看得到我屏幕吗 / 看看我桌面"）才现截一张：
-    // 截图/视觉失败也要明确告诉她"没看清"，让她如实回答，不许编。
-    let screenBlock = '';
-    if (allowScreenLook && screen?.enabled?.() && wantsScreenLook(say)) {
-      try {
-        const look = await screen.look({ force: true, ownerName: owner.name, reason: 'chat' });
-        screenBlock = buildChatScreenBlock(look?.verdict || null);
-        pluginLog(`[pet-chat] 对话里看了一眼屏幕：${look?.verdict?.ok ? (look.verdict.summary || '（无摘要）').slice(0, 80) : (look?.error || '没看清')}`);
-      } catch (error) {
-        pluginLog('[pet-chat] 看屏幕失败（按没看清回答）：', String(error?.message ?? error).slice(0, 160));
-        screenBlock = buildChatScreenBlock(null);
-      }
-    }
-    const system = buildChatSystemPrompt({ role, owner, memory: memoryBlock(), purpose: purposeBackground(), modality: mode });
-    const userParts = [
-      history.messages.length ? '【最近聊天】' : '',
-      history.messages.length ? formatHistory(history, s.chat.historyTurns, say, owner.name) : say,
-      history.messages.length ? '' : `（${owner.name}在桌面上对你说）${say}`,
-    ];
-    if (screenBlock) userParts.push('', screenBlock);
-    const user = userParts.filter(Boolean).join('\n');
-
     try {
-      const result = await (voiceComplete || complete)({
-        system,
-        user,
+      const history = readHistory(role);
+      const owner = ownerInfo();
+      const userMessage = { id:'u-'+crypto.randomUUID(), role:'user', text:say, modality:inputModality==='voice'?'voice':'text', at:startedAt };
+      interactions.incoming(role, 'chat', userMessage, history.messages);
+      const userParts = [`${owner.name}（现在）：${say}`];
+      // 对话里问到屏幕才截一张。截图失败时明确告诉模型没看清。
+      if (allowScreenLook && screen?.enabled?.() && wantsScreenLook(say)) {
+        let screenBlock;
+        try {
+          const look = await screen.look({ force: true, ownerName: owner.name, reason: 'chat' });
+          if (!isRoleCurrent(role)) return ROLE_CHANGED;
+          screenBlock = buildChatScreenBlock(look?.verdict || null);
+          pluginLog(`[pet-chat] 对话里看了一眼屏幕：${look?.verdict?.ok ? (look.verdict.summary || '（无摘要）').slice(0, 80) : (look?.error || '没看清')}`);
+        } catch (error) {
+          pluginLog('[pet-chat] 看屏幕失败（按没看清回答）：', String(error?.message ?? error).slice(0, 160));
+          screenBlock = buildChatScreenBlock(null);
+        }
+        if (!isRoleCurrent(role)) return ROLE_CHANGED;
+        userParts.push('', screenBlock);
+      }
+      let submittedSources = [];
+      let submittedAction = null;
+      const canDeliverReply = () => {
+        if (!replySourcesCurrent(role, submittedSources)) return false;
+        if (!submittedAction) return true;
+        const current = readBiliAction(role,say,purposeSourceAccess(role));
+        return current?.text === submittedAction.text &&
+          current.sourceRefs.join('\n') === submittedAction.sourceRefs.join('\n');
+      };
+      const promptForSubmit = () => {
+        const promptRole = roleInfo();
+        if (!isRoleCurrent(role, promptRole)) throw Object.assign(new Error(ROLE_CHANGED.error), { code:ROLE_CHANGED.code });
+        const purpose = purposeBackground(role);
+        const access = purposeSourceAccess(role);
+        const memory = memoryPrompt(purpose.sourceRefs, access);
+        submittedAction = readBiliAction(role,say,access);
+        const baseRefs = purposeSourceRefs(memory.sourceRefs,submittedAction?.sourceRefs ?? []);
+        const visible = projectPetRecentContext(history.messages, { limit:s.chat.historyTurns * 2,
+          access, baseRefs });
+        const recent = formatHistory(visible.messages, owner.name);
+        const system = buildChatSystemPrompt({role:promptRole,owner:owner.name,memory:memory.text,purpose,modality:mode});
+        if (!isRoleCurrent(role)) throw Object.assign(new Error(ROLE_CHANGED.error), { code:ROLE_CHANGED.code });
+        submittedSources = visible.sourceRefs;
+        if (!canDeliverReply()) throw Object.assign(new Error(PURPOSE_SOURCE_CHANGED.error), { code:PURPOSE_SOURCE_CHANGED.code });
+        return { system:submittedAction ? system+'\n\n'+submittedAction.text.trimEnd() : system,
+          user:[recent ? '【最近聊天】' : '', recent, ...userParts].filter(Boolean).join('\n') };
+      };
+      const request = {
+        promptForSubmit,
         maxTokens: mode === 'voice' ? 400 : 700,
         reasoningEffort: mode === 'voice' ? 'low' : undefined,
         temperature: s.chat.temperature,
-      });
+      };
+      let legacyPrompt;
+      const result = voiceComplete ? await voiceComplete({
+        ...request,
+        get system() { return (legacyPrompt ??= promptForSubmit()).system; },
+        get user() { return (legacyPrompt ??= promptForSubmit()).user; },
+      }) : await complete(request);
       recordUsage(result.usage, result.model);
+      if (!isRoleCurrent(role)) return ROLE_CHANGED;
+      if (!canDeliverReply()) return PURPOSE_SOURCE_CHANGED;
       let reply = cleanReply(result.text);
       if (!reply) return { ok: false, error: '她这次没说话（模型返回空）' };
       if (mode === 'voice') reply = clipForVoice(stripStageDirections(reply), s.chat.voiceMaxChars);
       else reply = clip(reply, s.chat.maxReplyChars);
 
       const now = Date.now();
-      const userMessage = { id: `u-${now}-${tokenHash(say).slice(0, 6)}`, role: 'user', text: say, modality: inputModality === 'voice' ? 'voice' : 'text', at: now };
-      const aiMessage = { id: `a-${now}-${tokenHash(reply).slice(0, 6)}`, role: 'assistant', text: reply, modality: mode, at: now };
+      const aiMessage = { id: 'a-' + crypto.randomUUID(), role: 'assistant', text: reply, modality: mode, at: now };
+      const sourceRefs = submittedSources;
+      if (sourceRefs.length) aiMessage.sourceRefs = sourceRefs;
       if (mode === 'voice' && voiceProvider === 'deepseek') {
         aiMessage.voiceProvider = 'deepseek';
         aiMessage.voiceId = voiceId;
       } else if (mode === 'voice' && voiceProvider !== 'off') {
-        const tts = await synthesize(reply);
+        const tts = await synthesize(reply, () => !isRoleCurrent(role) ? ROLE_CHANGED.code : canDeliverReply() ? '' : PURPOSE_SOURCE_CHANGED.code);
         if (tts.ok) {
           aiMessage.audioKey = tts.key;
           aiMessage.spokenText = tts.text;
         }
       }
-      // F2：历史写回必须串行。上面读到的 `history` 只是拼提示词用的快照，可能已被并发的
-      // proactive() 整份写新；所以锁内重新 readHistory 再 append，两条消息都不会丢。
-      // LLM 与 TTS 都在锁外，锁内只有内存操作 + 一次原子写，不会互相堵几十秒。
-      await serializeHistory(() => {
-        const latest = readHistory();
+      let purposeChanged = false;
+      const remembered = await serializeHistory(() => {
+        if (!isRoleCurrent(role)) return null;
+        purposeChanged = !canDeliverReply();
+        if (purposeChanged) return null;
+        const latest = readHistory(role);
+        if (canRememberChat()) {
+          bindPetHistorySource(userMessage);
+          bindPetHistorySource(aiMessage,userMessage.id,sourceRefs.length > 0);
+        }
         appendMessage(latest, userMessage);
+        interactions.mark(role, aiMessage, userMessage.id);
         appendMessage(latest, aiMessage);
         latest.lastUserAt = now;
         latest.lastAssistantAt = now;
-        saveHistory(latest);
+        const saved = saveHistory(role, latest);
+        if (saved) interactions.restore(role, 'chat', latest.messages);
         lastChatAt = now;
-        return latest;
+        return rememberEvents(role, buildPetMemoryEvents({
+          userText: say, replyText: reply, at: now, roleName: role.name, replyLocalOnly: sourceRefs.length > 0,
+          ...(saved ? {userMessage,replyMessage:aiMessage} : {}),
+        }));
       });
-      const remembered = rememberEvents(buildPetMemoryEvents({
-        userText: say,
-        replyText: reply,
-        at: now,
-        roleName: role.name,
-      }));
+      if (purposeChanged) return PURPOSE_SOURCE_CHANGED;
+      if (remembered === null || !isRoleCurrent(role)) return ROLE_CHANGED;
       lastError = '';
       return {
         ok: true,
         reply: publicMessage(aiMessage),
-        userMessage,
+        userMessage:publicMessage(userMessage),
         latencyMs: Date.now() - startedAt,
         remembered,
         voice: aiMessage.voiceProvider ? { ok: true, provider: aiMessage.voiceProvider } : aiMessage.audioKey ? { ok: true, key: aiMessage.audioKey } : (mode === 'voice' && voiceProvider !== 'off' ? { ok: false, error: lastError || '语音合成失败，已用文字回复' } : null),
       };
     } catch (error) {
+      if (error?.code === ROLE_CHANGED.code || !isRoleCurrent(role)) return ROLE_CHANGED;
+      if (error?.code === PURPOSE_SOURCE_CHANGED.code) return PURPOSE_SOURCE_CHANGED;
       lastError = String(error?.message ?? error).slice(0, 200);
       return { ok: false, error: lastError };
     } finally {
@@ -925,7 +1059,11 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
   }
 
   /** 主动搭话：文字/语音两条路都一样——先入历史，再发事件；语音合成失败只降级成文字。 */
-  async function proactive({ text, modality = 'text', purpose = null } = {}) {
+  async function proactive({ text, modality = 'text', purpose = null, textSourceRefs = [], role = roleInfo(), deliveryBlock = null } = {}) {
+    if (!isRoleCurrent(role)) return ROLE_CHANGED;
+    const dropped = code => ({ ok: false, code, error: '主动搭话条件已变化，本次结果已作废' });
+    const blockedAtStart = deliveryBlock?.();
+    if (blockedAtStart) return dropped(blockedAtStart);
     const s = settings();
     const raw = String(text ?? '').trim();
     if (!raw) return { ok: false, error: '没有内容' };
@@ -934,49 +1072,57 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
       ? clipForVoice(stripStageDirections(raw), s.chat.voiceMaxChars)
       : clip(cleanReply(raw), s.chat.maxReplyChars);
     const now = Date.now();
-    const message = { id: `p-${now}-${tokenHash(body).slice(0, 6)}`, role: 'assistant', text: body, modality: mode, at: now, proactive: true };
+    const message = { id: 'p-' + crypto.randomUUID(), role: 'assistant', text: body, modality: mode, at: now, proactive: true };
+    const sourceRefs = purposeSourceRefs(purpose, textSourceRefs);
+    if (sourceRefs.length) message.sourceRefs = sourceRefs;
     if (mode === 'voice') {
-      const tts = await synthesize(body);
+      const tts = await synthesize(body, () => !isRoleCurrent(role) ? ROLE_CHANGED.code : deliveryBlock?.() || '');
       if (tts.ok) {
         message.audioKey = tts.key;
         message.spokenText = tts.text;
       }
     }
-    // F2：和 chat() 共用同一条历史串行链；TTS 在锁外，锁内只做「读最新 → append → 原子写」，
-    // 并发的聊天消息与这条主动消息都会落进同一份历史（不再整份覆盖）。
-    await serializeHistory(() => {
-      const latest = readHistory();
+    let blocked = '';
+    const delivery = await serializeHistory(() => {
+      if (!isRoleCurrent(role)) return null;
+      blocked = deliveryBlock?.() || '';
+      if (blocked) return null;
+      const latest = readHistory(role);
+      if (canRememberChat()) bindPetHistorySource(message,'',sourceRefs.length > 0);
+      interactions.mark(role, message);
       appendMessage(latest, message);
       latest.lastProactiveAt = now;
       latest.lastAssistantAt = now;
-      saveHistory(latest);
+      const saved = saveHistory(role, latest);
+      if (saved) interactions.restore(role, 'chat', latest.messages);
       lastProactiveAt = now;
-      return latest;
+      const written = rememberEvents(role, buildPetMemoryEvents({
+        replyText: body, at: now, roleName: role.name, replyLocalOnly: sourceRefs.length > 0,
+        ...(saved ? {replyMessage:message} : {}),
+      }));
+      emit({
+        type: 'proactive',
+        text: body,
+        modality: mode,
+        audioKey: message.audioKey || '',
+        messageId: message.id,
+        purpose: purpose ? { kind: purpose.kind || '', need: purpose.need || '', text: String(purpose.text || '').slice(0, 120) } : null,
+      }, role);
+      return { remembered:written, historyCommitted:saved };
     });
-    const remembered = rememberEvents(buildPetMemoryEvents({
-      replyText: body,
-      at: now,
-      roleName: roleInfo().name,
-    }));
-    emit({
-      type: 'proactive',
-      text: body,
-      modality: mode,
-      audioKey: message.audioKey || '',
-      messageId: message.id,
-      purpose: purpose ? { kind: purpose.kind || '', need: purpose.need || '', text: String(purpose.text || '').slice(0, 120) } : null,
-    });
+    if (blocked) return dropped(blocked);
+    if (delivery === null || !isRoleCurrent(role)) return ROLE_CHANGED;
     return {
       ok: true,
       message: publicMessage(message),
-      remembered,
+      ...delivery,
       voice: message.audioKey ? { ok: true } : (mode === 'voice' ? { ok: false, error: lastError || '语音合成失败' } : null),
     };
   }
 
   function historyPayload(limit = 60) {
-    const history = readHistory();
     const role = roleInfo();
+    const history = readHistory(role);
     let study = [], warning;
     try { study = studyMessages(role); }
     catch { warning = '伴学记录暂时无法读取'; }
@@ -986,7 +1132,7 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
       role: { id: role.id, name: role.name },
       messages: [...history.messages, ...study].sort((a, b) => a.at - b.at)
         .slice(-clampInt(limit, 60, 1, MAX_HISTORY_MESSAGES))
-        .map(m => m.source === 'study' ? m : publicMessage(m)),
+        .map(m => m.source === 'study' ? visibleStudyMessage(m) : publicMessage(m)),
       lastUserAt: history.lastUserAt,
       lastProactiveAt: history.lastProactiveAt,
     };
@@ -994,7 +1140,7 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
 
   function status() {
     const role = roleInfo();
-    const history = readHistory();
+    const history = readHistory(role);
     const p = presence;
     const s = settings();
     return {
@@ -1047,18 +1193,21 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
     proactive,
     history: historyPayload,
     recordStudyMessage,
+    studyContext,
     poll,
     notePresence,
     online,
     readAudio,
-    cloudVoiceMessage: id => readHistory().messages.find(m => m.id === id && m.role === 'assistant' && m.voiceProvider === 'deepseek'),
+    cloudVoiceMessage,
     emit,
     purposeStateFile,
     roleInfo,
+    isRoleCurrent,
     ownerInfo,
     voiceSettings,
-    memoryBlock,
+    memoryPrompt,
     purposeBackground,
+    purposeSourceAccess,
     complete,
     synthesize,
     llmReady,

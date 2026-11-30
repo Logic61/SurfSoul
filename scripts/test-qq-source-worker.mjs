@@ -81,6 +81,8 @@ test('authorized native reads, replay, exact quotes, projection and uncertainty'
     const reopened=[...chain,...receipt(call('reopen',read,{url}),page('另一版内容'))];
     assert.equal(w.project(scope,reopened,reopened),reopened);
     assert(!JSON.stringify(seen).includes('https://'));assert.equal(metrics.length,2);
+    assert.equal(new Set(metrics.map(m=>m.receiptId)).size,2);
+    assert.ok(metrics.every(m=>/^[\da-f-]{36}$/u.test(m.receiptId) && Number.isSafeInteger(m.at)));
     assert(!JSON.stringify(seen).includes('mailbox@'));
     assert.equal(w.project(scope,h,h),h);
     const altered=structuredClone(chain);altered.at(-1).content[0].text='{}';
@@ -106,12 +108,13 @@ test('a runtime supplement seen before a picture and close preserves the termina
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'worker-signed-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const write=(file,data)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify(data));};
   const key='private:50',sid='sample',token='ef'.repeat(24),pic='mcp__snowluma__qq_get_message_images',close='mcp__snowluma__qq_close_conversation';
+  const send='mcp__snowluma__qq_send_message',unread='mcp__snowluma__qq_get_unread_messages';
   write(path.join(dir,'sessions.json'),{sessions:{[key]:sid}});
   write(path.join(dir,'social-v2.json'),{conversations:{[key]:{agentToken:token,lastUnreadSeq:3}}});
   const packet={messages:[{seq:3,plain:'看看这图，然后结束',hasMedia:true}],recent:[],partial:false,folded:null,readThroughSeq:3};
   const raw='【本轮】'+key+' · private · 17:18:00\n【本回合授权】这是主人私聊：本轮授权。\n【本次消息快照】\n'+JSON.stringify(packet)+'\n【近聊窗口（背景）】\n[]';
   const signed=sealQqWake({dir,write,key,sid,token,text:raw,profile:{fixed:'测试角色',values:{}}});
-  const menu=[pic,close,'qq_send_message','qq_get_unread_messages'].map(name=>({name,description:name,parameters:{type:'object'}}));
+  const menu=[pic,close,send,unread].map(name=>({name,description:name,parameters:{type:'object'}}));
   for(const scenario of ['ok','interrupted','changed']){
     let calls=0,imageReads=0;
     const msgs=[block('user',signed),block('user','<system-reminder>context</system-reminder>')];
@@ -138,7 +141,7 @@ test('a runtime supplement seen before a picture and close preserves the termina
       if(calls===1)return {output:{action:pic,arguments:'{}',text:'',note:''}};
       if(calls===2){
         assert.equal(r.schema.properties.note.description.includes('取图后最新补充'),scenario!=='runtime');
-        return {output:{action:'qq_send_message',arguments:JSON.stringify({key,token:'QQ_SESSION_TOKEN_1',messages:['黄色。']}),text:'',note:scenario==='pending'?'':'知道了。'}};
+        return {output:{action:send,arguments:JSON.stringify({key,token:'QQ_SESSION_TOKEN_1',messages:['黄色。']}),text:'',note:scenario==='pending'?'':'知道了。'}};
       }
       return {output:{action:'end',arguments:'{}',text:'重新判断。',note:'小记。'}};
     },undefined,{stateDir:dir});

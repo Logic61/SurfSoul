@@ -94,6 +94,8 @@ test('情景块：预算极小时优先保场合头，对话从最新往前塞',
     statusLines: [], recent: sampleRecent(), maxChars: 150,
   });
   assert.ok(scene.text.includes('QQ 私聊'), '私聊场合头必须保留');
+  assert.ok(!scene.text.includes('和主人一对一'), '未知或其他私聊不能按主人评审');
+  assert.match(buildReviewScene({ key: 'private:810001', kind: 'private', ownerPrivate: true }).text, /和主人一对一/);
   assert.ok(scene.text.length <= 150);
   if (scene.dialogueLines > 0) assert.ok(scene.text.includes('长者') || scene.text.includes('鱼'), '塞进去的应是最新几条');
 });
@@ -306,6 +308,66 @@ const sceneArgs = {
   groupName: '摸鱼群', personaName: '甘棠',
   statusLines: ['近10分钟群友发言 6 条'], recent: sampleRecent(),
 };
+
+test('Bili evidence adds only the current record range, retaining a late factual assertion for review', () => {
+  const messages = ['先把原话贴过来。'.repeat(23)+'末尾一句我没玩过。'];
+  const standard = buildReviewPrompt({ messages, arm:'hard' });
+  const unknown = buildReviewPrompt({ messages, arm:'hard', frameSample:false });
+  const sampled = buildReviewPrompt({ messages, frameSample:true });
+  assert.doesNotMatch(standard.user,/本次亲历核对|末尾一句/u);
+  assert.match(unknown.user,/<本次亲历核对>\n\{"取到分镜画面样本":"暂不能确认","其他亲历":"暂不能确认"\}/u);
+  assert.match(unknown.user,/末尾一句我没玩过/u);
+  assert.match(unknown.system,/「我没玩过」和「我玩过」都是超出记录的确定断言/u);
+  assert.match(sampled.user,/"取到分镜画面样本":"已确认"/u);
+});
+
+test('a Bili contradiction is reusable only with the same eligible evidence',async () => {
+  const {reviewer,calls} = reviewerHarness({verdicts:[
+    '{"score":45,"category":"contradiction","action":"discard","reason":"缺少游玩记录"}',
+    '{"score":91,"category":"none","reason":"不同问题"}',
+  ],cfgOverrides:{policy:'hard'}});
+  const evidence = {bvid:'BV1Sx411y7aF',frameSample:false};
+  const args = {...sceneArgs,readActionEvidence:()=>evidence};
+  const rejected=await reviewer.review(args);
+  assert.equal(rejected.category,'contradiction');
+  assert.equal(rejected.action,'revise');
+  assert.match(rejected.error,/问到原话时可以保留引用/u);
+  assert.equal((await reviewer.review(args)).category,'contradiction');
+  assert.equal(calls.length,1);
+  assert.equal(reviewer.blocked(args.key,args.messages),null);
+  assert.equal((await reviewer.review({...args,readActionEvidence:()=>({...evidence,bvid:'BV1uFmjB5Ex1'})})).allow,true);
+  assert.equal(calls.length,2);
+  assert.ok(calls.every(call=>!call.user.includes(evidence.bvid)));
+});
+
+test('changed Bili evidence stops the current draft and skips a parse retry while retaining usage',async () => {
+  const evidence = {bvid:'BV1Sx411y7aF',frameSample:true};
+  let current = evidence;
+  let calls = 0;
+  const usage = [];
+  const reviewer = createPresendReviewer({
+    getConfig:()=>({enabled:true,policy:'hard',parseRetries:1}),
+    async completeText() {
+      calls++;
+      current = {...evidence,bvid:'BV1uFmjB5Ex1'};
+      return {text:'not JSON',usage:{input_tokens:10}};
+    },
+    onUsage:measured=>usage.push(measured),
+  });
+  const result = await reviewer.review({...sceneArgs,readActionEvidence:()=>current});
+  assert.equal(result.allow,false);
+  assert.equal(result.category,'stale');
+  assert.equal(calls,1);
+  assert.deepEqual(usage,[{input_tokens:10}]);
+  assert.equal(reviewer.blocked(sceneArgs.key,sceneArgs.messages),null);
+});
+
+test('the short-draft throttle runs before accessing Bili evidence',async () => {
+  const {reviewer,calls} = reviewerHarness({verdicts:[]});
+  const result = await reviewer.review({...sceneArgs,messages:['嗯'],readActionEvidence:()=>assert.fail('skipped')});
+  assert.equal(result.skipped,'too-short');
+  assert.equal(calls.length,0);
+});
 
 test('reviewer can drop an outdated draft even when its wording scores well', async () => {
   const { reviewer, calls } = reviewerHarness({ verdicts: ['{"score":93,"action":"discard","reason":"只剩主人戳了你，先前的玩笑已经过去"}'] });

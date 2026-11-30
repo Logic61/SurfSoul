@@ -9,7 +9,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CODEX_EFFORTS } from '../lib/qq-codex-effort.js';
 
 const idle = () => {};
 const React = {
@@ -286,7 +285,7 @@ assert.ok(source.includes('最近触发'), 'QQ 鱼群卡标题没有写人话');
 const biliAgentField = client.BILI_FIELDS.flatMap((g) => g.fields).find((f) => f.path.join('.') === 'agent.sandbox');
 assert.ok(biliAgentField, 'B站页缺少 agent.sandbox 会话权限设置');
 assert.equal(biliAgentField.kind, 'select');
-assert.deepEqual((biliAgentField.options ?? []).map(([v]) => v), ['danger-full-access', 'workspace-write']);
+assert.deepEqual((biliAgentField.options ?? []).map(([v]) => v), ['workspace-write', 'danger-full-access']);
 
 // 2026-10-23 用户定：每日分享默认发自己的动态（视频卡片），下拉第一项必须是 dynamic。
 const shareViaField = client.BILI_FIELDS.flatMap((g) => g.fields).find((f) => f.path.join('.') === 'share.via');
@@ -372,9 +371,9 @@ assert.ok(source.includes('onChange: (list) => setQqToBili("includeGroups", list
 {
   const postConfigCount = (source.match(/api\("\/config", \{ method: "POST"/g) ?? []).length;
   assert.equal(postConfigCount, 1, `POST /config 只允许根「保存」一处，实际 ${postConfigCount} 处（语音页后门会覆盖草稿）`);
-  assert.ok(/function VoiceTab\(\{ toast, qq, setQqPath \}\)/.test(source), 'VoiceTab 必须接收 qq / setQqPath（目录改走全局草稿）');
-  assert.ok(source.includes('h(VoiceTab, { toast: notify, qq, setQqPath })'), 'renderTab 没有把 qq / setQqPath 传给 VoiceTab');
-  const voiceSource = source.slice(source.indexOf('function VoiceTab'), source.indexOf('function MemoryTab'));
+  assert.ok(/function VoicePackPanel\(\{ toast, qq, setQqPath \}\)/.test(source), '语音包目录仍须使用全局草稿');
+  assert.ok(source.includes('h(SoundTab, { toast: notify, qq, setQqPath, voiceModels })'), '声音页缺少音色目录或设置草稿');
+  const voiceSource = source.slice(source.indexOf('function VoicePackPanel'), source.indexOf('function MemoryTab'));
   assert.ok(voiceSource.includes('setQqPath(["voicePacks", "dir"]'), '语音页目录写入必须走 setQqPath(["voicePacks", "dir"])');
   assert.ok(!voiceSource.includes('api("/config"'), '语音页不许再直接 POST /config');
   // 既有归一化（反斜杠 → 正斜杠）必须保留：三个写入点的落点变了，归一化语义没变。
@@ -383,6 +382,32 @@ assert.ok(source.includes('onChange: (list) => setQqToBili("includeGroups", list
   assert.ok(voiceSource.includes('base.split("\\\\").join("/")'), '「用这个目录」的反斜杠归一化丢了');
   assert.ok(source.includes('改完点底部保存生效'), '语音目录提示必须写清「改完点底部保存生效」');
   assert.ok(source.includes('存到草稿'), '语音目录按钮文案应说明先「存到草稿」');
+}
+
+{
+  const writes = [];
+  const qq = { socialV2: { voice: { tts: { rvc: { enabled: true, model: "furina" } } } } };
+  const voiceModels = [
+    { id: "furina", label: "芙宁娜", pitch: 0, indexRate: 0.45, preview: false },
+    { id: "yuri-normal", label: "Yuri", pitch: -1, indexRate: 0.5, preview: true },
+  ];
+  function* walk(node) {
+    if (node && typeof node === 'object' && node.type) {
+      yield node;
+      for (const child of node.children.flat(Infinity)) yield* walk(child);
+    }
+  }
+  const controls = [...walk(client.__test.SoundTab({
+    voiceModels, qq, setQqPath: (...args) => writes.push(args),
+  }))];
+  const picker = controls.find(node => node.type === "select" && node.props["aria-label"] === "QQ 换声音色");
+  assert.ok(picker, '声音页应包含换声音色选择器');
+  assert.equal(picker.props.value, "furina");
+  picker.props.onChange({ target: { value: "yuri-normal" } });
+  assert.deepEqual(writes, [[["socialV2", "voice", "tts", "rvc"], {
+    enabled: true, model: "yuri-normal", pitch: -1, indexRate: 0.5,
+  }]]);
+  assert.ok(controls.some(node => node.type === "details"), '语音包管理应可折叠');
 }
 
 // F1（P1-7）：切角色后人格卡必须重新读取，否则旧角色的卡会被「保存人格卡」写进新角色。

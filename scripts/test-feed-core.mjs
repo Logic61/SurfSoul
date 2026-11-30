@@ -49,6 +49,10 @@ assert.deepEqual(new Set(splitTokens('DSH/AI 工具与插件')), new Set(['dsh/a
   assert.equal(preferenceHits('this is a said email trailer', enabled).length, 0);
   assert.equal(preferenceHits('AI 猫咪', enabled).length, 1);
   assert.equal(preferenceHits('AI猫咪', enabled).length, 1);
+  const { disabled } = normalizePreferences({like:['AI'],weights:{AI:0}});
+  assert.equal(preferenceHits('AI 猫咪',disabled).length,0);
+  assert.equal(preferenceHits('AI 猫咪',disabled,{includeDisabled:true}).length,1);
+  assert.equal(preferenceHits('email trailer',disabled,{includeDisabled:true}).length,0);
 }
 {
   const { enabled } = normalizePreferences({ like: ['AI', '猫咪'], weights: { AI: 2 } });
@@ -151,6 +155,37 @@ function quotaTester(labels, weights, n, perPref = 3, seed = 1) {
   }));
   const result = selectDiverse(list, enabled, { n: 6, perPref: 2, generic: 0, seed: 1 });
   assert.equal(result.picked.length, 6, '单偏好时候选够就能看满 N 条');
+}
+
+{
+  const { enabled } = normalizePreferences({like:['木刻']});
+  const list = [
+    candidate('BVpref','木刻',{hits:enabled,score:5}),
+    candidate('BVgeneric','其他选题',{score:3}),
+    candidate('BVdoc','纪录片',{score:2.8}),
+    candidate('BVmisc','另外一题',{score:2.7}),
+    candidate('BVfourth','另一个主题',{score:2.6}),
+    candidate('BVfifth','另一个候选',{score:2.5}),
+    candidate('BVsixth','边界外候选',{score:2.4}),
+  ];
+  const promoteGeneric = unkeyed => {
+    assert.deepEqual(unkeyed.map(item=>item.bv),['BVgeneric','BVdoc','BVmisc','BVfourth','BVfifth']);
+    return {index:1,topic:'纪录片'};
+  };
+  const baseline = selectDiverse(list,enabled,{n:3,generic:2});
+  const ranked = selectDiverse(list,enabled,{n:3,generic:2,promoteGeneric});
+  assert.deepEqual(ranked.picked.map(item=>item.bv),['BVpref','BVdoc','BVgeneric']);
+  assert.deepEqual(ranked.quotas,baseline.quotas);
+  assert.deepEqual(ranked.counts,baseline.counts);
+  assert.deepEqual(ranked.picked.map(item=>item._interest),[undefined,'纪录片',undefined]);
+  assert.equal(ranked.picked[1]._score,2.8);
+  assert.equal(ranked.picked[1]._via,'__none__');
+  const unused = () => assert.fail('全由配置偏好填满或补位关闭时无需读取兴趣');
+  selectDiverse(list,enabled,{n:1,promoteGeneric:unused});
+  selectDiverse(list,enabled,{n:3,generic:0,promoteGeneric:unused});
+  const fifth = selectDiverse(list,enabled,{n:3,generic:2,promoteGeneric:()=>({index:4,topic:'纪录片'})});
+  assert.equal(fifth.picked[1].bv,'BVfifth');
+  assert.deepEqual(selectDiverse(list,enabled,{n:3,generic:2,promoteGeneric:()=>({index:5,topic:'纪录片'})}),baseline);
 }
 
 // ── 搜索轮换：同种子稳定、换种子换页/换排序 ─────────────────────────────

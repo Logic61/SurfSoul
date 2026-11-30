@@ -5,6 +5,7 @@ import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createRejectFallback, normalizePresendReviewConfig} from '../src/presend-review.js';
 import {readQqSessionContext} from '../src/qq-session-context.js';
+import {resolveQqWake} from '../src/qq-wake-checkpoint.js';
 import {planQqModelInput} from '../plugins/surfcore/lib/qq-input-plan.js';
 import {bridgeHarness} from './audit-bridge-harness.mjs';
 
@@ -33,7 +34,7 @@ test('a delayed QQ wake identifies the real poke among earlier and later unread 
   } finally { await h.close(); }
 });
 
-test('a slow draft waits for fresh chat only when a live unread arrival intervenes', async () => {
+test('a new group message stays unread without cancelling the queued reply', async () => {
   const key = 'group:456';
   let now = Date.now();
   class Clock extends Date { static now() { return now; } }
@@ -59,16 +60,13 @@ test('a slow draft waits for fresh chat only when a live unread arrival interven
     assert.equal(stillCurrent.status, 200, await stillCurrent.text());
     now += 1000;
     append('2', '现在换话题了');
-    const stale = await send('接着说头一个话题');
-    assert.equal(stale.status, 409);
-    assert.match((await stale.json()).error, /qq_get_unread_messages/);
-    assert.equal(sends(), 1);
-    assert.equal(st.sendTimes.length, 1, 'a withheld draft does not consume a message slot');
+    const reply = await send('接着说头一个话题');
+    assert.equal(reply.status, 200, await reply.text());
+    assert.equal(sends(), 2);
+    assert.equal(st.sendTimes.length, 2, 'both delivered replies count against the send limit');
     const unread = await fetch(origin + '/api/socialV2/unread?key=group:456', { headers });
     assert.equal(unread.status, 200);
     assert.match(JSON.stringify(await unread.json()), /现在换话题了/);
-    const refreshed = await send('现在说哪个？');
-    assert.equal(refreshed.status, 200, await refreshed.text());
     assert.equal(sends(), 2);
   } finally {
     if (server) await new Promise(resolve => server.close(resolve));
@@ -78,7 +76,7 @@ test('a slow draft waits for fresh chat only when a live unread arrival interven
 
 test('discard cancels an existing text fallback and never schedules a replacement', async () => {
   let fallback;
-  let verdict = { allow: false, score: 60, threshold: 75, reason: '回错了人', error: '换一句', attempt: 1 };
+  let verdict = { allow: false, category:'style', score: 60, threshold: 75, reason: '措辞略拘谨', error: '换一句', attempt: 1 };
   const h = await bridgeHarness({
     config: { socialV2: { review: { enabled: true } } },
     globals: {
@@ -110,6 +108,63 @@ test('discard cancels an existing text fallback and never schedules a replacemen
   } finally {
     fallback?.dispose();
     if (server) await new Promise(resolve => server.close(resolve));
+    await h.close();
+  }
+});
+
+test('a queued style fallback cannot reach the gateway after a hard review supersedes it',async()=>{
+  let verdict={allow:false,category:'style',score:55,threshold:75,reason:'语气拘谨',error:'改一下',attempt:1};
+  let fallback, dispatch, delivery;
+  let enter, release;
+  const blocked=new Promise(resolve=>{enter=resolve;});
+  const gate=new Promise(resolve=>{release=resolve;});
+  const atGateway=[];
+  const h=await bridgeHarness({config:{socialV2:{review:{enabled:true}}},globals:{
+    normalizePresendReviewConfig,
+    createPresendReviewer:()=>({review:async()=>verdict,
+      blocked:(_key,draft)=>verdict.category==='contradiction' && draft.includes('现在声称完成了')}),
+    createRejectFallback: options=>{
+      dispatch=options.send;
+      fallback=createRejectFallback(options);
+      const schedule=fallback.schedule;
+      fallback.schedule=(key,msg,opts)=>{delivery=opts.delivery;return schedule(key,msg,opts);};
+      return fallback;
+    },
+    fetch:async(url,init)=>{
+      if (String(url).endsWith('send_group_msg')) {
+        const words=JSON.parse(init.body).message.map(x=>x.data.text).join('');
+        atGateway.push(words);
+        if (words==='占用模拟网关') {enter();await gate;}
+      }
+      return {ok:true,status:200,json:async()=>({status:'ok',retcode:0,data:{message_id:44}})};
+    }
+  }});
+  let server;
+  try {
+    const key='group:456';
+    h.setMode('reserved2');
+    server=h.startConsoleServer();
+    if (!server.listening) await new Promise(resolve=>server.once('listening',resolve));
+    const send=words=>fetch('http://127.0.0.1:'+server.address().port+'/api/socialV2/send-message',{
+      method:'POST',headers:{'content-type':'application/json','x-console-token':'fixture-console-token','x-agent-token':h.getSocialV2State(key).agentToken},
+      body:JSON.stringify({key,messages:[words]})});
+    assert.equal((await send('曾被认为只是语气问题')).status,422);
+    const barrier=h.sendMessagesV2(key,['占用模拟网关'],[]);
+    await blocked;
+    const waiting=dispatch(key,['曾被认为只是语气问题'],delivery);
+    assert.equal(h.getSocialV2State(key).sendTimes.length,1,'fallback passed its initial checks and entered the queue');
+    const queuedNormal=assert.rejects(h.sendMessagesV2(key,['现在声称完成了'],[]),/排队的草稿已被评审标记/);
+    verdict={...verdict,category:'contradiction',reason:'记录明确写未完成'};
+    assert.equal((await send('现在声称完成了')).status,422);
+    assert.equal(fallback.size(),0);
+    release();
+    await Promise.all([barrier,waiting,queuedNormal]);
+    assert.deepEqual(atGateway,['占用模拟网关']);
+    assert.equal(h.getSocialV2State(key).sendTimes.length,0,'withdrawn send released its reserved slot');
+  } finally {
+    release();
+    fallback?.dispose();
+    if (server) await new Promise(resolve=>server.close(resolve));
     await h.close();
   }
 });
@@ -225,7 +280,7 @@ test('screen observation stays in the owner chat; the action menu is sent once',
 test('registry revision waits for idle, preserves unread, and sends exactly one master prompt to the replacement', async () => {
   const key = 'group:99', old = 'old-session';
   const h = await bridgeHarness({config:{ownerQQ:7, allow:{groups:['99']}}, savedState:{
-    sessions:{[key]:old}, sessionPolicies:{[key]:JSON.stringify(['reserved2','qq-chat-v2',null])}
+    sessions:{[key]:old}, sessionPolicies:{[key]:JSON.stringify(['reserved2','qq-chat-v2',null,'legacy-self-notes-console','current-role-growth-view'])}
   }});
   try {
     h.setMode('reserved2');
@@ -321,5 +376,49 @@ test('real QQ wake builds indexed session settings and drops superseded or openi
     const resumed=withoutOpening.messages.map(m=>m.content[0].text).join('\n');
     assert.match(resumed,/改成紫色/);
     assert.doesNotMatch(resumed,/开场用的蓝色记号/);
+  } finally { await h.close(); }
+});
+
+test('current QQ agreement prevails over an old opening or durable prompt checkpoint', async () => {
+  const key='private:10001';
+  const h=await bridgeHarness({config:{ownerQQ:10001,allow:{private:['10001']},dsh:{qqEngine:'openai-api'}},files:{
+    'dsh/surfcore/config.json':{admin:{qq:'10001',displayName:'默认称呼'}},
+  }});
+  try {
+    h.setMode('reserved2');
+    async function wake(text,id) {
+      h.appendSocialV2Message(key,'主人',text,text,false,true,id,[],'10001',[]);
+      await h.deliverPrompt(key,'',{wakeReason:'question', silent:true});
+      return h.calls.prompts.at(-1).content[0].text;
+    }
+    const first=await wake('以后叫我旧别名','1');
+    // The legacy opening copied a dynamic nickname into a fixed instruction.
+    const addressLine=first.match(/^【管理员·温柔模式】[^\r\n]*/mu)?.[0];
+    assert.ok(addressLine);
+    assert.doesNotMatch(addressLine,/旧别名/u);
+    assert.match(addressLine,/默认称呼/u);
+    assert.match(readQqSessionContext(first).values.agreement,/当前称呼：旧别名/u);
+    const legacyLine=addressLine.replace(/（[^）]*）(?=，先接情绪)/u,'（称呼「旧别名」）').padEnd(addressLine.length);
+    const legacyOpening=first.replace(addressLine,legacyLine);
+    h.state.promptReceipts[key].fixedContext=h.state.promptReceipts[key].fixedContext.replace(addressLine,legacyLine);
+
+    const memory=path.join(h.temp,'dsh','surfcore','memory','memory-card.json');
+    fs.writeFileSync(memory,JSON.stringify({records:[],meta:{restrictedSourceRefs:['qq:private:10001:1']}}));
+    await wake('再叫我一声？','2');
+    const latest=await wake('这轮说今天的新进展','3');
+    const options={resolveCheckpoint:(...args)=>resolveQqWake(path.join(h.temp,'state'),...args)};
+    const message=text=>({role:'user',content:[{type:'text',text}]});
+    assert.equal(Object.hasOwn(readQqSessionContext(latest)?.values || {},'agreement'),false);
+    for (const history of [[legacyOpening,latest],[latest]]) {
+      const planned=planQqModelInput({messages:history.map(message),tools:[],sessionId:h.state.sessions[key]},options);
+      assert.equal(planned.projected,true);
+      assert.doesNotMatch(planned.messages[0].content[0].text,/当前称呼：旧别名|称呼「旧别名」/u);
+      assert.match(planned.messages.at(-1).content[0].text,/今天的新进展/u);
+    }
+    await wake('今后称呼我白羽','4');
+    const followup=await wake('我还有一件事要说','5');
+    const withNewAgreement=planQqModelInput({messages:[legacyOpening,followup].map(message),tools:[],sessionId:h.state.sessions[key]},options);
+    assert.match(withNewAgreement.messages[0].content[0].text,/当前称呼：白羽/u);
+    assert.doesNotMatch(withNewAgreement.messages[0].content[0].text,/当前称呼：旧别名|称呼「旧别名」/u);
   } finally { await h.close(); }
 });

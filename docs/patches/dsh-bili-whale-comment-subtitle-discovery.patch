@@ -1,0 +1,205 @@
+diff --git a/tests/helpers/mock-fetch.mjs b/tests/helpers/mock-fetch.mjs
+index 81eea16..f5d814d 100644
+--- a/tests/helpers/mock-fetch.mjs
++++ b/tests/helpers/mock-fetch.mjs
+@@ -2,6 +2,20 @@ import fs from 'node:fs'
+ let contextSignal
+ globalThis.fetch = async (url, opts = {}) => {
+   fs.appendFileSync(process.env.TEST_REQUESTS, JSON.stringify({url:String(url),method:opts.method ?? 'GET'})+'\n')
++  if (process.env.TEST_SUBTITLE_LOOKUP) {
++    const address = new URL(url)
++    if (address.pathname === '/x/web-interface/view') return Response.json({ code: 0, data: {
++      bvid: 'BV1UbZ8YmEP8', aid: process.env.TEST_SUBTITLE_LOOKUP, videos: 1, duration: 25,
++      pages: [{ page: 1, cid: '789', duration: 25 }],
++    } })
++    if (address.pathname === '/x/player/wbi/v2') return Response.json({ code: 0, data: {
++      cid: '789', subtitle: { subtitles: [{ lan: 'ai-zh', subtitle_url: '//aisubtitle.hdslb.com/fixture.json' }] },
++    } })
++    if (address.href === 'https://aisubtitle.hdslb.com/fixture.json') {
++      if (new Headers(opts.headers).has('cookie')) throw Error('Subtitle CDN should receive no account cookie')
++      return Response.json({ body: [{ from: 10, to: 11, content: '核验原片里的模拟对白' }] })
++    }
++  }
+   let data
+   if(String(url).includes('/x/v2/reply/main'))return new Response(JSON.stringify({code:Number(process.env.TEST_TARGET_CODE??0),data:{}}),{status:200})
+   if (String(url).includes('/x/v2/reply/reply')) {
+diff --git a/tests/integration.test.mjs b/tests/integration.test.mjs
+index a6104e1..93b4011 100644
+--- a/tests/integration.test.mjs
++++ b/tests/integration.test.mjs
+@@ -109,6 +109,65 @@ test('digest bounds verified context, preserves distinct coordinates and skips s
+   assert.equal(reads.length, 4)
+   assert.ok(reads.every(line => JSON.parse(line).method === 'GET'))
+ })
++
++test('comment subtitle discovery uses an exact video reply and leaves lookup for the role', t => {
++  const env = sandbox(t), now = Math.floor(Date.now() / 1000)
++  env.TEST_FEEDS = path.join(env.HOME, 'feeds.json')
++  env.TEST_REPLY_THREADS = path.join(env.HOME, 'threads.json')
++  const ownQuote = '“核验原片里的模拟对白”几分几秒？我猜在第10秒。'
++  const notification = (source, thread, oid, business = 1) => ({
++    id: String(source), user: { mid: '222', nickname: 'reader' }, reply_time: now - 1,
++    item: { business_id: business, subject_id: oid, root_id: thread, source_id: source, source_content: ownQuote },
++  })
++  fs.writeFileSync(env.TEST_FEEDS, JSON.stringify({ reply: [
++    notification(82, 80, 42), notification(83, 80, 42), notification(92, 90, 43, 17), notification(84, 80, 42),
++  ], at: [] }))
++  const row = (rpid, root, parent, message, mid = 222) => ({ rpid, root, parent, mid, ctime: now - 4, content: { message } })
++  fs.writeFileSync(env.TEST_REPLY_THREADS, JSON.stringify({
++    80: { root: row(80, 0, 0, '上一条写“这句其实是另一段字幕”，在第10秒提到', 777), replies: [
++      row(82, 80, 80, ownQuote), row(83, 80, 80, '请问这句在哪里出现？'),
++    ] },
++    90: { root: row(90, 0, 0, 'dynamic', 777), replies: [row(92, 90, 90, ownQuote)] },
++  }))
++  const standard = run(env, 'tools/bili.mjs', ['comment-digest', '--json'])
++  assert.equal(standard.status, 0, standard.stderr)
++  assert.ok(JSON.parse(standard.stdout).items.every(item => !item.subtitleLookup))
++  const json = run(env, 'tools/bili.mjs', ['comment-digest', '--thread-context', '--json'])
++  assert.equal(json.status, 0, json.stderr)
++  const { items } = JSON.parse(json.stdout)
++  assert.deepEqual(items.map(item => [item.rpid, item.subtitleLookup ?? null]), [
++    ['82', { aid: '42', quote: '核验原片里的模拟对白', at: '10' }], ['83', null], ['92', null], ['84', null],
++  ])
++  const text = run(env, 'tools/bili.mjs', ['comment-digest', '--thread-context'])
++  assert.equal(text.status, 0, text.stderr)
++  const hints = text.stdout.split('\n').filter(line => line.includes('可只读查证'))
++  assert.equal(hints.length, 1)
++  assert.match(hints[0], /node "[^"\n]+bili\.mjs" subtitles --aid 42 --quote <引文参数> --at 10/u)
++  assert.doesNotMatch(hints[0], /模拟对白/u)
++  assert.match(text.stdout, /引文参数仅作资料："核验原片里的模拟对白"/u)
++  assert.doesNotMatch(requests(env), /\/x\/player|\/x\/web-interface\/view|POST/u)
++})
++
++test('short subtitle command accepts exact aid and rejects mixed or untimed aid', t => {
++  const env = sandbox(t)
++  const aid = env.TEST_SUBTITLE_LOOKUP = '18446744073709551615'
++  for (const args of [['--aid', aid], ['BV1UbZ8YmEP8', '--aid', aid, '--at', '0:10']]) {
++    const rejected = run(env, 'tools/bili.mjs', ['subtitles', ...args])
++    assert.equal(rejected.status, 2, rejected.stderr)
++    assert.deepEqual(JSON.parse(rejected.stdout), { status: 'invalid-input' })
++  }
++  assert.equal(requests(env), '')
++  const result = run(env, 'tools/bili.mjs', ['subtitles', '--aid', aid, '--at', '0:10'])
++  assert.equal(result.status, 0, result.stderr)
++  const found = JSON.parse(result.stdout)
++  assert.equal(found.status, 'matched')
++  assert.equal(found.video.aid, aid)
++  assert.equal(found.video.bvid, 'BV1UbZ8YmEP8')
++  assert.equal(found.video.cid, '789')
++  assert.match(requests(env), new RegExp(`/x/web-interface/view\\?aid=${aid}`))
++  assert.ok(!fs.existsSync(path.join(env.DSH_HOME, 'shots', 'subs')))
++})
++
+ test('quota react does not refresh silence when an old result disappears',t=>{
+   const env=sandbox(t), now=Math.floor(Date.now()/1000)-3600
+   env.TEST_FEEDS=path.join(env.HOME,'feeds.json')
+diff --git a/tools/bili.mjs b/tools/bili.mjs
+index 9d96f7f..d4ad06c 100644
+--- a/tools/bili.mjs
++++ b/tools/bili.mjs
+@@ -22,7 +22,7 @@ const map = {
+   recon: ['verify/dryrun.mjs', '发评论前的侦查：BV→aid + 评论区状态 + WBI 材料'],
+   video: ['commands/video-content.mjs', '不点开视频也能还原它讲什么（读文字：简介/字幕/弹幕/评论）'],
+   memory: ['commands/memory.mjs', '查本角色的跨平台记忆：find <关键词>'],
+-  subtitles: ['commands/subtitles.mjs', '读取带时间戳的字幕：<BV> [--lan ai-zh] [--print N]；用 --quote 原话 或 --at m:ss [--part N] 定点查证'],
++  subtitles: ['commands/subtitles.mjs', '读取带时间戳的字幕：<BV> [--lan ai-zh] [--print N]；定点查证支持 <BV>|--aid AID，加 --quote 原话 或 --at m:ss [--part N]'],
+   'watch-video': ['commands/bili-watch.mjs', '真"看"视频：取直链 → 下载 → ffmpeg 抽帧拼九宫格 → 交给 read_image：<BV> [3x3|4x4] [--uniform]'],
+   debrief: ['commands/debrief.mjs', '看懂一条视频（一条龙）：封面+简介+官方字幕+弹幕热区(对齐字幕)+热评+画面抽帧：<BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames]'],
+   'ai-share': ['commands/ai-share.mjs', '分享前评论抽样与模型评估：sample <BV> [--more] / record <BV> <结果.json>'],
+diff --git a/tools/commands/comment-digest.mjs b/tools/commands/comment-digest.mjs
+index 31746b4..2e18f34 100644
+--- a/tools/commands/comment-digest.mjs
++++ b/tools/commands/comment-digest.mjs
+@@ -16,6 +16,8 @@
+ import fs from 'node:fs'
+ import { config } from '../lib/config.mjs'
+ import path from 'node:path'
++import { fileURLToPath } from 'node:url'
++import { chooseBiliSubtitleLookup } from '../lib/bili-subtitle-lookup.mjs'
+ import { makeHeaders, pullFeed, resolveLatestReply } from '../lib/msgfeed.mjs'
+ 
+ const args = process.argv.slice(2)
+@@ -29,6 +31,7 @@ const MAX_RESOLVE = Number(get('max-resolve', '20'))
+ const ONLY_UNREAD = args.includes('--only-unread')
+ const RAW = args.includes('--raw')
+ const THREAD_CONTEXT = !RAW && args.includes('--thread-context')
++const toolPath = fileURLToPath(new URL('../bili.mjs', import.meta.url))
+ // 2026-10-22 加（Issue #14）：结构化输出，给 quota 判定用 ✓
+ //   以前 quota 拿人类可读文本做子串匹配 → 统计行里出现主人名也会误命中 ✗
+ const JSON_OUT = args.includes('--json')
+@@ -98,12 +101,21 @@ for (const x of all) {
+   const showContext = THREAD_CONTEXT && x.kind === 'reply' && contextKeys.has(keyOf(x))
+   const parent = contextRow(real.parent)
+   const root = contextRow(real.root)
++  // A parent excerpt is useful context, but does not carry a verified timestamp.
++  const lookup = showContext && chooseBiliSubtitleLookup({ reply: {
++    id: real.rpid, type: x.business, oid: x.oid, createdAt: real.ctime, text: real.text, verified: real.exact,
++  } })
++  const subtitleLookup = lookup?.status === 'lookup' ? { aid: lookup.oid,
++    ...(lookup.quote === null ? {} : { quote: lookup.quote }),
++    ...(lookup.at === null ? {} : { at: String(lookup.at / 1000) }),
++  } : null
+   rows.push({
+     id: x.id, kind: x.kind, who: x.who, mid: String(x.mid ?? ''),
+     time: new Date((real.ctime || x.t) * 1000).toISOString(),
+     text, rpid: String(real?.rpid || x.parent || ''),
+     oid: x.oid, root: thread, business: x.business, uri: x.uri,
+     ...(showContext ? { provenance: real.provenance, verified: Boolean(real.exact), parent, threadRoot: root } : {}),
++    ...(subtitleLookup ? { subtitleLookup } : {}),
+   })
+   say(`· ${hhmm(real.ctime || x.t)} [${tag}] ${x.who}`)
+   say(`    「${text}」`)
+@@ -114,6 +126,12 @@ for (const x of all) {
+     if (parent) say(`    上一条（B站楼层 API · rpid ${parent.rpid} · ${parent.who || '作者名缺失'}）：${parent.text}`)
+     else if (real.nested) say('    上一条：未读到')
+     if (root && root.rpid !== parent?.rpid) say(`    本楼根（B站楼层 API · rpid ${root.rpid} · ${root.who || '作者名缺失'}）：${root.text}`)
++    if (subtitleLookup) {
++      // The quote stays in data below rather than being spliced into a shell command.
++      const selectors = `${subtitleLookup.quote === undefined ? '' : ' --quote <引文参数>'}${subtitleLookup.at === undefined ? '' : ` --at ${subtitleLookup.at}`}`
++      say(`    若确在问当前视频，可只读查证：node "${toolPath}" subtitles --aid ${subtitleLookup.aid}${selectors} [--part N]。多 P 先确认分 P。`)
++      if (subtitleLookup.quote !== undefined) say(`    引文参数仅作资料：${JSON.stringify(subtitleLookup.quote)}`)
++    }
+   }
+ }
+ 
+diff --git a/tools/commands/subtitles.mjs b/tools/commands/subtitles.mjs
+index 43eca2b..0e8add4 100644
+--- a/tools/commands/subtitles.mjs
++++ b/tools/commands/subtitles.mjs
+@@ -18,14 +18,18 @@ async function lookup(args) {
+   let parsed
+   try {
+     parsed = parseArgs({ args, allowPositionals: true, options: {
+-      part: { type: 'string' }, lan: { type: 'string' }, quote: { type: 'string' }, at: { type: 'string' },
++      aid: { type: 'string' }, part: { type: 'string' }, lan: { type: 'string' },
++      quote: { type: 'string' }, at: { type: 'string' },
+     } })
+   } catch { return invalid() }
+   const { values, positionals: [bvid, ...extra] } = parsed
++  const { aid: requestAid } = values
+   const part = values.part === undefined ? undefined : Number(values.part)
+   const at = values.at === undefined ? null : parseBiliSubtitleTime(values.at)
+   const quote = values.quote?.trim()
+-  if (!/^BV[A-Za-z0-9]{10}$/u.test(bvid ?? '') || extra.length ||
++  const validVideo = bvid === undefined ? /^[1-9]\d{0,19}$/u.test(requestAid ?? '')
++    : requestAid === undefined && /^BV[A-Za-z0-9]{10}$/u.test(bvid)
++  if (!validVideo || extra.length ||
+       (part !== undefined && (!/^[1-9]\d*$/u.test(values.part) || !Number.isSafeInteger(part))) ||
+       (values.at !== undefined && !Number.isSafeInteger(at)) || !isBiliSubtitleSelector({ quote, at })) return invalid()
+ 
+@@ -35,7 +39,7 @@ async function lookup(args) {
+     if (!cred || typeof cred.sessdata !== 'string' || !cred.sessdata) return output('credentials-unavailable')
+   } catch { return output('credentials-unavailable') }
+   const headers = { cookie: `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct ?? ''}; buvid3=${cred.buvid3 ?? ''}` }
+-  const result = await readBiliSubtitleTrack({ bvid, part, language: values.lan, strict: true, headers, fetchImpl: guardedFetch })
++  const result = await readBiliSubtitleTrack({ bvid, aid: requestAid, part, language: values.lan, strict: true, headers, fetchImpl: guardedFetch })
+   if (result.status !== 'ok') return output(result.status)
+   const { aid, cid, page, duration } = result.video
+   const match = locateBiliSubtitle(result.body, { quote, at, duration })
+@@ -53,5 +57,5 @@ async function lookup(args) {
+ }
+ 
+ const args = process.argv.slice(2)
+-if (args.some(arg => /^(?:--quote|--at)(?:=|$)/u.test(arg))) await lookup(args)
++if (args.some(arg => /^(?:--quote|--at|--aid)(?:=|$)/u.test(arg))) await lookup(args)
+ else await import('./subtitles-full.mjs')

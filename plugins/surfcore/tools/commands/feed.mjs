@@ -23,6 +23,9 @@ import crypto from 'node:crypto'
 import { accountBili, biliState } from '../lib/state-paths.mjs'
 import { config } from '../lib/config.mjs'
 import { readWatchHistory } from '../lib/watch-history.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
+import { biliFeedInterests, boundCharacter } from '../../lib/whale-memory.js'
+import { biliFeedPromotion } from '../../../../src/bili-feed-interest.js'
 import {
   bvSetFromTexts, candidateScore, filterRecentlyPicked, normalizePreferences,
   preferenceHits, prunePickedMap, safeNumber, searchPlan, selectDiverse,
@@ -46,9 +49,26 @@ const SOURCE = String(opt.source ?? 'all')
 const SEED = String(opt.seed ?? new Date().toLocaleDateString('sv-SE'))
 const REMEMBER = opt['no-remember'] !== true
 
+function checkFeedRole() {
+  if (biliWrite.isCurrent()) return
+  if (opt.json) console.log(JSON.stringify({ok:false,reason:'stale-role',items:[]}))
+  else console.log('角色或代次已变化，请从当前会话重新选片。')
+  process.exit(0)
+}
+
+checkFeedRole()
+const interestBinding = biliWrite.role ? {character:biliWrite.role.id} : null
+let interestStart
+if (interestBinding) {
+  try {
+    const start = boundCharacter(interestBinding)
+    if (start.epoch === biliWrite.role.epoch) interestStart = start
+  } catch { /* Continue with the configured preferences. */ }
+}
+
 const diary = biliState('whale-diary.md')
 const audit = biliState('commented-videos.md')
-const feedPicks = biliState('feed-picks.json')
+const feedPicks = biliWrite.state('feed-picks.json')
 
 // ── ① 偏好：全量参与，按权重（不再 slice(0,6)）────────────────────────────
 const cfg = config()
@@ -121,6 +141,7 @@ const secs = (s) => {
   return safeNumber(s)
 }
 const toNum = (value) => safeNumber(String(value ?? '').replace(/,/g, ''))
+const publicCategory = item => [item?.typename,item?.tname].find(value=>typeof value==='string' && value.trim())?.trim().slice(0,80) || ''
 
 const pool = []
 let searchRequests = 0
@@ -139,6 +160,7 @@ for (const item of plan) {
         play: toNum(it.play),
         up: String(it.author ?? ''),
         kw: item.label,
+        category: publicCategory(it),
       })
     }
   } catch { /* 这个词没结果就跳过 */ }
@@ -153,14 +175,14 @@ async function fetchPopular() {
   const j = await (await fetch(`https://api.bilibili.com/x/web-interface/popular?pn=${popularPage}&ps=20`, { headers: H })).json()
   for (const it of (j?.data?.list ?? [])) {
     pool.push({ bv: String(it.bvid ?? ''), t: String(it.title ?? '').replace(/<[^>]+>/g, ''), d: Number(it.duration ?? 0),
-      dm: toNum(it.stat?.danmaku), play: toNum(it.stat?.view), up: String(it.owner?.name ?? ''), kw: '热门' })
+      dm: toNum(it.stat?.danmaku), play: toNum(it.stat?.view), up: String(it.owner?.name ?? ''), kw: '热门', category: publicCategory(it) })
   }
 }
 async function fetchRank() {
   const j = await (await fetch('https://api.bilibili.com/x/web-interface/ranking/v2?rid=0&type=all', { headers: H })).json()
   for (const it of (j?.data?.list ?? []).slice(0, 20)) {
     pool.push({ bv: String(it.bvid ?? ''), t: String(it.title ?? '').replace(/<[^>]+>/g, ''), d: Number(it.duration ?? 0),
-      dm: toNum(it.stat?.danmaku), play: toNum(it.stat?.view), up: String(it.owner?.name ?? ''), kw: '排行' })
+      dm: toNum(it.stat?.danmaku), play: toNum(it.stat?.view), up: String(it.owner?.name ?? ''), kw: '排行', category: publicCategory(it) })
   }
 }
 // 关注的人发了什么（2026-10-18 加）：真人才会"刷关注"——只搜关键词等于只刷"搜索"，不像人
@@ -173,12 +195,13 @@ async function fetchFollowing() {
     if (!ar?.bvid) continue
     const dt = String(ar.duration_text ?? '')
     pool.push({ bv: String(ar.bvid), t: String(ar.title ?? '').replace(/<[^>]+>/g, ''), d: secs(dt),
-      dm: 0, play: toNum(ar.stat?.play), up: String(a?.name ?? ''), kw: '关注' })
+      dm: 0, play: toNum(ar.stat?.play), up: String(a?.name ?? ''), kw: '关注', category: publicCategory(ar) })
   }
 }
 try { if (['popular', 'all'].includes(SOURCE)) await fetchPopular() } catch { console.error('（热门源取不到，跳过）') }
 try { if (['rank', 'all'].includes(SOURCE)) await fetchRank() } catch { console.error('（排行源取不到，跳过）') }
 try { if (['following', 'all'].includes(SOURCE)) await fetchFollowing() } catch (e) { console.error(`（关注源取不到，跳过：${String(e.message).slice(0, 60)}）`) }
+checkFeedRole()
 console.error(`[来源] ${SOURCE === 'all' ? '搜索 + 热门 + 排行 + 关注' : SOURCE === 'popular' ? '热门' : SOURCE === 'rank' ? '排行' : SOURCE === 'following' ? '关注' : '搜索'}`)
 
 // ── ④ 反馈回流（2026-10-20 加）────────────────────────────────────────────
@@ -215,7 +238,12 @@ const boostOf = (title) => Math.min(7.5, learnedHitsOf(title) * 2.5)
 
 // ── ⑤ 过滤 + 打分 + 按权重分配名额 ────────────────────────────────────────
 const selfName = String(cfg.self?.name ?? '')
-const uniq = [...new Map(pool.map((x) => [x.bv, x])).values()]
+const byVideo = new Map()
+for (const item of pool) {
+  const category = item.category || byVideo.get(item.bv)?.category || ''
+  byVideo.set(item.bv, { ...item, category })
+}
+const uniq = [...byVideo.values()]
   .filter((x) => x.bv)
   .filter((x) => !seen.has(x.bv) && !likedBVs.has(x.bv) && !favBVs.has(x.bv))
   .filter((x) => !(selfName && String(x.up ?? '').includes(selfName)))
@@ -227,7 +255,21 @@ const candidates = recentFiltered.map((x) => {
 })
 
 const genericCap = enabled.length ? (Number.isFinite(Number(opt.generic)) ? Number(opt.generic) : 1) : N
-const selection = selectDiverse(candidates, enabled, { n: N, perPref: PER, generic: genericCap, seed: SEED })
+const promoteGeneric = interestStart ? (unkeyed) => {
+  if (!biliWrite.isCurrent()) return null
+  try {
+    const topics = biliFeedInterests(interestBinding,interestStart)
+    if (!topics.length) return null
+    const preferences = config({fresh:true,requireUserFile:true}).preferences
+    const {disabled:currentDisabled} = normalizePreferences(preferences)
+    const {enabled:disliked} = normalizePreferences({like:preferences.dislike})
+    const vetoes = [...currentDisabled,...disliked]
+    const disabledMatch = text => preferenceHits(text,vetoes,{includeDisabled:true}).length > 0
+    return biliFeedPromotion(unkeyed,topics,(item,topic)=>disabledMatch(topic) || disabledMatch(item.t))
+  } catch { return null }
+} : undefined
+const selection = selectDiverse(candidates, enabled, { n: N, perPref: PER, generic: genericCap, seed: SEED, promoteGeneric })
+checkFeedRole()
 
 // ── ⑥ 记住「推过但没看」的，避免明晚原样再来 ─────────────────────────────
 if (REMEMBER && selection.picked.length) {
@@ -268,6 +310,7 @@ const payload = {
   items: selection.picked.map((x) => ({
     bv: x.bv, title: x.t, up: x.up, duration: x.d, danmaku: x.dm, play: x.play,
     score: Math.round(x._score * 100) / 100, via: x._via, hits: (x._hits ?? []).map((h) => h.label),
+    ...(x._interest ? { interest:x._interest } : {}),
   })),
 }
 if (opt.json) {
@@ -290,7 +333,8 @@ if (opt.json) {
     if (shown >= N) break
     shown += 1
     const hits = x._hits?.length ? `[${x._hits.map((h) => `${h.label}×${h.weight}`).join(' + ')}]` : ''
-    console.log(`  ${String(shown).padStart(2)}. ${x.bv}  ${String(safeNumber(x.d)).padStart(4)}s  弹幕${String(safeNumber(x.dm)).padStart(7)}  播放${String(safeNumber(x.play)).padStart(9)}  ${String(x.t).slice(0, 40)}  @${x.up} ${hits}`)
+    const interest = x._interest ? ` [已采纳兴趣：${x._interest}]` : ''
+    console.log(`  ${String(shown).padStart(2)}. ${x.bv}  ${String(safeNumber(x.d)).padStart(4)}s  弹幕${String(safeNumber(x.dm)).padStart(7)}  播放${String(safeNumber(x.play)).padStart(9)}  ${String(x.t).slice(0, 40)}  @${x.up} ${hits}${interest}`)
   }
   if (!selection.picked.length) console.log('  （没有可看的了：候选都被看过/最近推过；把 --recent-days 调小或等新视频）')
   console.log('\n看完跑：node bili.mjs debrief <BV>   → 然后把"想法"写进日记的「想说」区（不发）')

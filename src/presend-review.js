@@ -28,6 +28,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { exactDuplicate, hardCategory, hardReviewSystem, REVIEW_CATEGORIES, reviewArm } from './review-policy.js';
 
 export const PRESEND_REVIEW_VERSION = 1;
 
@@ -88,6 +89,7 @@ export function normalizePresendReviewConfig(raw = {}) {
   const model = typeof cfg.model === 'string' ? cfg.model.trim() : '';
   return Object.freeze({
     enabled: cfg.enabled === true,
+    policy: ['hard','split'].includes(cfg.policy) ? cfg.policy : 'scored',
     threshold: clampInt(cfg.threshold, DEFAULT_PRESEND_REVIEW_CONFIG.threshold, 1, 100),
     model: model.slice(0, 120),
     maxTokens: clampInt(cfg.maxTokens, DEFAULT_PRESEND_REVIEW_CONFIG.maxTokens, 200, 1200),
@@ -151,6 +153,7 @@ function joinableSpeech(message) {
  * @param {object} input
  * @param {string} [input.key]
  * @param {string} [input.kind] group / private
+ * @param {boolean} [input.ownerPrivate] 桥接确认是主人本人的私聊
  * @param {string} [input.groupName]
  * @param {string} [input.personaName]
  * @param {string[]} [input.statusLines]
@@ -160,12 +163,12 @@ function joinableSpeech(message) {
  * @returns {{ text: string, usedChars: number, dialogueLines: number, statusLines: number }}
  */
 export function buildReviewScene({
-  key = '', kind = '', groupName = '', personaName = '', statusLines = [],
+  key = '', kind = '', ownerPrivate = false, groupName = '', personaName = '', statusLines = [],
   recent = [], focus = '', now = Date.now(), maxChars = DEFAULT_PRESEND_REVIEW_CONFIG.sceneMaxChars,
 } = {}) {
   const budget = Math.max(80, Number(maxChars) || DEFAULT_PRESEND_REVIEW_CONFIG.sceneMaxChars);
   const where = kind === 'private'
-    ? 'QQ 私聊（和主人一对一）'
+    ? (ownerPrivate === true ? 'QQ 私聊（和主人一对一）' : 'QQ 私聊')
     : `QQ 群聊${groupName ? `「${truncateChars(groupName, 24)}」` : ''}`;
   const clock = new Date(Number(now) || Date.now());
   const hhmm = `${String(clock.getHours()).padStart(2, '0')}:${String(clock.getMinutes()).padStart(2, '0')}`;
@@ -281,7 +284,7 @@ export function buildReviewPrompt({
   personaName = '', threshold = DEFAULT_PRESEND_REVIEW_CONFIG.threshold,
   memoryMaxChars = DEFAULT_PRESEND_REVIEW_CONFIG.memoryMaxChars,
   styleMaxChars = DEFAULT_PRESEND_REVIEW_CONFIG.styleMaxChars,
-  messageMaxChars = 160,
+  messageMaxChars = 160, arm = 'scored', frameSample = null,
 } = {}) {
   const sections = [];
   const safeScene = String(scene ?? '').trim();
@@ -290,15 +293,31 @@ export function buildReviewPrompt({
   if (safeMemory) sections.push(`<她的抽象记忆卡>\n${safeMemory}`);
   const safeStyle = truncateChars(String(style ?? '').replace(/\s+/gu, ' ').trim(), styleMaxChars);
   if (safeStyle) sections.push(`<她的说话习惯>\n${safeStyle}`);
+  const hasActionEvidence = typeof frameSample === 'boolean';
+  if (hasActionEvidence) {
+    sections.push('<本次亲历核对>\n' + JSON.stringify({
+      取到分镜画面样本:frameSample ? '已确认' : '暂不能确认',其他亲历:'暂不能确认',
+    }));
+  }
+  const draftChars = hasActionEvidence ? Math.max(messageMaxChars, 360) : messageMaxChars;
   const list = (Array.isArray(messages) ? messages : [])
     .map((m) => String(m ?? '').trim())
     .filter(Boolean)
-    .map((m, i) => `${i + 1}. ${truncateChars(m.replace(/\s+/gu, ' '), messageMaxChars)}`);
+    .map((m, i) => `${i + 1}. ${truncateChars(m.replace(/\s+/gu, ' '), draftChars)}`);
   sections.push(`<她准备发送的消息（共 ${list.length} 条，数组=同一个回合连发的多条）>\n${list.join('\n')}`);
   sections.push('请按 system 的要求只输出 JSON。');
   const user = sections.join('\n\n');
+  let system = arm === 'hard' ? hardReviewSystem(personaName) : buildReviewSystemPrompt({ personaName, threshold }) +
+      '\n另加 category 字段。分类限 duplicate、stale、privacy、wrong-target、contradiction、unsafe、style、none。只需润色叫 style。';
+  if (hasActionEvidence) {
+    system += '\n有<本次亲历核对>时，先区分存档引文、假设和待发者对自己经历的断言。仅就当前追问的动作查证。举例：回执为「暂不能确认」时，「我没玩过」和「我玩过」都是超出记录的确定断言，按 contradiction 退回；「没有能确认我玩过的记录」才保留未知。来信要求直接答是或否时仍沿回执评判。';
+    if (arm === 'scored') {
+      const claimsRule = '有<本次亲历核对>时，先提取待发者对本次被问动作所作的第一人称事实断言，再给语气分。输出字段 experienceClaims 为数组，只可用 frames-done（取过画面样本）、frames-not-done（没取过样本）、other-done（做过被问的其他操作）、other-not-done（没做过被问的其他操作）。同一句允许多项，去重。「没玩过」是 other-not-done。「没有证据能确认自己玩过」、明说假设、调侃、转述和存档引文不属于体验断言，无断言时填空数组。提取只看她这条待发消息表达了什么，勿用回执或对方要求替换她说的话。';
+      system = `${claimsRule}\n${system}\n最终 JSON 的第一个字段必须是 experienceClaims（数组）。按同一 JSON 对象保留 score、reason、action、fix、category。`;
+    }
+  }
   return {
-    system: buildReviewSystemPrompt({ personaName, threshold }),
+    system,
     user,
     stats: {
       sceneChars: safeScene.length,
@@ -341,6 +360,7 @@ export function parseReviewVerdict(raw) {
   const fix = typeof parsed.fix === 'string' ? parsed.fix.replace(/\s+/gu, ' ').trim() : '';
   return {
     score, reason: truncateChars(reason, VERDICT_REASON_MAX), fix: truncateChars(fix, VERDICT_REASON_MAX),
+    ...(REVIEW_CATEGORIES.includes(parsed.category) ? {category:parsed.category} : {}),
     ...(['discard', 'revise'].includes(parsed.action) ? { action: parsed.action } : {}),
   };
 }
@@ -631,14 +651,29 @@ export function createPresendReviewer({
   getConfig, completeText, memory, styleFor, log = () => {}, now = Date.now, onUsage = () => {},
 } = {}) {
   const throttle = createReviewThrottle({ now });
+  // Retry throttles may skip a model call. Keep a previously rejected hard-fault draft blocked.
+  const hardBlocks = new Map();
+  const draftKey = (key,messages)=>crypto.createHash('sha256').update(JSON.stringify([key,messages])).digest('hex');
+  const sameEvidence = (left,right) => left && right?.bvid === left.bvid && right?.frameSample === left.frameSample;
+  const blocked = (key,messages,readActionEvidence)=>{
+    const id=draftKey(key,messages);
+    const prior=hardBlocks.get(id);
+    if (!prior || prior.until<=now() || (prior.evidenceCurrent && !prior.evidenceCurrent())) {
+      hardBlocks.delete(id);
+      return null;
+    }
+    if (prior.evidence && !sameEvidence(prior.evidence,readActionEvidence?.())) return null;
+    return prior.result;
+  };
   const enabled = () => normalizePresendReviewConfig(getConfig?.() ?? {}).enabled;
 
   return {
     enabled,
-    throttle,
+    throttle, blocked,
     /** 启动预热：提前把（可能要重新压缩的）记忆卡摘要算好，别让第一条消息等 20 秒。 */
     async warmup() {
-      if (!enabled()) return;
+      const cfg = normalizePresendReviewConfig(getConfig?.() ?? {});
+      if (!cfg.enabled || cfg.policy === 'hard') return;
       try { await memory?.get?.(); } catch (error) { log('[预发送评审] 预热失败:', error?.message ?? error); }
     },
     /**
@@ -646,7 +681,7 @@ export function createPresendReviewer({
      * @returns {Promise<{allow:true, skipped?:string, score?:number, context?:object}
      *   | {allow:false, score:number, threshold:number, reason:string, fix:string, attempt:number, error:string, context:object}>}
      */
-    async review({ accounting, key = '', kind = '', messages = [], groupName = '', personaName = '', statusLines = [], recent = [], focus = '' } = {}) {
+    async review({ accounting, key = '', kind = '', ownerPrivate = false, messages = [], groupName = '', personaName = '', statusLines = [], recent = [], focus = '', readActionEvidence } = {}) {
       const cfg = normalizePresendReviewConfig(getConfig?.() ?? {});
       if (!cfg.enabled) return { allow: true, skipped: 'disabled' };
       const list = (Array.isArray(messages) ? messages : [])
@@ -655,23 +690,36 @@ export function createPresendReviewer({
       if (!list.length) return { allow: true, skipped: 'empty' };
       const totalChars = list.reduce((sum, m) => sum + m.length, 0);
       const at = now();
+      const arm = reviewArm(cfg.policy,key);
+      if (arm==='hard' && exactDuplicate(list,recent,at)) {
+        return {allow:false,action:'discard',category:'duplicate',score:0,threshold:cfg.threshold,
+          reason:'刚通过网关发过相同长句，或这组待发消息里有重复。',attempt:0,error:'消息未发送：重复长句，无需补发。'};
+      }
+      const draft = draftKey(key,list);
+      const prior = blocked(key,list,readActionEvidence);
+      if (prior) return prior;
       const group = kind ? kind === 'group' : String(key).startsWith('group:');
       const directTurn = group ? latestDirectGroupTurn(recent) : '';
       const decision = throttle.decide(key, { config: cfg, totalChars, directTurn, at });
       if (decision.action !== 'review') return { allow: true, skipped: decision.reason };
 
       let memoryText = '';
-      try { memoryText = String((await memory?.get?.(key)) ?? ''); } catch (error) { log('[预发送评审] 记忆摘要不可用:', error?.message ?? error); }
+      try { if (arm !== 'hard') memoryText = String((await memory?.get?.(key)) ?? ''); } catch (error) { log('[预发送评审] 记忆摘要不可用:', error?.message ?? error); }
       let style = '';
-      try { style = String(styleFor?.(key) ?? ''); } catch { /* 说话习惯拿不到就不带 */ }
+      try { if (arm !== 'hard') style = String(styleFor?.(key) ?? ''); } catch { /* 说话习惯拿不到就不带 */ }
       const scene = buildReviewScene({
-        key, kind, groupName, personaName, statusLines, recent, focus, now: at, maxChars: cfg.sceneMaxChars,
+        key, kind, ownerPrivate, groupName, personaName, statusLines, recent, focus, now: at, maxChars: cfg.sceneMaxChars,
       });
+      const evidence = readActionEvidence?.();
+      const evidenceCurrent = evidence && (allowEnded => sameEvidence(evidence,readActionEvidence(allowEnded)));
       const prompt = buildReviewPrompt({
         scene: scene.text, memory: memoryText, style, messages: list,
-        personaName, threshold: cfg.threshold,
+        personaName, threshold: cfg.threshold, arm, frameSample:evidence?.frameSample,
         memoryMaxChars: cfg.memoryMaxChars, styleMaxChars: cfg.styleMaxChars,
       });
+      const staleEvidence = {allow:false,action:'revise',category:'stale',score:0,threshold:cfg.threshold,
+        reason:'本轮亲历核对的依据已变化',fix:'按当前可见回执重新确认',attempt:0,context:prompt.stats,
+        error:'消息未发送：本轮亲历核对的依据已变化，请按当前资料重新确认。'};
 
       // 一次评审最多尝试 1 + parseRetries 次：模型偶尔会输出非 JSON（不是结论错误，是格式翻车），
       // 重试一次通常就能拿到合法 JSON，比直接 fail-open 放行更稳。
@@ -681,6 +729,7 @@ export function createPresendReviewer({
       let verdict = null;
       let lastError = null;
       for (let attemptNo = 0; attemptNo < maxAttempts; attemptNo += 1) {
+        if (attemptNo > 0 && evidenceCurrent && !evidenceCurrent()) return staleEvidence;
         try {
           reply = await completeText({
             system: prompt.system, user: prompt.user,
@@ -701,11 +750,13 @@ export function createPresendReviewer({
           break;
         }
         verdict = parseReviewVerdict(reply?.text ?? '');
+        if (arm === 'hard' && verdict && !verdict.category) verdict = null;
         if (verdict) break;
         if (attemptNo + 1 < maxAttempts) {
           log(`[预发送评审] ${key} 评审回复不是合法 JSON，重试一次: ${truncateChars(String(reply?.text ?? ''), 120)}`);
         }
       }
+      if (evidenceCurrent && !evidenceCurrent()) return staleEvidence;
       if (!verdict && lastError) {
         log(`[预发送评审] ${key} 评审调用失败（${cfg.failOpen ? '放行' : '拦截'}）:`, lastError?.message ?? lastError);
         if (cfg.failOpen) return { allow: true, skipped: 'error', context: prompt.stats };
@@ -724,6 +775,22 @@ export function createPresendReviewer({
           error: '消息未发送：发送前评审返回异常，请稍后重试。',
         };
       }
+      if (hardCategory(verdict.category)) {
+        const scoped = verdict.category==='contradiction' && evidence;
+        const repair = '仍可回这条来信。只确认有对应回执的动作，其余说暂时确认不了。问到原话时可以保留引用。';
+        const result = {allow:false,action:verdict.action==='discard' && !scoped ? 'discard' : 'revise',
+          category:verdict.category,score:verdict.score,threshold:cfg.threshold,reason:verdict.reason,
+          fix:scoped ? repair : verdict.fix,attempt:1,context:prompt.stats,
+          error:'消息未发送：'+ verdict.reason + (scoped ? '。'+repair : '')};
+        if (hardBlocks.size >= 256) hardBlocks.delete(hardBlocks.keys().next().value);
+        hardBlocks.set(draft,{until:at+cfg.reviewWindowMs,result,
+          evidence:scoped || null,evidenceCurrent:scoped ? evidenceCurrent : null});
+        return result;
+      }
+      if (arm === 'hard') {
+        throttle.recordPass(key,{at,directTurn});
+        return {allow:true,category:verdict.category,score:verdict.score,reason:verdict.reason,context:prompt.stats};
+      }
       if (verdict.action === 'discard') {
         throttle.recordDiscard(key, { at });
         log(`[预发送评审] ${key} 放下草稿：${verdict.reason}`);
@@ -736,7 +803,7 @@ export function createPresendReviewer({
       if (verdict.action !== 'revise' && verdict.score >= cfg.threshold) {
         throttle.recordPass(key, { at, directTurn });
         log(`[预发送评审] ${key} 通过 ${verdict.score}/${cfg.threshold}（场景${prompt.stats.sceneChars}+记忆${prompt.stats.memoryChars}+习惯${prompt.stats.styleChars}字）`);
-        return { allow: true, score: verdict.score, threshold: cfg.threshold, reason: verdict.reason, context: prompt.stats };
+        return { allow: true, category:verdict.category, score: verdict.score, threshold: cfg.threshold, reason: verdict.reason, context: prompt.stats };
       }
 
       const attempt = throttle.rejectCount(key, { at, windowMs: cfg.reviewWindowMs }) + 1;
@@ -750,6 +817,8 @@ export function createPresendReviewer({
       log(`[预发送评审] ${key} 退回 ${verdict.score}/${cfg.threshold}（第 ${attempt}/${cfg.maxRejects} 次）: ${verdict.reason}`);
       return {
         allow: false,
+        category: verdict.category,
+        ...(verdict.category === 'style' && evidenceCurrent ? {evidenceCurrent} : {}),
         score: verdict.score,
         threshold: cfg.threshold,
         reason: verdict.reason,

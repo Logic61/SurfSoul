@@ -19,6 +19,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { config } from '../lib/config.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 // 2026-10-30（P1-14）：webhook 发送带超时（15s），网络半开时不再无限挂住。
 import { fetchWithTimeout } from '../lib/http-timeout.mjs'
 
@@ -136,6 +137,7 @@ function sendCommand(cmd) {
 }
 
 try {
+  if (!DRY && type !== 'none') biliWrite.assertCurrent()
   if (type === 'none') {
     console.log(DRY ? '[dry] 方式=none（不推送）→ 什么也不做 ✓' : '（方式=none：不推送）')
   } else if (type === 'desktop') {

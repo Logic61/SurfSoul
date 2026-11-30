@@ -13,6 +13,7 @@ import zlib from 'node:zlib'
 import crypto from 'node:crypto'
 // 2026-10-18 修：send 分支用了 `gate(...)` 但**从来没导入过** ✗（一跑到那儿就 ReferenceError）
 import { gate } from '../lib/quota-gate.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 // 2026-10-30（P1-10/P1-14）：弹幕是公开出口，正文过身份闸；网络请求带超时。
 import { assertOutboundIdentitySafe } from '../lib/outbound-guard.mjs'
 import { fetchWithTimeout } from '../lib/http-timeout.mjs'
@@ -140,6 +141,7 @@ if (mode === 'send') {
     process.exit(9)
   }
   console.log('\n[go] 发送中…')
+  biliWrite.assertCurrent()
   const out = await j('https://api.live.bilibili.com/msg/send', {
     method: 'POST',
     headers: { ...H(shortId), 'content-type': 'application/x-www-form-urlencoded' },

@@ -7,6 +7,8 @@
 // go : uploads via x/dynamic/feed/draw/upload_bfs, then posts create/dyn with
 //      scene=2 and one pics entry. Prints the dyn_id and link.
 import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
+import { biliInteraction } from '../lib/interaction-feedback.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -16,6 +18,7 @@ import { gate } from '../lib/quota-gate.mjs'
 import { assertOutboundIdentitySafe, collectProtectedIdentities } from '../lib/outbound-guard.mjs'
 
 const argv = process.argv.slice(2)
+const interaction = biliInteraction({ role: biliWrite.role, acceptedPublication: true })
 const args = new Map()
 for (let i = 0; i < argv.length; i += 1) {
   const a = argv[i]
@@ -121,6 +124,7 @@ const mime = kind === 'png' ? 'image/png' : kind === 'jpg' ? 'image/jpeg' : 'ima
 fd.append('file_up', new Blob([buf], { type: mime }), `upload.${kind}`)
 fd.append('category', 'daily')
 fd.append('csrf', String(cred.bili_jct))
+biliWrite.assertCurrent()
 const up = await fetch('https://api.bilibili.com/x/dynamic/feed/draw/upload_bfs', {
   method: 'POST',
   headers: { 'user-agent': UA, referer: REF, cookie: cookieHeader },
@@ -157,6 +161,7 @@ try {
   console.error(`\n✗ ${error.message}`)
   process.exit(9)
 }
+biliWrite.assertCurrent()
 const r = await fetch(`https://api.bilibili.com/x/dynamic/feed/create/dyn?${qs}`, {
   method: 'POST',
   headers: { 'user-agent': UA, referer: REF, origin: 'https://t.bilibili.com', 'content-type': 'application/json', cookie: cookieHeader },
@@ -166,6 +171,7 @@ const out = await r.json()
 console.log(`     HTTP ${r.status}  code=${out.code} ${out.message ?? ''}`)
 if (out.code === 0) {
   const id = out.data?.dyn_id_str ?? out.data?.dyn_id
+  interaction.published({code:out.code, id, subject:id, type:'dynamic', text, medium:'post'})
   console.log(`\n✅ 已发布（未删除，等你确认）  dyn_id=${id}`)
   console.log(`   https://t.bilibili.com/${id}`)
   console.log(`   复核: node bili-dynamic.mjs check --id ${id}`)

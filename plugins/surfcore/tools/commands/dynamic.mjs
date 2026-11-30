@@ -5,6 +5,8 @@
 //   node bili-dynamic.mjs post --text "..." --dry | --go
 //   node bili-dynamic.mjs rm --id <dyn_id> --dry | --go
 import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
+import { biliInteraction } from '../lib/interaction-feedback.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -13,6 +15,7 @@ import { gate } from '../lib/quota-gate.mjs'
 import { assertOutboundIdentitySafe } from '../lib/outbound-guard.mjs'
 
 const argv = process.argv.slice(2)
+const interaction = biliInteraction({ role: biliWrite.role, acceptedPublication: true })
 const mode = argv[0]
 const args = new Map()
 for (let i = 1; i < argv.length; i += 1) {
@@ -109,6 +112,7 @@ try {
   console.error(`\n✗ ${error.message}`);
   process.exit(9);
 }
+  biliWrite.assertCurrent()
   const r = await fetch(url, {
     method: 'POST',
     headers: { 'user-agent': UA, referer: REF, origin: 'https://t.bilibili.com', 'content-type': 'application/json', cookie: cookieHeader },
@@ -118,6 +122,7 @@ try {
   console.log(`\n[go] HTTP ${r.status}  code=${out.code} message=${out.message ?? ''}`)
   if (out.code === 0) {
     const id = out.data?.dyn_id_str ?? out.data?.dyn_id
+    interaction.published({code:out.code, id, subject:id, type:'dynamic', text, medium:'post'})
     console.log(`  ✅ 已发布  dyn_id=${id}`)
     console.log(`  https://t.bilibili.com/${id}`)
   } else {
@@ -164,6 +169,7 @@ if (mode === 'rm') {
   fd.append('dynamic_id', String(dynId))
   fd.append('csrf', String(cred.bili_jct))
   fd.append('csrf_token', String(cred.bili_jct))
+  biliWrite.assertCurrent()
   const r = await fetch('https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/rm_dynamic', {
     method: 'POST',
     headers: { 'user-agent': UA, referer: REF, cookie: cookieHeader },

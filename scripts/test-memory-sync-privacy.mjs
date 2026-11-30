@@ -25,7 +25,13 @@ after(() => {
 });
 
 process.env.DSH_HOME = tempDir('dsh-home-');
-const { buildQqForBiliDoc, readQqForBili } = await import('../plugins/surfcore/lib/memory.js');
+const qqRoot = tempDir('memory-qq-root-');
+fs.mkdirSync(path.join(qqRoot,'src'));
+fs.mkdirSync(path.join(qqRoot,'state'));
+fs.writeFileSync(path.join(qqRoot,'src','bridge.js'),'// fixture');
+fs.writeFileSync(path.join(qqRoot,'config.json'),JSON.stringify({ownerQQ:99,allow:{groups:['10001','10002']}}));
+process.env.SURFCORE_ROOT = qqRoot;
+const { buildQqForBiliDoc, readQqForBili, syncQqToBili } = await import('../plugins/surfcore/lib/memory.js');
 const { assertSafeOutput, scanText } = await import('../plugins/surfcore/lib/privacy.js');
 const { activeMemoryPaths } = await import('../src/character-persona.js');
 
@@ -101,4 +107,30 @@ test('读侧复检：文件里出现严重命中时不返回正文', () => {
   assert.equal(result.ok, false);
   assert.equal(result.blocked, true);
   assert.equal(result.text, '');
+});
+
+test('QQ 平台撤回后跨端读取绕过旧导出，仅丢弃对应原话和该群无编号的旧记录', async () => {
+  const paths = activeMemoryPaths();
+  const { recordQqMemoryWithdrawal } = await import('../src/qq-memory-withdrawals.js');
+  const side = path.dirname(paths.dir);
+  fs.mkdirSync(side,{recursive:true});
+  fs.writeFileSync(path.join(side,'config.json'),JSON.stringify({memory:{qqToBili:{enabled:true,includeGroups:['10001','10002']}}}));
+  const at = new Date().toISOString();
+  const row = (groupId,messageId,text) => ({at,groupId,messageId,text,senderId:'27',senderName:'测试群友'});
+  const rows = [row('10001','-88','羊毛青纸鹤话题准备撤回。'),row('10001','-89','紫罗兰猫咪话题仍然保留。'),
+    row('10001',undefined,'没有编号的银色石榴旧话题。'),row('10002',undefined,'另一个群的白色百合旧话题。')];
+  const feed = path.join(qqRoot,'state','qq-public-feed.jsonl');
+  const archive = rows.map(item=>JSON.stringify(item)).join('\n')+'\n';
+  fs.writeFileSync(feed,archive);
+  assert.equal(syncQqToBili().ok,true);
+  assert.match(readQqForBili().text,/羊毛青纸鹤/u);
+  recordQqMemoryWithdrawal(paths.dir,'group:10001','-88');
+  const refreshed = readQqForBili().text;
+  assert.doesNotMatch(refreshed,/羊毛青纸鹤|银色石榴/u);
+  assert.match(refreshed,/紫罗兰猫咪/u);
+  assert.match(refreshed,/白色百合/u);
+  assert.equal(fs.readFileSync(feed,'utf8'),archive);
+  assert.match(fs.readFileSync(paths.qqForBili,'utf8'),/羊毛青纸鹤/u,'only actual read-through has run');
+  assert.equal(syncQqToBili().ok,true);
+  assert.doesNotMatch(fs.readFileSync(paths.qqForBili,'utf8'),/羊毛青纸鹤|银色石榴/u);
 });

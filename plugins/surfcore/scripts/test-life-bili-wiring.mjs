@@ -16,6 +16,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
+import { mock } from 'node:test'
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 // 夹具全部落在系统临时目录：绝不读写真实 ~/.dsh 或真实仓库 config/state。
@@ -47,6 +48,20 @@ const evidenceFile = path.join(dshHome, 'surfcore', 'life-runtime', 'bili.json')
 
 const today = () => new Date().toLocaleDateString('sv-SE')
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'))
+
+{
+  const {createBiliIdentityReceipt} = await import('../lib/scheduler.js')
+  const receipt = createBiliIdentityReceipt()
+  const before = ['角色一','公开资料']
+  assert.deepEqual(receipt.prepare(before).revised, before)
+  receipt.prepare(before).accept()
+  assert.deepEqual(receipt.prepare(before).revised, [])
+  const changed = receipt.prepare(['角色二',''])
+  assert.match(changed.revised.join(' '), /角色二.*已撤回/)
+  receipt.reset()
+  changed.accept()
+  assert.deepEqual(receipt.prepare(before).revised, before)
+}
 
 /** 写受管 sidecar（revision 单调递增，overrides 为 bili.* 覆盖值）。 */
 function saveManaged(revision, overrides) {
@@ -183,10 +198,13 @@ const stubCalls = () => (fs.existsSync(stubLog)
   ? fs.readFileSync(stubLog, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
   : [])
 const { startScheduler, createEvidencePump } = await import('../lib/scheduler.js')
-const { plannedWakeTime } = await import('../lib/life-runtime.js')
+const { nightSettingsFingerprint, plannedWakeTime } = await import('../lib/life-runtime.js')
+const { config: fixtureBiliConfig } = await import('../tools/lib/config.mjs')
 
 function makeContext(prompts) {
   return {
+    sessions: { get: id => ({ id }) },
+    permissionPresets: { current: () => "workspace-write", set: () => {} },
     sessionController: {
       inspect: async () => ({ id: 'local-bili-wiring-fixture' }),
       create: async () => ({ id: 'local-bili-wiring-fixture' }),
@@ -220,6 +238,10 @@ const schedulerOptions = (log) => ({
 
 {
   // 受管 revision 6 的“已采用”状态：scheduler 读到的受管值来自 sidecar，采用回执来自计划状态文件。
+  // Keep the staged future slot on the same day, even when the audit runs near midnight.
+  const midday = new Date()
+  midday.setHours(12, 0, 0, 0)
+  mock.timers.enable({ apis: ['Date'], now: midday })
   saveManaged(6, {
     'bili.night.windows': [{ start: '00:00', end: '24:00', wakes: 2 }],
     'bili.night.maxWakesPerDay': 1,
@@ -292,6 +314,7 @@ const schedulerOptions = (log) => ({
     console.log('✅ scheduler：revision 变化才重排；证据按 45s 节流且变更加急；坏 sidecar 不打断 tick')
   } finally {
     scheduler.stop()
+    mock.timers.reset()
   }
 }
 
@@ -305,19 +328,44 @@ const schedulerOptions = (log) => ({
     'bili.night.minGapMin': 1,
   })
   const nowMin = new Date().getHours() * 60 + new Date().getMinutes()
-  atomicWrite(stateFile, {
+  const fingerprint = nightSettingsFingerprint(fixtureBiliConfig().night)
+  const duePlan = {
     date: today(), action: 'wake', fired: false, done: false,
     at: Math.min(1439, Math.max(0, nowMin)), atText: 'fixture-due', slotId: 'due', wakes: 0, watchWakes: 0,
     slots: [{ id: 'due', action: 'wake', status: 'pending', at: Math.min(1439, Math.max(0, nowMin)), end: 1440, start: 0, window: 'fixture', kind: 'base' }],
     lifeSettings: {
-      revision: 7, fingerprint: 'fixture-fingerprint', plannedAt: new Date().toISOString(),
+      revision: 7, fingerprint, plannedAt: new Date().toISOString(),
       values: { 'bili.night.maxWakesPerDay': 1, 'bili.night.maxVideos': 10 },
     },
-    scheduleSettingsFingerprint: 'fixture-fingerprint',
-  })
+    scheduleSettingsFingerprint: fingerprint,
+  }
+  atomicWrite(stateFile, duePlan)
+  const persona = '仅供压缩回执回归测试的人格'
+  const personaFile = path.join(root, 'bili-fixture-persona.md')
+  fs.writeFileSync(personaFile, persona)
+  atomicWrite(path.join(dshHome, 'surfcore', 'config.json'), { persona: { file: personaFile } })
   const prompts = []
   const log = []
-  const scheduler = startScheduler(makeContext(prompts), schedulerOptions(log))
+  const ctx = makeContext(prompts)
+  const listeners = new Map()
+  ctx.on = (name, listener) => {
+    listeners.set(name, listener)
+    return () => listeners.delete(name)
+  }
+  const session = { id: 'local-bili-wiring-fixture' }
+  let compressDuringDelivery = false
+  const prompt = ctx.sessionController.prompt
+  ctx.sessionController.prompt = async args => {
+    if (compressDuringDelivery) {
+      compressDuringDelivery = false
+      listeners.get('session/event')(session, { type: 'compaction/end' })
+    }
+    return prompt(args)
+  }
+  let budgetUnavailable = false
+  const scheduler = startScheduler(ctx, { ...schedulerOptions(log), tokenBudget: {
+    block: async () => { if (budgetUnavailable) throw new Error('当日用量账本不可读'); return { blocked: false } },
+  } })
   try {
     await scheduler.tick()
     assert.equal(prompts.length, 1, '到点的 wake slot 必须真的投递一次 prompt')
@@ -331,8 +379,170 @@ const schedulerOptions = (log) => ({
     assert.match(String(last.text), /设置=r7/, '状态板要带受管 revision 事实')
     assert.equal(readJson(stateFile).wakes, 1, '真实投递后当天唤醒次数 +1（失败才能重试）')
     console.log('✅ 唤醒 prompt：compactLifeState 状态板 append 在尾部，静态前缀逐字节不变')
+
+    let testSlot = 0
+    function stageWake() {
+      const id = `projection-fixture-${++testSlot}`
+      atomicWrite(stateFile, { ...duePlan, slotId: id, slots: [{ ...duePlan.slots[0], id }] })
+    }
+    async function nextPrompt() {
+      stageWake()
+      const previousCount = prompts.length
+      await scheduler.tick()
+      assert.equal(prompts.length, previousCount + 1)
+      return prompts.at(-1).content.map(part => part.text).join('\n')
+    }
+    assert.ok(String(content[0].text).includes(persona), '首次投递带当前人格')
+    const event = listeners.get('session/event')
+    event({ id: 'another-session' }, { type: 'compaction/end' })
+    event(session, { type: 'compaction/start' })
+    assert.ok(!(await nextPrompt()).includes(persona), '只认当前会话压缩完成')
+    event(session, { type: 'compaction/end' })
+    compressDuringDelivery = true
+    assert.ok((await nextPrompt()).includes(persona), '本会话压缩后补发相同人格')
+    assert.ok((await nextPrompt()).includes(persona), '投递期间压缩，旧回执不能确认新上下文')
+    assert.ok(!(await nextPrompt()).includes(persona), '补发确认后恢复增量投递')
+    const beforeDenied = prompts.length
+    ctx.permissionPresets.current = () => 'danger-full-access'
+    stageWake()
+    await scheduler.tick()
+    assert.equal(prompts.length, beforeDenied, '宿主未确认下调权限，禁止自主投递')
+    assert.equal(readJson(stateFile).wakes, duePlan.wakes, '失败不消费定时机会')
+    ctx.permissionPresets.current = () => 'workspace-write'
+    budgetUnavailable = true
+    await scheduler.tick()
+    assert.equal(prompts.length, beforeDenied, '无法核对额度时暂停后台投递')
+    budgetUnavailable = false
+    await nextPrompt()
+    console.log('✅ B站身份回执與权限：在途压缩保持可恢复，权限不匹配暂停，恢复后才投递')
   } finally {
     scheduler.stop()
+  }
+  assert.equal(listeners.size, 0, '停用时注销会话监听')
+}
+
+// ── 6. Same-plan admission survives a lost acknowledgement and a scheduler restart. ──
+{
+  const noon = new Date()
+  noon.setHours(12, 0, 0, 0)
+  mock.timers.enable({ apis: ['Date'], now: noon })
+  const calls = []
+  const promptTexts = []
+  const accepted = new Set()
+  const proofs = []
+  const ctx = makeContext([])
+  let hostResult = 'lost'
+  let replacement = null
+  let scheduler = null
+  const plan = (id, action = 'wake') => ({
+    date: today(), action, at: 710, endAt: 1440, fired: false, done: false, wakes: 0, watchWakes: 0,
+    ...(id ? { slotId: id, slots: [{ id, action, at: 710, end: 1440, status: 'pending' }] } : {}),
+  })
+  ctx.sessionController.prompt = async ({ sessionId, requestId, content }) => {
+    calls.push({ sessionId, requestId })
+    promptTexts.push(content.map((part) => part.text).join('\n'))
+    const target = `${sessionId}/${requestId}`
+    if (hostResult === 'rejected') return { accepted: false }
+    if (accepted.has(target)) return { accepted: true }
+    accepted.add(target)
+    if (replacement) atomicWrite(stateFile, replacement)
+    if (hostResult === 'lost') throw new Error('宿主受理后连接被中断')
+    return { accepted: true }
+  }
+  ctx.sessionController.events = async ({ address }) => {
+    proofs.push(address.sessionId)
+    return { records: [...accepted].filter((id) => id.startsWith(`${address.sessionId}/`)).map((id) => ({
+      event: { type: 'agent/inbox/spliced', data: { inserted: [{ source: { kind: 'user', rpcId: id.split('/').at(-1) } }] } },
+    })) }
+  }
+  function restart(sessionId = 'night-fixture-role-1') {
+    scheduler?.stop()
+    scheduler = startScheduler(ctx, { ...schedulerOptions([]), sessionId })
+  }
+  try {
+    atomicWrite(stateFile, plan('lost-wake'))
+    restart()
+    await scheduler.tick()
+    assert.equal(readJson(stateFile).wakes, 0)
+    const delayed = plan('lost-wake')
+    atomicWrite(stateFile, { ...delayed, at: 721, slots: [{ ...delayed.slots[0], at: 721, scheduledAt: 710 }] })
+    mock.timers.tick(60_000)
+    const revisedPersona = '受理之后同一角色更新的人格说明'
+    fs.writeFileSync(path.join(root, 'bili-fixture-persona.md'), revisedPersona)
+    restart()
+    await scheduler.tick()
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[0], calls[1], '同一场次跨重启重试使用同一个宿主受理标识')
+    assert.equal(accepted.size, 1, '宿主只受理一个有效唤醒')
+    assert.ok(promptTexts[1].includes(revisedPersona))
+    assert.equal(readJson(stateFile).wakes, 1)
+    assert.equal(readJson(stateFile).watchWakes, 1)
+
+    atomicWrite(stateFile, plan(null, 'skip'))
+    hostResult = 'rejected'
+    await scheduler.tick()
+    assert.equal(readJson(stateFile).wakes, 0, '明确拒绝不消费轻醒的机会')
+    hostResult = 'accepted'
+    await scheduler.tick()
+    assert.deepEqual(calls[2], calls[3])
+    assert.ok(promptTexts[3].includes(revisedPersona), '去重回执不得让后续真实受理省略更新的人格说明')
+    assert.equal(readJson(stateFile).wakes, 1)
+    assert.equal(readJson(stateFile).watchWakes, 0)
+    assert.equal(readJson(stateFile).done, true, '旧版无 slots 的轻醒继续保持完成语义')
+
+    const old = plan('replaced')
+    atomicWrite(stateFile, old)
+    replacement = { ...plan('incoming'), at: 800, wakes: 4, watchWakes: 3 }
+    await scheduler.tick()
+    assert.deepEqual(readJson(stateFile), replacement, '宿主返回时不能拿旧计划覆盖新规划')
+    atomicWrite(stateFile, old)
+    replacement = null
+    restart()
+    await scheduler.tick()
+    assert.equal(calls.length, 5, '有本地已受理凭据可直接结案，不再调用宿主')
+    assert.equal(readJson(stateFile).wakes, 1)
+
+    atomicWrite(stateFile, plan('old-session'))
+    hostResult = 'lost'
+    await scheduler.tick()
+    restart('night-fixture-role-2')
+    await scheduler.tick()
+    assert.deepEqual(proofs, ['night-fixture-role-1'])
+    assert.equal(calls.length, 6, '旧会话只读核对，用原受理回执结案')
+    assert.equal(readJson(stateFile).wakes, 1)
+
+    atomicWrite(stateFile, plan('changed-config'))
+    await scheduler.tick()
+    const admissionBeforeChange = calls.at(-1)
+    saveManaged(8, { 'bili.night.maxWakesPerDay': 5 })
+    ctx.sessionController.events = async () => ({ records: [] })
+    await scheduler.tick()
+    assert.equal(calls.length, 7, '设置变更而旧回执未知时不重投旧计划')
+    assert.equal(readJson(stateFile).slots[0].status, 'missed')
+    assert.equal(readJson(stateFile).wakes, 0)
+    const ledger = readJson(path.join(path.dirname(stateFile), 'whale-night-admissions.json'))
+    assert.ok(Object.values(ledger).some((entry) => entry.requestId === admissionBeforeChange.requestId && entry.status === 'pending'))
+    atomicWrite(stateFile, plan('new-config'))
+    hostResult = 'accepted'
+    await scheduler.tick()
+    assert.equal(calls.length, 8, '旧结果未知不阻塞后续场次')
+    assert.equal(readJson(stateFile).wakes, 1)
+
+    const missed = plan('not-open')
+    atomicWrite(stateFile, { ...missed, slots: [{ ...missed.slots[0], status: 'missed' }] })
+    await scheduler.tick()
+    assert.equal(calls.length, 8, '排程已关闭的场次不能复活')
+
+    const receiptFile = path.join(path.dirname(stateFile), 'whale-night-admissions.json')
+    fs.writeFileSync(receiptFile, '{truncated')
+    atomicWrite(stateFile, plan('damaged-receipt'))
+    await scheduler.tick()
+    assert.equal(calls.length, 8, '受理记录损坏时暂停夜间发起')
+    assert.equal(fs.readFileSync(receiptFile, 'utf8'), '{truncated', '保留损坏文件供回查恢复')
+    console.log('✅ 夜间唤醒：稳定受理、重启结案、轻醒拒绝复试、旧会话及改设置')
+  } finally {
+    scheduler?.stop()
+    mock.timers.reset()
   }
 }
 
@@ -350,6 +560,128 @@ function readJsonText(text) {
     try { return JSON.parse(raw.slice(start, end + 1)) } catch { /* fall through */ }
   }
   throw new Error('whale-night plan 没有输出可解析的 JSON：' + raw.slice(0, 200))
+}
+
+{
+  const { createCharacter, readCurrentCharacter, switchCharacter, characterPaths } = await import('../../../src/character-persona.js')
+  const { ownerGrowthCommand } = await import('../../../src/role-growth.js')
+  const { biliSessionWorkspace } = await import('../lib/bili-session-workspace.js')
+  const { registerBiliGrowthContext } = await import('../lib/bili-growth-context.js')
+  const midday = new Date()
+  midday.setHours(12, 0, 0, 0)
+  mock.timers.enable({ apis: ['Date'], now: midday })
+  const roleId = 'bili-growth-a'
+  const unified = path.join(dshHome, 'surfcore', 'config.json')
+  const pointer = path.join(dshHome, 'surfcore', 'characters', 'current.json')
+  let scheduler
+  try {
+    createCharacter({ id: roleId, name: '回归角色甲', personaText: '仅供 B 站成长回归。' })
+    switchCharacter(roleId)
+    const role = readCurrentCharacter()
+    const character = characterPaths(roleId)
+    const planFile = path.join(character.biliDir, 'whale-night.json')
+    let nextSlot = 0
+    const wakeDue = () => {
+      const id = 'growth-test-' + ++nextSlot
+      atomicWrite(planFile, {
+        date: today(), action: 'wake', fired: false, done: false, at: 720, slotId: id, wakes: 0, watchWakes: 0,
+        slots: [{ id, action: 'wake', at: 720, status: 'pending', start: 0, end: 1440 }],
+        lifeSettings: { revision: 8, fingerprint: 'growth-test', plannedAt: new Date().toISOString() },
+        scheduleSettingsFingerprint: nightSettingsFingerprint(fixtureBiliConfig().night),
+      })
+    }
+    atomicWrite(unified, {})
+    saveManaged(8, { 'bili.night.windows': [{ start: '00:00', end: '24:00', wakes: 2 }],
+      'bili.night.maxWakesPerDay': 2, 'bili.night.skipChance': 0 })
+    let message = 0
+    const owner = command => ownerGrowthCommand({ dir: character.memoryDir, role, owner: '19', sender: '19',
+      key: 'private:19', message: 'bili-growth-fixture-' + ++message, command: '/growth ' + command,
+      resolveEvidence: () => [], currentRole: readCurrentCharacter })
+    const habit = '先回应对方正在问的对象。'
+    const proposal = /提案 ([\da-f]+)/u.exec(owner('propose shared ' + habit))[1]
+    const preview = owner('preview ' + proposal)
+    owner('approve ' + proposal + ' ' + preview.split(' ').at(-1))
+
+    const calls = []
+    const ctx = makeContext(calls)
+    let entry
+    let sessionId = biliSessionWorkspace(dshHome, role.id, role.epoch).sessionId
+    const options = { dshHome, activeSessionId: () => sessionId }
+    assert.equal(registerBiliGrowthContext(ctx, options), false, '没有宿主服务时应继续使用入队投影')
+    const failures = []
+    assert.equal(registerBiliGrowthContext({ get: () => ({ context() { throw Error('fixture registration failure') } }) },
+      { ...options, log: (...args) => failures.push(args.join(' ')) }), false)
+    assert.match(failures.join(' '), /保留入队读取/)
+    ctx.get = name => name === 'systemPrompt' ? { context(value) { entry = value } } : undefined
+    const growthAtRequest = registerBiliGrowthContext(ctx, options)
+    assert.equal(growthAtRequest, true)
+    assert.equal(entry.name, 'surfcore:bili-growth')
+    assert.equal(entry.interpolate, false)
+    assert.notEqual(entry.required, true, '宿主明确禁用可选运行时上下文时应尊重')
+
+    const agentFor = id => ({ session: { header: { id } } })
+    async function prepareFakeRequest(id, ready = Promise.resolve()) {
+      await ready
+      const agent = agentFor(id)
+      const snapshot = entry.text({ agent, scope: agent })
+      return [...calls.at(-1).content.map(part => part.text), snapshot].join('\n')
+    }
+    scheduler = startScheduler(ctx, { ...schedulerOptions([]), sessionId, growthAtRequest })
+    wakeDue()
+    await scheduler.tick()
+    assert.equal(calls.length, 1)
+    assert.doesNotMatch(JSON.stringify(calls[0].content), /当前成长投影|先回应对方/)
+    const ready = Promise.withResolvers()
+    const pending = prepareFakeRequest(sessionId, ready.promise)
+    owner('apply ' + proposal)
+    ready.resolve()
+    assert.match(await pending, /先回应对方正在问的对象/)
+    assert.match(await prepareFakeRequest(sessionId), /先回应对方正在问的对象/, '重试仍读有效成长')
+    for (const settings of [{ memoryCard: { enabled: false } }, { persona: { injectInBili: false } }]) {
+      atomicWrite(unified, settings)
+      const disabled = await prepareFakeRequest(sessionId)
+      assert.match(disabled, /当前无可用的已批准调整/)
+      assert.doesNotMatch(disabled, /先回应对方/)
+    }
+    atomicWrite(unified, {})
+    assert.equal(entry.text({ agent: agentFor('qq-fixture') }), '')
+    assert.equal(entry.text({ agent: agentFor('bili-whale') }), '')
+    assert.equal(entry.text({ agent: agentFor(sessionId), signal: AbortSignal.abort() }), '')
+    owner('rollback ' + proposal)
+    const withdrawn = await prepareFakeRequest(sessionId)
+    assert.match(withdrawn, /旧对话或摘要中的调整若未列在这里/)
+    assert.doesNotMatch(withdrawn, /先回应对方/)
+
+    scheduler.stop()
+    scheduler = startScheduler(ctx, { ...schedulerOptions([]), sessionId })
+    wakeDue()
+    await scheduler.tick()
+    assert.equal(calls.length, 2)
+    assert.match(JSON.stringify(calls[1].content), /当前成长投影/, '兼容回退保留真实入队投影')
+    scheduler.stop()
+    scheduler = undefined
+
+    const before = fs.readFileSync(pointer, 'utf8')
+    const sameTime = new Date('2026-11-28T03:00:00Z')
+    fs.utimesSync(pointer, sameTime, sameTime)
+    const oldAgent = agentFor(sessionId)
+    assert.match(entry.text({ agent: oldAgent }), /当前成长投影/)
+    // Keep the same ID, file length and timestamp while advancing its generation.
+    const bumped = before.replace(/("epoch":\s*)\d+/, (_, prefix) => prefix + (role.epoch + 2))
+    assert.equal(Buffer.byteLength(bumped), Buffer.byteLength(before))
+    fs.writeFileSync(pointer, bumped)
+    fs.utimesSync(pointer, sameTime, sameTime)
+    assert.equal(entry.text({ agent: oldAgent }), '')
+    sessionId = biliSessionWorkspace(dshHome, roleId, role.epoch + 2).sessionId
+    assert.equal(entry.text({ agent: oldAgent }), '')
+    assert.match(entry.text({ agent: agentFor(sessionId) }), /当前成长投影/)
+    sessionId = null
+    assert.equal(entry.text({ agent: oldAgent }), '')
+    console.log('✅ 内置 B 站成长：脱离唤醒文本，按宿主请求读批准与撤回，隔离旧代次和其他会话，保留兼容路径')
+  } finally {
+    scheduler?.stop()
+    mock.timers.reset()
+  }
 }
 
 console.log('\n✅ 生活参数 × B站 消费者接线（overlay/重排/证据/坏 sidecar/状态板）全部通过')

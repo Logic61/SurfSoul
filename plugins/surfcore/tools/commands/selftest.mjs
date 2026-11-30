@@ -88,9 +88,9 @@ console.log('     插件启动时会自动开一个会话，位置在：')
 console.log('       左侧「工作区」→ 展开「未分组」文件夹 → 里面那个 bili-whale')
 console.log('     ⚠️ 不点开「未分组」是看不见它的 —— 这一步最容易漏 ✗')
 console.log('')
-console.log('  ② 【给她完全权限】')
-console.log('     打开那个会话 → 权限设置 → 选「完全访问 / danger-full-access」')
-console.log('     否则她起来后跑不了命令、发不了评论、写不了日记 ✗')
+console.log('  ② 【确认工作区】')
+console.log('     默认工作区在 .dsh/surfcore/workspaces/bili 下')
+console.log('     遇到权限错误时，先检查这个目录的写权限')
 console.log('')
 // 2026-10-20：全绿时落个标记 —— 设置页和她的唤醒提示会用它在"还没测过"时提醒
 if (bad === 0) {

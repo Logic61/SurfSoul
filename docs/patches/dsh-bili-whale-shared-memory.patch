@@ -1,0 +1,513 @@
+diff --git a/lib/index.js b/lib/index.js
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -72,6 +72,7 @@
+ const DEFAULTS = {
+   sessionRotateDays: 0,
+   contextRotateTokens: 0,
++  sharedMemory: false,
+   personaOncePerSession: false,
+   risk: RISK_DEFAULTS,
+   owner: { mid: '', name: '' },
+@@ -241,10 +242,14 @@
+       const incoming = (body && typeof body.config === 'object' && body.config) || body || {}
+       // 顶层白名单：只合并认识的键（防止被塞任意字段 ✓）
+       // 2026-10-21 修（审查 #4）：原来白名单漏了 diary ✗ → 设置页「推送日记摘要」存不进去
+-      const KNOWN = new Set(['persona', 'preferences', 'notify', 'aliases', 'owner', 'self', 'quota', 'share', 'listen', 'diary', 'night', 'toolsPath', 'home', 'risk', 'sessionRotateDays', 'contextRotateTokens', 'personaOncePerSession'])
++      const KNOWN = new Set(['persona', 'preferences', 'notify', 'aliases', 'owner', 'self', 'quota', 'share', 'listen', 'diary', 'night', 'toolsPath', 'home', 'risk', 'sessionRotateDays', 'contextRotateTokens', 'personaOncePerSession','sharedMemory'])
+       const filtered = {}
+       for (const [k, v] of Object.entries(incoming)) if (KNOWN.has(k)) filtered[k] = v
+       const next = merge(cur, filtered)
++      if (next.sharedMemory !== false && (!next.sharedMemory || typeof next.sharedMemory.character !== 'string' ||
++          !next.sharedMemory.character.trim() || typeof next.sharedMemory.topics !== 'boolean')) {
++        json(res,400,{ok:false,error:'sharedMemory 须为 false 或包含角色 ID 和布尔 topics 的对象'}); return
++      }
+       const rotateDays = Number(next.sessionRotateDays)
+       if (!Number.isFinite(rotateDays) || rotateDays < 0 || rotateDays > 365 || typeof next.personaOncePerSession !== 'boolean') {
+         json(res, 400, { ok: false, error: '会话轮换天数须为 0–365；人设去重须为布尔值' }); return
+diff --git a/lib/scheduler.js b/lib/scheduler.js
+--- a/lib/scheduler.js
++++ b/lib/scheduler.js
+@@ -1,5 +1,6 @@
+ import { inspectSessionContext } from './session-context.js'
+ import { createSessionDelivery } from './session-delivery.js'
++import { sharedApi } from './shared-memory.js'
+ import { mentionSummaryLines } from './mention-summary.js'
+ import { trafficGuard } from '../tools/lib/traffic.mjs'
+ import { pollDelay } from '../tools/lib/poll-policy.mjs'
+@@ -98,7 +99,7 @@
+ // 2026-10-22：share.via 也得由调用方传进来（同 maxVideos 的理由 ✗ 模块级函数够不到 cfg）
+ //   动机：主人明明设了 via=comment，她还是走私信 ✗
+ //   原因：提示里只写「先看 share.via」却没给便宜的读法，而旁边 notify.type=dm 容易带偏 ✓
+-export function wakePrompt(st, personaText, maxVideos = 5, shareVia = 'dm', pushDiary = true) {
++export function wakePrompt(st, personaText, maxVideos = 5, shareVia = 'dm', pushDiary = true, compact = false) {
+   return [
+     // 2026-10-21 修：这个函数在模块级，够不到关闭体里的 personaLine() ✗
+     //   → 最主要的「你醒了」提示一直没带过她的人设 ✗（所以换了人设她还是老样子）
+@@ -119,6 +120,11 @@
+       ]
+     })(),
+     ...silenceLines(),
++    ...(compact ? [
++      `今天随意，也可以什么都不做。想看片用 feed，最多 ${maxVideos} 条，感兴趣再 debrief <BV> --brief。`,
++      shareVia === 'comment' ? '主动分享只走评论区 @。' : '主动分享只走私信，带 --share。',
++      ...(pushDiary === false ? ['日记仅留本地。'] : []),
++    ] : [
+     '没有任务。想干什么就干什么，什么也不想干就坐着。',
+     '',
+     '要用东西的时候，它们都在老地方：',
+@@ -132,6 +138,7 @@
+     '  · 找话：`node bili.mjs comment-digest --hours 24`；想跟他说话：`node bili.mjs notify "…"`',
+     '',
+     '⛔ 这不是流程。没人要求你走完，没做也不欠谁。',
++    ]),
+   ].join('\n')
+ }
+ 
+@@ -250,7 +257,7 @@
+         personaLine(), '【今晚不看】' + st.reason,
+         ...(wakeConfig.diary?.push === false ? ['主人关掉了推送，日记只留本地。'] : []),
+         '没有任务，想干什么就干什么。',
+-      ].join('\n') : wakePrompt(st, personaLine(), Number(wakeConfig.night?.maxVideos ?? 5) || 5, String(wakeConfig.share?.via ?? 'dm'), wakeConfig.diary?.push)
++      ].join('\n') : wakePrompt(st, personaLine(), Number(wakeConfig.night?.maxVideos ?? 5) || 5, String(wakeConfig.share?.via ?? 'dm'), wakeConfig.diary?.push, !!wakeConfig.sharedMemory)
+       await delivery.send({ requestId: 'bili-whale-' + Date.now(), sessionId,
+         mode: 'queue', content: [{ type: 'text', text }] }, lifecycle.signal, {allowContextRotation:true})
+       const completed = completePlan(st)
+@@ -323,7 +330,13 @@
+     const result = await inspectSessionContext(ctx,id,threshold,signal)
+     return result.reason === 'eligible' ? result : null
+   }
+-  const delivery = createSessionDelivery({controller:ctx.sessionController,dshHome,cwd,sessionId,config:readCfgNow,persona:personaBlock,isBusy:sheIsBusy,log,inspectContext,onSession:id=>{ if(activeSessionId!==id) { activeSessionId=id; sessionFileCache=null } }})
++  const sharedView = async binding => (await sharedApi(dshHome)).sharedView(binding)
++  const delivery = createSessionDelivery({controller:ctx.sessionController,dshHome,cwd,sessionId,config:readCfgNow,persona:personaBlock,sharedView,cli:biliMjs,isBusy:sheIsBusy,log,inspectContext,onSession:id=>{ if(activeSessionId!==id) { activeSessionId=id; sessionFileCache=null } }})
++  const detach = []
++  if (ctx.on) {
++    detach.push(ctx.on('session/created', s => delivery.resetContext(s?.id)))
++    detach.push(ctx.on('session/event', (s,e) => { if (e?.type === 'compaction/end') delivery.resetContext(s?.id) }))
++  }
+ 
+     async function dmTick() {
+     // A timeout is not proof of failed delivery. Keep single-flight ownership
+@@ -628,10 +641,18 @@
+   return {
+     async contextStatus() {
+       const threshold = readCfgNow().contextRotateTokens ?? 0
++      const binding = readCfgNow().sharedMemory
++      let sharedMemory = { enabled:!!binding }
++      if (binding) {
++        try {
++          const view = await sharedView(binding)
++          sharedMemory = { enabled:true, ready:true, personaChars:view.persona.length, memoryChars:view.memory.length }
++        } catch { sharedMemory.ready = false }
++      }
+       try {
+         const result = await inspectSessionContext(ctx,activeSessionId,threshold,lifecycle.signal)
+-        return {threshold,tokens:result.tokens ?? null,reason:delivery.rotationHold() ?? result.reason}
+-      } catch { return {threshold,tokens:null,reason:'host-unavailable'} }
++        return {threshold,tokens:result.tokens ?? null,reason:delivery.rotationHold() ?? result.reason,sharedMemory}
++      } catch { return {threshold,tokens:null,reason:'host-unavailable',sharedMemory} }
+     },
+     /** Reload settings; only schedule changes invalidate the pending plan. */
+     invalidate(resetPlan = true) {
+@@ -655,7 +676,7 @@
+     },
+     // 2026-10-21 修（外部审计 #5）：原来漏了 timerDm —— 插件卸载/重载后那个 20 秒的私信轮询还在跑，
+     //   重载几次就叠出几个杀不掉的旧轮询 ✗
+-    stop() { stopped = true; lifecycle.abort(); [boot1, boot2, bootDm, boot3].forEach(clearTimeout); clearInterval(timer); clearInterval(timer2); clearInterval(timer3); clearInterval(timerDm); try { liveProc?.kill() } catch {} },
++    stop() { stopped = true; lifecycle.abort(); for (const off of detach) if (typeof off === 'function') off(); [boot1, boot2, bootDm, boot3].forEach(clearTimeout); clearInterval(timer); clearInterval(timer2); clearInterval(timer3); clearInterval(timerDm); try { liveProc?.kill() } catch {} },
+     tick,
+     listenTick,
+     dmTick,
+diff --git a/lib/session-delivery.js b/lib/session-delivery.js
+index 89ebc08..2b5ca25 100644
+--- a/lib/session-delivery.js
++++ b/lib/session-delivery.js
+@@ -4,12 +4,13 @@ import crypto from 'node:crypto'
+ import { recoveryNote } from './session-context.js'
+ 
+ // One queue owns session selection and persona acknowledgement for all channels.
+-export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,persona,isBusy=()=>false,now=Date.now,log=()=>{},onSession=()=>{},inspectContext=async()=>null}) {
++export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,persona,sharedView,cli,isBusy=()=>false,now=Date.now,log=()=>{},onSession=()=>{},inspectContext=async()=>null}) {
+   const file=path.join(dshHome,'whale-session.json')
+   let state={id:sessionId,startedAt:now()},ready=false,tail=Promise.resolve(),lastDelivered=0
+   // 2026-10-24：进程启动后有没有投递过 —— 用来做「重启后首次必注入人设」
+   //   因为 DSH 的 create() 返回 { sessionId, agentPreset? }，分不出"新建"还是"复用" ✗
+   let booted=false
++  let sharedReceipt = null, generation = 0
+   try {
+     const saved=JSON.parse(fs.readFileSync(file,'utf8'))
+     if(typeof saved.id!=='string'||!saved.id||!Number.isFinite(saved.startedAt)||saved.startedAt<0)throw Error('invalid state')
+@@ -23,10 +24,16 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+     try {fs.writeFileSync(tmp,JSON.stringify(next));fs.renameSync(tmp,file)} finally {fs.rmSync(tmp,{force:true})}
+   }
+   return {
++    resetContext(id) {
++      if (id === state.id) { generation++; sharedReceipt = null }
++    },
+     send(request,signal,{retainUntilAck=false,allowContextRotation=false}={}) {
+       const job=tail.then(async()=>{
+         signal?.throwIfAborted()
+         const cfg=config(),days=Number(cfg.sessionRotateDays??0),once=cfg.personaOncePerSession===true
++        if (state.sharedCharacter && cfg.sharedMemory === undefined) throw Error('共享配置暂时缺失，保留投递')
++        if (cfg.sharedMemory && state.sharedCharacter && cfg.sharedMemory.character !== state.sharedCharacter)
++          throw Error('新角色需要独立的 B 站会话')
+         const threshold = cfg.contextRotateTokens ?? 0
+         const ageDue = Number.isFinite(days) && days > 0 && now()-state.startedAt >= days*86400000
+         const idle = () => !state.pendingRequest && now()-lastDelivered >= 8*60000 && !isBusy()
+@@ -40,7 +47,7 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+         const rotatedId = rotating ? (candidate ? 'bili-whale-' : '') + crypto.randomUUID() : state.id
+         let next = rotating ? {id:rotatedId,startedAt:now(),rotatedFrom:state.id,
+           ...(candidate ? {rotationContextTokens:candidate.tokens} : {})} : state
+-        const persist = retainUntilAck || !!state.pendingRequest || once || days > 0 || threshold > 0 || !!state.rotatedFrom
++        const persist = !!cfg.sharedMemory || !!state.sharedCharacter || retainUntilAck || !!state.pendingRequest || once || days > 0 || threshold > 0 || !!state.rotatedFrom
+         if(retainUntilAck){
+           if(!request.requestId)throw Error('可靠交付需要 requestId')
+           if (state.pendingRequest && state.pendingRequest !== request.requestId) throw Error('上一条私信仍待确认')
+@@ -69,24 +76,42 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+           }
+         }
+         const bootFirst = !booted
++        let shared = null
++        if (cfg.sharedMemory) {
++          shared = await sharedView(cfg.sharedMemory)
++          if (!shared?.identity) throw Error('共享人格暂时不可用')
++          next = {...next,sharedCharacter:cfg.sharedMemory.character}
++        } else if (next.sharedCharacter) {
++          next = {...next}; delete next.sharedCharacter
++        }
+         if(persist)save(next)
+         if(rotating)log(`会话轮换：${state.id} → ${next.id}；旧会话保留`)
+         state=next;ready=true;onSession(state.id)
+         signal?.throwIfAborted()
+-        const block=persona(),fingerprint=crypto.createHash('sha256').update(block).digest('hex')
++        const block=shared ? '' : persona(),fingerprint=crypto.createHash('sha256').update(block).digest('hex')
+         const include=!once||bootFirst||state.personaHash!==fingerprint
+         const reminder=`人设依据：${path.join(process.env.USERPROFILE||process.env.HOME||'.','.bili-ai/persona.md')}；上下文缺失时重读。`
+         const diary=`先读本地日记恢复记忆：${path.join(dshHome,'whale-diary.md')} 和 ${path.join(dshHome,'whale-diary-private.md')}；不要将旧会话未确认事项当成已完成。`
+-        const recovery = state.rotationContextTokens && (!state.deliveredAt || bootFirst) ? recoveryNote(dshHome) : diary
+-        const prefix=[include?block:reminder,...((!state.deliveredAt||bootFirst)?[recovery]:[])].filter(Boolean).join('\n')
++        const recovery = !shared && state.rotationContextTokens && (!state.deliveredAt || bootFirst) ? recoveryNote(dshHome) : diary
++        let prefix
++        const preparedGeneration = generation
++        if (shared) {
++          const last = sharedReceipt?.session === next.id && sharedReceipt.identity === shared.identity ? sharedReceipt : null
++          const changed = []
++          if (!last) changed.push('QQ 和 B 站是同一个人。以当前角色摘要为准。工具入口：node "' + cli + '"。旧事实用 memory find <关键词>；可跨场合复述的个人感想用 diary log thought --shared --note "…"，对应已知视频时加 --target <BV>。旧日记按需核对，待办需确认。')
++          if (!last || last.persona !== shared.persona) changed.push('［当前人设］' + (shared.persona || '本次未提供。'))
++          if (!last || last.memory !== shared.memory) changed.push('［可共享记忆，以此为准］' + (shared.memory || '暂无。'))
++          prefix = changed.join('\n')
++        } else prefix=[include?block:reminder,...((!state.deliveredAt||bootFirst)?[recovery]:[])].filter(Boolean).join('\n')
+         const content=[...(request.content??[])]
+-        if(content[0]?.type==='text')content[0]={...content[0],text:prefix+'\n'+content[0].text}
+-        else content.unshift({type:'text',text:prefix})
++        if(prefix && content[0]?.type==='text')content[0]={...content[0],text:prefix+'\n'+content[0].text}
++        else if(prefix)content.unshift({type:'text',text:prefix})
+         try {
+           const reply = await controller.prompt({...request,sessionId:state.id,content},signal)
+           if (reply?.ok === false || reply?.accepted === false || reply?.result?.ok === false) throw Error('宿主拒绝了本次投递')
+         }
+         catch(e) {ready=false;throw e}
++        sharedReceipt = shared && generation === preparedGeneration ? {...shared,session:next.id} : null
+         booted=true   // 投递成功了才算
+         lastDelivered=now()
+         state={...state,personaHash:fingerprint,deliveredAt:lastDelivered}
+diff --git a/lib/shared-memory.js b/lib/shared-memory.js
+new file mode 100644
+--- /dev/null
++++ b/lib/shared-memory.js
+@@ -0,0 +1,17 @@
++import path from 'node:path'
++import { pathToFileURL } from 'node:url'
++import { DSH_HOME } from '../tools/lib/paths.mjs'
++
++export function sharedApi(home = DSH_HOME) {
++  return import(pathToFileURL(path.join(home,'plugins','surfcore','lib','whale-memory.js')).href)
++}
++
++// A tool can outlive the role it was launched for. Recheck the binding and
++// the role epoch before appending its evidence.
++export async function beginExperience(config) {
++  const binding = config.sharedMemory
++  if (!binding || config.diary?.enabled === false) return null
++  const api = await sharedApi()
++  const start = api.boundCharacter(binding)
++  return event => api.recordExperience(binding, start, event)
++}
+diff --git a/tools/bili.mjs b/tools/bili.mjs
+--- a/tools/bili.mjs
++++ b/tools/bili.mjs
+@@ -20,6 +20,7 @@
+   'comment-digest': ['commands/comment-digest.mjs', '今天谁找过人家（回复+@ 两个收件箱汇总，只读）：--hours 24 --pages 2 [--only-unread]'],
+   recon: ['verify/dryrun.mjs', '发评论前的侦查：BV→aid + 评论区状态 + WBI 材料'],
+   video: ['commands/video-content.mjs', '不点开视频也能还原它讲什么（读文字：简介/字幕/弹幕/评论）'],
++  memory: ['commands/memory.mjs', '查本角色的跨平台记忆：find <关键词>'],
+   subtitles: ['commands/subtitles.mjs', '拉官方字幕全文（WBI 签名，带时间戳）：<BV> [--lan ai-zh] [--print N] —— 看视频最省的一条腿'],
+   'watch-video': ['commands/bili-watch.mjs', '真"看"视频：取直链 → 下载 → ffmpeg 抽帧拼九宫格 → 交给 read_image：<BV> [3x3|4x4] [--uniform]'],
+   debrief: ['commands/debrief.mjs', '看懂一条视频（一条龙）：封面+简介+官方字幕+弹幕热区(对齐字幕)+热评+画面抽帧：<BV> [--bucket 30] [--top 5] [--grid 3x3] [--no-frames]'],
+diff --git a/tools/commands/bili-watch.mjs b/tools/commands/bili-watch.mjs
+--- a/tools/commands/bili-watch.mjs
++++ b/tools/commands/bili-watch.mjs
+@@ -13,6 +13,8 @@
+ import { execFileSync } from '../lib/capture.mjs'
+ import { requireFfmpeg } from '../lib/ffmpeg.mjs'
+ import { dshPath } from '../lib/paths.mjs'
++import { config } from '../lib/config.mjs'
++import { beginExperience } from '../../lib/shared-memory.js'
+ 
+ 
+ let FFMPEG
+@@ -24,6 +26,7 @@
+ const [cols, rows] = grid.split('x').map(Number)
+ if (!cols || !rows) { console.error('格子格式应是 3x3 这样'); process.exit(2) }
+ const N = cols * rows
++const remember = await beginExperience(config()).catch(() => null)
+ 
+ const cred = JSON.parse(fs.readFileSync(path.join((process.env.USERPROFILE || process.env.HOME || '/'), '.bili-ai', 'credentials.json'), 'utf8'))
+ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+@@ -118,6 +121,10 @@
+ } catch (e) {
+   console.error('ffmpeg 抽帧失败：' + e.message); process.exit(6)
+ }
++if (remember) {
++  try { remember({ kind:'frames', bvid:view.data.bvid, text:title }) }
++  catch { console.error('该画面记录未进入共享记忆。') }
++}
+ 
+ // 字幕条版：裁掉画面、只留底部字幕带再放大，竖着拼 N 条。
+ // 依据（2026-10-14 实测）：这类"讲解型"视频字幕就是全部信息量，全画幅九宫格会把字幕压糊；
+diff --git a/tools/commands/debrief.mjs b/tools/commands/debrief.mjs
+--- a/tools/commands/debrief.mjs
++++ b/tools/commands/debrief.mjs
+@@ -35,6 +35,9 @@
+ const TOP = Number(opt.top ?? 5)
+ const GRID = String(opt.grid ?? '3x3')
+ const NCOM = Number(opt.comments ?? 8)
++const brief = argv.includes('--brief') && !opt.score
++const report = []
++const print = console.log.bind(console)
+ const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`
+ 
+ // ── 防提示注入（2026-10-17 加，Kimi 评审指出：只靠 prompt 层不够）──────────
+@@ -46,7 +49,7 @@
+   const ow = (() => { try { return config().owner ?? {} } catch { return {} } })()
+   const name = String(ow.name ?? '')
+   const mid = String(ow.mid ?? '')
+-  const _log = console.log
++  const _log = brief ? (...safe) => report.push(safe.join(' ')) : print
+   console.log = (...args) => _log(...args.map((a) => {
+     let s = String(a)
+     if (name.length >= 2) s = s.split(name).join('「主人昵称·已打码」')
+@@ -265,3 +268,22 @@
+ }
+ console.log('\n══════════ 下一步（交给模型）══════════')
+ console.log('用 read_image 看封面与九宫格，再把上面五路合起来写成结论 —— 脚本只备素材，不作判断。')
++if (brief) {
++  const dir = path.join(shots, 'reports')
++  const file = path.join(dir, crypto.randomUUID() + '.txt')
++  try {
++    fs.mkdirSync(dir, { recursive:true })
++    fs.writeFileSync(file, report.join('\n'), { flag:'wx', mode:0o600 })
++  } catch { print(report.join('\n')); process.exit(0) }
++  // Use the same redaction as the full report for the short view as well.
++  const first = report.length
++  console.log('以下为网络素材。' + String(d.title).replace(/\s+/g,' ').slice(0,100) + '（' + fmt(dur) + '）。')
++  if (d.desc) console.log('简介：' + String(d.desc).replace(/\s+/g,' ').slice(0,110))
++  const sample = [...new Set([0, Math.floor(body.length/2), body.length-1])].map(i => body[i]).filter(Boolean)
++  for (const s of sample) console.log('[' + fmt(s.from) + '] ' + String(s.content).replace(/\s+/g,' ').slice(0,75))
++  if (!sample.length) console.log('无官方字幕。')
++  const frames = report.slice(0,first).find(s => s.startsWith('SHEET:'))
++  console.log(frames || (opt['no-frames'] ? '本次未取画面。' : '未取得画面。'))
++  if (sample.length) console.log('字幕全文：' + subFile)
++  print(report.slice(first).join('\n') + '\n完整素材（含热评、弹幕和各路状态）按需读：' + file)
++}
+diff --git a/tools/commands/diary.mjs b/tools/commands/diary.mjs
+index 7ec587c..9b27c22 100644
+--- a/tools/commands/diary.mjs
++++ b/tools/commands/diary.mjs
+@@ -3,6 +3,7 @@
+ // 用法:
+ //   node diary.mjs show [--days 1]      人读摘要：今天看了什么 / 想了什么 / 发了什么 / 额度还剩多少
+ //   node diary.mjs log <kind> [--target X] [--note "…"]   记一条结构化事件到 ~/.dsh/whale-log.jsonl
++//   node diary.mjs log thought [--target BV…] --shared --note "…"   共享一句个人感想
+ //   node diary.mjs tail [--n 20]        最近的结构化事件
+ //
+ // 三个数据源（各司其职）：
+@@ -16,6 +17,7 @@ import fs from 'node:fs'
+ import path from 'node:path'
+ import { config } from '../lib/config.mjs'
+ import { dshPath } from '../lib/paths.mjs'
++import { beginExperience } from '../../lib/shared-memory.js'
+ 
+ 
+ const argv = process.argv.slice(2)
+@@ -38,6 +40,15 @@ if (cmd === 'log') {
+   const kind = opt._a ?? 'event'
+   fs.mkdirSync(path.dirname(LOG), { recursive: true })
+   fs.appendFileSync(LOG, JSON.stringify({ at: new Date().toISOString(), kind, target: opt.target ?? null, note: opt.note ?? null }) + '\n')
++  if (kind === 'thought' && opt.shared === true && typeof opt.note === 'string') {
++    try {
++      const bvid = typeof opt.target === 'string' ? opt.target.replace(/^BV:/, '') : ''
++      const event = { kind:'shared-thought', text:opt.note }
++      if (bvid.length === 12 && /^BV[0-9A-Za-z]{10}$/.test(bvid)) event.bvid = bvid
++      const remember = await beginExperience(config())
++      if (!remember?.(event)) throw Error()
++    } catch { console.error('已记本地；感想未进入共享记忆。'); process.exit(1) }
++  }
+   console.log(`已记：${kind}${opt.target ? ' → ' + opt.target : ''}`)
+   process.exit(0)
+ }
+@@ -118,3 +129,4 @@ if (cmd === 'show' || !cmd) {
+ }
+ 
+ console.log('用法: node diary.mjs show [--days 1] | log <kind> [--target X] [--note "…"] | tail [--n 20]')
++console.log('共享感想: node diary.mjs log thought [--target BV…] --shared --note "…"')
+diff --git a/tools/commands/memory.mjs b/tools/commands/memory.mjs
+new file mode 100644
+--- /dev/null
++++ b/tools/commands/memory.mjs
+@@ -0,0 +1,13 @@
++import { config } from '../lib/config.mjs'
++import { sharedApi } from '../../lib/shared-memory.js'
++
++const [action, ...terms] = process.argv.slice(2)
++const query = terms.join(' ').trim()
++if (action !== 'find' || !query || query.length > 100) {
++  console.error('用法：memory find <短关键词>'); process.exitCode = 2
++} else if (!config().sharedMemory) {
++  console.log('共享记忆未启用。')
++} else {
++  try { console.log((await sharedApi()).sharedView(config().sharedMemory, query).memory || '没有匹配的可共享记录。') }
++  catch { console.error('当前角色的共享记忆不可用。'); process.exitCode = 1 }
++}
+diff --git a/tests/shared-memory.test.mjs b/tests/shared-memory.test.mjs
+new file mode 100644
+index 0000000..0205b92
+--- /dev/null
++++ b/tests/shared-memory.test.mjs
+@@ -0,0 +1,110 @@
++import assert from 'node:assert/strict'
++import fs from 'node:fs'
++import os from 'node:os'
++import path from 'node:path'
++import test from 'node:test'
++import { execFileSync } from 'node:child_process'
++import { fileURLToPath, pathToFileURL } from 'node:url'
++import { createSessionDelivery } from '../lib/session-delivery.js'
++
++test('diary CLI forwards the exact video target only for explicitly shared thoughts', t => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whale-diary-target-'))
++  t.after(() => fs.rmSync(dir, { recursive:true, force:true }))
++  const home = path.join(dir, '.dsh')
++  const configPath = path.join(home, 'bili-whale.config.json')
++  const apiDir = path.join(home, 'plugins', 'surfcore')
++  const capturePath = path.join(home, 'captured-experiences.jsonl')
++  fs.mkdirSync(path.join(apiDir, 'lib'), { recursive:true })
++  fs.writeFileSync(path.join(apiDir, 'package.json'), '{"type":"module"}')
++  fs.writeFileSync(path.join(apiDir, 'lib', 'whale-memory.js'), `
++    import fs from 'node:fs'
++    export function boundCharacter(binding) { return { id:binding.character, epoch:2 } }
++    export function recordExperience(binding, start, event) {
++      fs.appendFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ binding, start, event }) + '\\n')
++      return true
++    }
++  `)
++  const binding = { character:'fixture' }
++  fs.writeFileSync(configPath, JSON.stringify({ sharedMemory:binding }))
++  const cli = fileURLToPath(new URL('../tools/bili.mjs', import.meta.url))
++  const env = { ...process.env, USERPROFILE:dir, HOME:dir, DSH_HOME:home, BILI_WHALE_CONFIG:configPath }
++  const log = (...args) => execFileSync(process.execPath, [cli, 'diary', 'log', ...args], { env, encoding:'utf8' })
++  const entries = file => fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line))
++  const note = '我喜欢看木刻纪录片。'
++  const bvid = 'BV1Aa2bC3dE4'
++  const target = ['--target', bvid]
++  const shared = ['--shared', '--note', note]
++  log('thought', ...target, ...shared)
++  log('thought', '--target', 'BV:' + bvid, ...shared)
++  log('thought', ...shared)
++  log('thought', '--target', 'subtitle:' + bvid, ...shared)
++  log('thought', '--target', bvid + 'x', ...shared)
++  log('thought', '--target', bvid + '\n', ...shared)
++  log('thought', '--target', ...shared)
++  log('thought', ...target, '--note', '只留本地')
++  log('watch', ...target, ...shared)
++  fs.writeFileSync(configPath, JSON.stringify({ sharedMemory:binding, diary:{ enabled:false } }))
++  log('thought', ...target, ...shared)
++
++  const event = { kind:'shared-thought', text:note }
++  assert.deepEqual(entries(capturePath), [
++    { ...event, bvid }, { ...event, bvid }, event, event, event, event, event,
++  ].map(event => ({ binding, start:{ id:'fixture', epoch:2 }, event })))
++  const local = entries(path.join(home, 'whale-log.jsonl'))
++  assert.deepEqual(local.map(row => row.target), [bvid, 'BV:' + bvid, null, 'subtitle:' + bvid, bvid + 'x', bvid + '\n', true, bvid, bvid])
++  assert.equal(local.at(-2).note, '只留本地')
++  assert.equal(local.at(-1).kind, 'watch')
++})
++
++test('shared bytes follow accepted delivery, generation, changes and rotation', async t => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'whale-receipt-'))
++  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
++  const sent = [], cfg={sharedMemory:{character:'one'},contextRotateTokens:128000}
++  const view={identity:'one/1',persona:'VOICE',memory:'FACT'}
++  let clock=1e9, reject=false, reset=false, api
++  const opts={dshHome:dir,cwd:dir,sessionId:'whale',config:()=>cfg,now:()=>clock,cli:'/fixture/bili.mjs',
++    persona:()=>{throw Error('legacy read')},sharedView:()=>({...view}),inspectContext:async()=>({tokens:200000,seq:2,agentPreset:'default'}),
++    controller:{create:async()=>{},prompt:async r=>{sent.push(r.content[0].text);if(reset)api.resetContext(r.sessionId);return {ok:!reject}}}}
++  api=createSessionDelivery(opts)
++  const send=flags=>api.send({content:[{type:'text',text:'TASK'}]},undefined,flags)
++  await send(); assert.match(sent.at(-1),/VOICE/);assert.match(sent.at(-1),/FACT/)
++  await send();assert.equal(sent.at(-1),'TASK')
++  view.memory='EDIT'; reject=true;await assert.rejects(send());reject=false
++  await send();assert.match(sent.at(-1),/EDIT/);assert.doesNotMatch(sent.at(-1),/VOICE/)
++  view.memory='';await send();assert.match(sent.at(-1),/暂无/)
++  api.resetContext('other');await send();assert.equal(sent.at(-1),'TASK')
++  reset=true;await send();reset=false;await send();assert.match(sent.at(-1),/VOICE/)
++  clock+=600000;await send({allowContextRotation:true});assert.match(sent.at(-1),/VOICE/)
++  api=createSessionDelivery(opts);await send();assert.match(sent.at(-1),/VOICE/)
++  cfg.sharedMemory={character:'another'};await assert.rejects(send(),/独立/);
++})
++
++test('debrief short receipt preserves the full masked material and genuine acquisition status', t => {
++  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'whale-report-'))
++  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
++  const ai=path.join(dir,'.bili-ai'), home=path.join(dir,'.dsh')
++  fs.mkdirSync(ai);fs.mkdirSync(home)
++  fs.writeFileSync(path.join(ai,'credentials.json'),'{}')
++  fs.writeFileSync(path.join(home,'bili-whale.config.json'),JSON.stringify({owner:{name:'SYNTH-OWNER'}}))
++  const mock=path.join(dir,'transport.mjs')
++  fs.writeFileSync(mock,`
++    globalThis.fetch=async input=>{
++      const u=new URL(input)
++      if(u.pathname.endsWith('/nav'))return Response.json({code:0,data:{wbi_img:{img_url:'https://fixture/'+ 'a'.repeat(32)+'.png',sub_url:'https://fixture/'+'b'.repeat(32)+'.png'}}})
++      if(u.pathname.endsWith('/view'))return Response.json({code:0,data:{cid:1,aid:2,duration:60,title:'版画课',owner:{name:'样本'},desc:'虚构内容',pubdate:1,stat:{},pic:'https://fixture/cover'}})
++      if(u.pathname.includes('player/'))return Response.json({code:0,data:{subtitle:{subtitles:[{lan:'zh-CN',subtitle_url:'https://fixture/subs'}]}}})
++      if(u.pathname==='/subs')return Response.json({body:[{from:0,content:'起笔'},{from:30,content:'中段'},{from:55,content:'收束'}]})
++      if(u.pathname.includes('reply'))return Response.json({code:0,data:{replies:Array.from({length:8},()=>({content:{message:'素材深处 SYNTH-OWNER '+'展柜'.repeat(60)},member:{uname:'读者'}}))}})
++      if(u.pathname.endsWith('.xml'))return new Response('<i></i>')
++      if(u.pathname==='/cover')return new Response('fixture')
++      throw Error('unmocked fixture route')
++    }
++  `)
++  const cmd=fileURLToPath(new URL('../tools/commands/debrief.mjs',import.meta.url))
++  const env={...process.env,USERPROFILE:dir,HOME:dir,DSH_HOME:home,BILI_WHALE_CONFIG:path.join(home,'bili-whale.config.json'),BILI_NO_CACHE:'1',BILI_TRAFFIC_TEST:'1'}
++  const result=execFileSync(process.execPath,['--import',pathToFileURL(mock).href,cmd,'BV1234567890','--brief','--no-frames'],{env,encoding:'utf8'})
++  const report=fs.readFileSync(result.trim().split('按需读：').at(-1),'utf8')
++  assert.match(result,/版画课/);assert.match(result,/本次未取画面/);assert.match(result,/中段/)
++  assert.doesNotMatch(result,/素材深处/);assert.match(report,/素材深处/);assert.doesNotMatch(report,/SYNTH-OWNER/)
++  assert.ok(result.length < report.length * 0.55)
++})
+diff --git a/README.md b/README.md
+index d6b436c..1ab252a 100644
+--- a/README.md
++++ b/README.md
+@@ -455,3 +455,11 @@ dsh --profile <配置档名> web --port 3099
+ 达到阈值后，下一次空闲的生物钟来信可以创建一条新会话。旧会话仍可打开。新会话使用原预设、完整人设和普通日记末尾最多 1,200 个 Unicode 码点，旧事实可按关键词查完整日记。私人日记只提供本机路径。手动输入、私信、评论或直播来信不会触发按大小轮换。只有日记记下的事实能随日记恢复，旧会话仍保存当时的原话。
+ 
+ 有在途任务、队列、待确认私信、未结计划或当前模型与默认设置不一致时会推迟。宿主暂时读不到投影时，仍在原会话处理。只读接口 `GET /dsh-bili/api/context-status` 可查阈值、投影和当前判定。`eligible` 表示下一次符合条件的唤醒可轮换。把阈值设回 0 可停止后续按大小轮换。离线验证运行 `node --test tests/session-context.test.mjs`。
++
++## 与 SurfCore 共用人格与记忆
++
++本机同时安装 SurfCore 时，配置文件的 `sharedMemory` 可设为 `{"character":"当前角色ID","topics":true}`。角色切换后，绑定不匹配的投递保留待重试。关闭时将该字段设为 `false`。各会话继续保留。
++
++绑定后首次投递携带角色短卡和可共享事实，以后只重发发生变化的部分。在新会话、进程重启或宿主压缩后重新提供短卡。需要具体旧事时，通过工具入口运行 `memory find <关键词>`。显式标为共享的记忆、B 站经历、近期白名单群聊的匿名主题及明确表达的少数偏好可进入摘要。将 `topics` 设为 `false` 可关闭群聊推断。
++
++`watch-video` 成功取得画面会留下取样记录。可跨场合复述的一句感想用 `diary log thought --shared --note "…"`。对应已知视频时加入 `--target <BV>`，只记录这句感想对应的视频编号。取样记录仍由实际取画面产生。其余日记按原设置保存。SurfCore 下次维护后，QQ 可以查到。生物钟可用 `debrief <BV> --brief`，先看字幕样本、取帧状态和完整报告位置，想深看再读文件。原版独立运行的日记恢复行为适用于未绑定的配置。

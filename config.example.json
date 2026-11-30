@@ -175,6 +175,12 @@
     "longGapMaxMs": 10000
   },
   "socialV2": {
+    "interactionLearning": {
+      "enabled": true,
+      "register": false,
+      "pacing": false,
+      "expressionTrials": false
+    },
     "memoryNarrative": {
       "enabled": true,
       "minAgeMinutes": 90,
@@ -195,6 +201,7 @@
     "provideRecommendations": true,
     "review": {
       "enabled": false,
+      "policy": "scored",
       "threshold": 80,
       "model": "",
       "maxTokens": 400,
@@ -479,6 +486,8 @@
     },
     "recall": {
       "enabled": true,
+      "semantic": true,
+      "cloudHistory": false,
       "crossConversation": true,
       "maxHits": 5
     },

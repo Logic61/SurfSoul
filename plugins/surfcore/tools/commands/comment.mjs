@@ -14,6 +14,8 @@
 //   · 鱼太多 → 拒绝发新楼层，自动改成回复一条合适的鱼（--no-fish-gather 可关）；
 //   · 发完后顺手给识别到的鱼点赞（受每日上限约束，见 lib/fish-guard.mjs）。
 import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
+import { biliInteraction } from '../lib/interaction-feedback.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -33,7 +35,7 @@ import { myDynamicKinds } from "../lib/my-dynamics.mjs"
 import { assertOutboundIdentitySafe } from '../lib/outbound-guard.mjs'
 // 2026-10-30（P1-14）：评论相关网络请求统一带 15s 超时，防网络黑洞挂住 agent 回合。
 import { fetchWithTimeout } from '../lib/http-timeout.mjs'
-import { findByParent as findAttack, setStatus as setAttackStatus } from '../lib/attacks.mjs'
+import { findByParent as findAttack, setStatus as setAttackStatus, today as attackToday } from '../lib/attacks.mjs'
 
 // ── 限额闸（B 档「限额自主」的代码强制部分，2026-10-14 主人选 B 档）────────────────
 // 语义：闸门**只管自主发言**（带 --auto，即"她自己决定说的"）；主人当场授权的发言不拦 ✓
@@ -41,6 +43,8 @@ import { findByParent as findAttack, setStatus as setAttackStatus } from '../lib
 // --share（2026-10-17 加）：分享型 —— "把看到的好东西 @ 主人"。它**不看白名单**，
 //   但受**每日合计 ≤3**、**同一视频 7 天内一次**两条硬限制（由 quota.mjs 强制）。
 const AUTO = process.argv.includes('--auto')
+const APPROVAL_RECEIPT = process.argv.includes('--approval-receipt')
+const interaction = biliInteraction({ role: biliWrite.role, acceptedPublication: true })
 const SHARE = process.argv.includes('--share')
 // --once-per-person（2026-10-17 加）：同一个人 30 天内最多只回一条（只对"回复某人"生效）。
 // 2026-10-18 接线：不传旗标时按配置决定（config.listen.oncePerPerson ✓ 设置页那个开关）
@@ -83,7 +87,8 @@ async function parentAuthor(aid, rootRpid, parentRpid, replyType = 1) {
 const quota = (args) => {
   try {
     return { code: 0, out: execFileSync(process.execPath,
-      [path.join(path.dirname(fileURLToPath(import.meta.url)), 'quota.mjs'), ...args], { encoding: 'utf8' }).trim() }
+      [path.join(path.dirname(fileURLToPath(import.meta.url)), 'quota.mjs'), ...args],
+      { encoding: 'utf8', env: biliWrite.childEnv }).trim() }
   } catch (e) { return { code: e.status ?? 1, out: String(e.stdout ?? e.message).trim() } }
 }
 
@@ -117,6 +122,7 @@ if (!oid || (!bvid && !refererArg) || !message) {
 }
 if (dry && go) { console.error('pick either --dry or --go, not both'); process.exit(2) }
 if (!dry && !go) { console.error('refusing to run without an explicit --dry or --go'); process.exit(2) }
+if (go) biliWrite.assertCurrent()
 
 // --share（分享型）：正文里必须 @ 主人 —— 没写 @ 就自动补上。
 // 昵称取配置的 owner.name（space/wbi/acc/info 可能被风控，不实时查）；
@@ -339,8 +345,9 @@ console.log(`  正文长度 ${message.length} 字符（上限 1000）；oid=${oi
 // ── 待审队列闸（2026-10-21 管理员定）──────────────────────────────────
 //   怀疑被攻击/阴阳怪气的评论，她会 `attack add` 记进队列 —— 那条**批准前一律不许回** ✗
 let ATTACK = null
+const attackDay = attackToday()
 {
-  const pend = parent ? findAttack(oid, parent) : null
+  const pend = parent ? findAttack(oid, parent, attackDay, type) : null
   ATTACK = pend
   if (pend && pend.status === 'pending') {
     console.error(`✗ 这条在待审队列里（#${pend.seq} · ${pend.who || '?'}）—— 管理员还没批，现在不能回 ✗`)
@@ -425,6 +432,8 @@ try {
 }
 // 判重（--once-per-person）已在入口处检查，这里直接发
 console.log('\n[go] 发送中…')
+biliWrite.assertCurrent()
+if (APPROVAL_RECEIPT) console.error('SURFCORE_BILI_APPROVAL dispatch')
 const res = await fetchWithTimeout(url, {
   method: 'POST',
   headers: {
@@ -437,11 +446,30 @@ const res = await fetchWithTimeout(url, {
   body,
 })
 const out = await res.json().catch(async () => ({ raw: await res.text() }))
+const receiptId = out.data?.rpid_str ?? out.data?.rpid
+if (APPROVAL_RECEIPT && typeof out.code === 'number') {
+  if (out.code !== 0) console.error('SURFCORE_BILI_APPROVAL rejected')
+  else if ((typeof receiptId === 'string' || Number.isSafeInteger(receiptId)) && /^[1-9]\d{0,23}$/.test(String(receiptId))) {
+    console.error('SURFCORE_BILI_APPROVAL sent')
+  }
+}
 console.log(`  HTTP ${res.status}`)
 console.log(`  code=${out.code} message=${out.message ?? ''}`)
 if (out.code === 0) {
-  const rpid = out.data?.rpid_str ?? out.data?.rpid
+  const rpid = receiptId
+  interaction.published({code:out.code, id:rpid, subject:oid, type, text:message})
   console.log(`  ✅ 已发布，评论 rpid=${rpid}`)
+  // Record the platform-accepted comment before any optional reads, likes or report.
+  const rec = quota(['record', '--type', 'comment', '--target', bvid ? `BV:${bvid}` : `oid:${oid}`,
+    '--note', message.replace(/\s+/g, ' ').slice(0, 40),
+    ...(upMid ? ['--up', String(upMid)] : []),
+    ...(parent && !FISH_GATHER ? ['--reply'] : []),
+    ...(parent && TA ? ['--ta'] : []),
+    ...(parent && DYN_KIND ? ['--mine', DYN_KIND] : []),
+    ...(toMid ? ['--to-mid', String(toMid)] : []),
+    ...(parent ? ['--parent-id', String(parent)] : []),
+    ...(SHARE ? ['--share'] : AUTO ? ['--auto'] : [])])
+  console.log(`  [限额闸] ${rec.out}`)
   // 鱼群保护：这条如果是“聚拢”到某条鱼楼的回复，记一笔，避免下次又回同一条。
   if (fishPlan?.ok && fishPlan.gatherTarget && parent
       && String(parent) === String(fishPlan.gatherTarget.rpid)) {
@@ -464,6 +492,7 @@ if (out.code === 0) {
       cred,
       state: fishState,
       config: fishCfg,
+      canSend: biliWrite.isCurrent,
     })
     if (liked.liked.length) console.log(`  [鱼群保护] 已给 ${liked.liked.length} 条鱼点赞（今天 ${liked.dailyLikes ?? '?'}/${fishCfg.maxLikesPerDay}）`)
     if (liked.failed.length) {
@@ -475,7 +504,7 @@ if (out.code === 0) {
   }
   // 2026-10-21：如果这是待审队列里"已批准"的那条，回完标成 replied ✓
   if (ATTACK && ATTACK.status === 'approved') {
-    try { setAttackStatus(ATTACK.seq, 'replied'); console.log(`  [待审] #${ATTACK.seq} 已回，标记 replied ✓`) } catch {}
+    try { setAttackStatus(ATTACK.seq, 'replied', attackDay); console.log(`  [待审] #${ATTACK.seq} 已回，标记 replied ✓`) } catch {}
   }
   // once-per-person：记一笔"回过谁"，下次判重用
   if (ONCE && parent && root) {
@@ -496,18 +525,6 @@ if (out.code === 0) {
       }
     } catch (e) { console.log(`  [once] 记账失败（不影响已发出的评论）：${String(e.message).slice(0, 80)}`) }
   }
-  // 记账（发出去才算数）
-  // 2026-10-20：多记 up / reply / ta / parent —— lib/free-gate.mjs 靠它分三本账 ✓
-  const rec = quota(['record', '--type', 'comment', '--target', bvid ? `BV:${bvid}` : `oid:${oid}`,
-    '--note', message.replace(/\s+/g, ' ').slice(0, 40),
-    ...(upMid ? ['--up', String(upMid)] : []),
-    ...(parent && !FISH_GATHER ? ['--reply'] : []),
-    ...(parent && TA ? ['--ta'] : []),
-    ...(parent && DYN_KIND ? ['--mine', DYN_KIND] : []),
-    ...(toMid ? ['--to-mid', String(toMid)] : []),
-    ...(parent ? ['--parent-id', String(parent)] : []),
-    ...(SHARE ? ['--share'] : AUTO ? ['--auto'] : [])])
-  console.log(`  [限额闸] ${rec.out}`)
   // 自主 / 分享型 → **自动报备**（把 AGENTS 里的"约定"落到代码里；后端由 config.notify 决定）
   if (AUTO || SHARE) {
     try {
@@ -519,7 +536,7 @@ if (out.code === 0) {
         : `[${SHARE ? '分享型·@主人' : '自主发言'}] 评论已发出 rpid=${rpid}\n目标：${bvid ? 'BV:' + bvid : 'oid:' + oid}${link}\n内容：${message.slice(0, 80)}`
       execFileSync(process.execPath,
         [path.join(path.dirname(fileURLToPath(import.meta.url)), 'notify.mjs'), msg, '--title', isTa ? '主动搭话报备' : (SHARE ? '分享评论报备' : '自主发言报备')],
-        { stdio: 'inherit' })
+        { stdio: 'inherit', env: biliWrite.childEnv })
     } catch (e) {
       console.log(`  [通知] 发出去了但报备失败：${String(e.message).slice(0, 120)}——请手动告诉使用者`)
     }

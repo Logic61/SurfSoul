@@ -20,6 +20,7 @@ import { assertOutboundIdentitySafe } from '../lib/outbound-guard.mjs'
 import { fileURLToPath } from 'node:url'
 import { config } from '../lib/config.mjs'
 import { gate, record } from '../lib/quota-gate.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 
 const argv = process.argv.slice(2)
 const opt = {}
@@ -47,7 +48,7 @@ const TO = String(opt.to ?? '').trim()
 
 const HOME = process.env.USERPROFILE || process.env.HOME || '.'
 const CRED = accountBili('credentials.json')
-const QUOTA = biliState('dm-quota.json')
+const QUOTA = biliWrite.state('dm-quota.json')
 const cred = JSON.parse(fs.readFileSync(CRED, 'utf8'))
 const cfg = config()
 const OWNER = String(cfg.owner?.mid ?? '').trim()
@@ -106,6 +107,7 @@ async function send(toMid, text) {
   body.set('msg[dev_id]', 'WEB-' + crypto.randomUUID().toUpperCase())
   body.set('msg[content]', JSON.stringify({ content: text }))
   body.set('csrf', String(cred.bili_jct))
+  biliWrite.assertCurrent()
   const r = await fetch('https://api.vc.bilibili.com/web_im/v1/web_im/send_msg', {
     method: 'POST',
     headers: { ...H, 'content-type': 'application/x-www-form-urlencoded' },
@@ -193,7 +195,7 @@ if (TO && TO !== OWNER) {
   try {
     execFileSync(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), 'notify.mjs'),
       `[回复私信] ${name || TO} 说：${parsed(last.content).slice(0, 60)}\n她回：${MSG.slice(0, 100)}`, '--title', '私信回复报备'],
-      { stdio: 'inherit' })
+      { stdio: 'inherit', env: biliWrite.childEnv })
   } catch (e) { console.log(`  [通知] 报备失败（不影响已发出的私信）：${String(e.message).slice(0, 100)}`) }
   process.exit(0)
 }

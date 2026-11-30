@@ -9,7 +9,8 @@
 // 共同规则：公开发给所有人（正文不许 @ 人）· 配图自动挑。
 //
 //   node bili.mjs daily --text "…" [--kind best|game|anime|gaming] [--bvid BV] [--image 路径] --dry|--go
-import { accountBili, biliState, biliStateDir } from '../lib/state-paths.mjs'
+import { accountBili } from '../lib/state-paths.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -34,7 +35,7 @@ import { writeJsonAtomic } from '../lib/atomic-json.mjs'
   const same = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase()
   if (!process.env.DAILY_BOOTSTRAPPED && fs.existsSync(rt) && !same(process.execPath, rt)) {
     const r = spawnSync(rt, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
-      stdio: 'inherit', env: { ...process.env, DAILY_BOOTSTRAPPED: '1' },
+      stdio: 'inherit', env: { ...biliWrite.childEnv, DAILY_BOOTSTRAPPED: '1' },
     })
     process.exit(r.status ?? 1)
   }
@@ -76,7 +77,7 @@ if (K.enabled === false) {
 const GAP_MIN = dynamicsGapMin(CFG)
 
 const HOME = process.env.USERPROFILE || process.env.HOME || '.'
-const STATE = biliState('daily-dynamic.json')
+const STATE = biliWrite.state('daily-dynamic.json')
 const MEMES = accountBili('memes')
 const TMP = accountBili('tmp')
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -359,7 +360,7 @@ if (!out) {
     : [path.join(HERE, 'dynamic.mjs'), 'post', '--text', TEXT]
   target.push('--go')
   try {
-    out = execFileSync(NODE, target, { encoding: 'utf8', timeout: 180_000 })
+    out = execFileSync(NODE, target, { encoding: 'utf8', timeout: 180_000, env: biliWrite.childEnv })
     process.stdout.write(out)
   } catch (e) {
     const text = String(e.stdout ?? '') + String(e.stderr ?? '')
@@ -393,7 +394,7 @@ if (dynId) {
 }
 
 try {
-  fs.appendFileSync(biliState('whale-log.jsonl'), JSON.stringify({
+  fs.appendFileSync(biliWrite.state('whale-log.jsonl'), JSON.stringify({
     at, kind: 'daily-dynamic', target: `BV:${bv}`,
     note: `${K.n}类（${K.label}）动态：${BODY.slice(0, 50)}`,
   }) + '\n')

@@ -6,6 +6,14 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { inspectComponent, writeInstalledMeta } from '../lib/updates.js';
 
+globalThis.fetch = async (input) => {
+  const url = new URL(input);
+  if (url.hostname === 'api.github.com' && url.pathname === '/repos/Mieksido/surfvoicelocal/commits/main') {
+    return Response.json({ sha: 'a'.repeat(40) });
+  }
+  throw new Error(`Unexpected network request in voice update fixture: ${url.pathname}`);
+};
+
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'surfcore-upd-voice-'));
 const dir = path.join(tmp, 'voice-local');
 fs.mkdirSync(dir, { recursive: true });

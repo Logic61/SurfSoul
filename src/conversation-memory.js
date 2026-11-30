@@ -2,6 +2,8 @@ import { evidenceOf } from './memory-evidence.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { cloudMemoryText, resolveMemoryCardPaths } from './memory-card.js';
+import { createMemorySourceAccess, hasRestrictedMemorySource } from './memory-source-policy.js';
 
 const legacyName = /叫他[「“]([^」”]+)[」”](?:或者|或)[「“]([^」”]+)[」”]/;
 const nameRequest = /^(?:以后|今后|从现在起|下次开始|往后)(?:你)?(?:就|都|可以)?(?:叫我|称呼我|喊我)[「“]?([\p{Script=Han}a-zA-Z0-9·]{1,12}?)[」”]?(?:就好|就行|吧)?[。！!]?$/u;
@@ -13,17 +15,29 @@ const openTopic = /^(?:下次|回头|稍后|待会儿?|明天)(?:我们)?(?:再|
 const closeTopic = /^(?:这(?:个话题|件事)|刚才的事)(?:已经|就)?(?:聊完了|结束了|解决了|先放下|不用再聊了)[。！!]?$/;
 const changeTopic = /^(?:换个话题|说点别的)(?:[，,。].*)?$/;
 
-export function createConversationMemory(dir) {
+function localRevision(file) {
+  const stat = fs.statSync(file, {bigint:true});
+  return `${stat.ino}:${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}`;
+}
+
+export function createConversationMemory(dir, { externalWriter = false, sourceAccess } = {}) {
   const file = path.join(dir, 'conversation-memory-v1.json');
+  const notesFile = path.join(dir, 'qq-group-notes.json');
+  const readAccess = sourceAccess ?? createMemorySourceAccess(resolveMemoryCardPaths(dir).json);
   let groupNotes;
+  let notesRevision;
   function notesFor(key) {
     if (!/^group:\d+$/.test(key)) return {};
-    if (!groupNotes) {
-      try { groupNotes = JSON.parse(fs.readFileSync(path.join(dir, 'qq-group-notes.json'), 'utf8')); }
-      catch (error) {
+    if (!groupNotes || externalWriter) {
+      let revision;
+      try {
+        if (externalWriter) revision = localRevision(notesFile);
+        if (!groupNotes || revision !== notesRevision) groupNotes = JSON.parse(fs.readFileSync(notesFile, 'utf8'));
+      } catch (error) {
         if (error.code !== 'ENOENT') console.warn('[记忆] 群内称呼与用词暂不可读');
         groupNotes = {};
       }
+      notesRevision = revision;
     }
     return groupNotes?.[key] || {};
   }
@@ -36,24 +50,49 @@ export function createConversationMemory(dir) {
       return forms.some(form => line.split(form).slice(1).some(tail => !tail || /^[了啊呀吧呢嘛哦哈笑，。！？、～~!?\s]/u.test(tail)));
     }).slice(0,3).map(({term,meaning}) => ({term,meaning}));
   }
+  function members(key,ids) {
+    const contacts = new Map();
+    if (!/^group:\d+$/.test(key)) return contacts;
+    const wanted = new Set([...ids].map(String).filter(id=>/^\d+$/.test(id)));
+    if (!wanted.size) return contacts;
+    const known = notesFor(key).members;
+    for (const id of wanted) if (known?.[id]) contacts.set(id,known[id]);
+    let events;
+    try { events=read().events; } catch { return contacts; }
+    const access = readAccess();
+    for (let i=events.length-1;i>=0 && wanted.size;i--) {
+      const event = events[i];
+      if (event.key !== key || event.type !== 'memberAddress' || !wanted.delete(event.speaker)) continue;
+      if (visibleText(event,access)) contacts.set(event.speaker,{...known?.[event.speaker],names:[event.value]});
+      else contacts.delete(event.speaker);
+    }
+    return contacts;
+  }
   function member(key,id) {
-    if (!/^group:\d+$/.test(key) || !/^\d+$/.test(String(id))) return undefined;
-    const known = notesFor(key).members?.[id];
-    let self;
-    try { self = read().events.findLast(e => e.key === key && e.type === 'memberAddress' && e.speaker === String(id)); }
-    catch { return known; }
-    return self ? {...known, names:[self.value]} : known;
+    return members(key,[id]).get(String(id));
+  }
+
+  function visibleText(event, access) {
+    return access.available && !hasRestrictedMemorySource(access.refs,event) ? cloudMemoryText(event,120) : '';
   }
   let cached;
+  let cachedRevision;
   function read() {
-    if (cached) return cached;
+    if (cached && !externalWriter) return cached;
     try {
+      let revision;
+      if (externalWriter) {
+        revision = localRevision(file);
+        if (cached && cachedRevision === revision) return cached;
+      }
       const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (saved.version !== 1 || !Array.isArray(saved.events)) throw Error('invalid conversation memory');
       cached = saved;
+      cachedRevision = revision;
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
       cached = { version: 1, events: [] };
+      cachedRevision = undefined;
     }
     return cached;
   }
@@ -94,28 +133,41 @@ export function createConversationMemory(dir) {
     const events = read().events.filter(e => e.key === key);
     const privateOwner = key === 'private:' + owner;
     const preferences = privateOwner ? events.filter(e => e.type !== 'topic' && e.speaker === String(owner)) : [];
-    const current = new Map(preferences.map(e => [e.type,e.value]));
-    const old = privateOwner && notes.map(line => legacyName.exec(line)).filter(Boolean).at(-1);
-    const address = current.get('address') || (old ? old[1] : '');
+    const access = readAccess();
+    // Fold the full history before checking visibility. A hidden update still
+    // supersedes the previous preference or working topic.
+    const latest = new Map(preferences.map(event => [event.type,event]));
+    const effective = [...latest.values()].filter(event => visibleText(event,access));
+    const explicitAddress = effective.find(event => event.type === 'address');
+    const addressBlocked = latest.has('address') && !explicitAddress;
+    const old = privateOwner && !addressBlocked && notes.map(line => legacyName.exec(line)).filter(Boolean).at(-1);
+    const address = explicitAddress?.value || (old ? old[1] : '');
     const lines = [];
-    if (address) lines.push('当前称呼：' + (current.has('address') ? address : old[1] + '或' + old[2]));
-    for (const [slot,value] of current) if (slot !== 'address' && (!slot.startsWith('activity:') || query.includes(slot.slice(9)) || /相处|偏好|主动/.test(query))) lines.push((slot.startsWith('activity:') ? '当前明确约定（仅此情境）：' : '当前表达偏好：') + value);
+    if (address) lines.push('当前称呼：' + (explicitAddress ? address : old[1] + '或' + old[2]));
+    for (const {type,value} of effective) if (type !== 'address' && (!type.startsWith('activity:') || query.includes(type.slice(9)) || /相处|偏好|主动/.test(query))) lines.push((type.startsWith('activity:') ? '当前明确约定（仅此情境）：' : '当前表达偏好：') + value);
     if (privateOwner && historyQuestion.test(query)) {
       if (old) lines.push('早期语感笔记记载的称呼：' + old[1] + '或' + old[2]);
-      for (const e of preferences.slice(-8)) lines.push(new Date(e.at).toLocaleDateString('zh-CN') + ' 主人原话 ' + JSON.stringify(e.text) + '（QQ 消息 ' + e.messageId + '）');
+      for (const event of preferences.slice(-8)) {
+        const text = visibleText(event,access);
+        if (text) lines.push(new Date(event.at).toLocaleDateString('zh-CN') + ' 主人原话 ' + JSON.stringify(text) + '（QQ 消息 ' + event.messageId + '）');
+      }
     }
     const topic = events.filter(e => e.type === 'topic').at(-1);
-    if (topic?.value && now-topic.at < 7*86400000) lines.push('本会话明确留待续聊：' + JSON.stringify(topic.value));
-    const effective = [...current.keys()].map(slot => preferences.filter(e => e.type === slot).at(-1));
-    if (topic?.value && now-topic.at < 7*86400000) effective.push(topic);
+    if (topic?.value && now-topic.at < 7*86400000 && visibleText(topic,access)) {
+      const text = cloudMemoryText({...topic,text:topic.value},120);
+      if (text) {
+        lines.push('本会话明确留待续聊：' + JSON.stringify(text));
+        effective.push(topic);
+      }
+    }
     const evidence = effective.map(e => evidenceOf(key,e.messageId,e.at,[e.messageId],e.type === 'topic' ? 'working-topic' : 'explicit'));
-    if (old && !current.has('address')) evidence.push(evidenceOf(key,'legacy-address',null,['style-notes.md'],'legacy-note'));
-    return { address, lines, evidence, notes: address ? notes.filter(line => !legacyName.test(line)) : notes };
+    if (old && !explicitAddress) evidence.push(evidenceOf(key,'legacy-address',null,['style-notes.md'],'legacy-note'));
+    return { address, lines, evidence, notes: address || addressBlocked ? notes.filter(line => !legacyName.test(line)) : notes };
   }
   function shareTopics(key) {
     const profile = notesFor(key).shareTopics;
     return profile?.note && Array.isArray(profile.prefer) && profile.prefer.length
       ? profile : null;
   }
-  return { observe, view, member, groupTerms, shareTopics };
+  return { observe, view, member, members, groupTerms, shareTopics };
 }

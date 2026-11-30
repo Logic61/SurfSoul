@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { startUsageDay, readUsageFacts, recordUsageFacts } from '../../../src/daily-usage-ledger.js';
 /**
  * SurfCore 插件侧的「今日 token 用量」采集器（2026-10-23 用户要求）。
  *
@@ -22,7 +24,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { usageOfEvent } from '../../../src/token-ledger.js';
+import { dshCompactionUsageFact, usageOfEvent } from '../../../src/token-ledger.js';
 import {
   addBuckets,
   normalizeUsage as normalizeBuckets,
@@ -52,7 +54,7 @@ import {
   localDayKey,
   localDayStart,
   normalizeLimits,
-  withReviewUsage,
+  withLegacyUsage,
   parseCnyText,
   parseTokenText,
   readAlert,
@@ -132,11 +134,12 @@ export function createTokenBudgetService({
   const stateFile = path.join(dir, BUDGET_FILES.state);
   const dailyFile = path.join(dir, BUDGET_FILES.daily);
   const budgetFile = path.join(dir, BUDGET_FILES.budget);
-  const slangFile = path.join(qqStateDir, 'slang-session.json');
+  const learnerFiles = ['slang-session.json','slang-research-session.json'].map(name => path.join(qqStateDir,name));
   const qqSessionsFile = path.join(qqStateDir, 'sessions.json');
 
   let limits = readBudget(dir, budgetFallbackFromQqConfig(getQqConfigSafe()));
   let state = loadState();
+  let canonicalDay = null;
   let bootstrapping = false;
   let bootstrapped = false;
   let bootstrapPromise = null;
@@ -144,7 +147,7 @@ export function createTokenBudgetService({
   let persistTimer = null;
   let lastLimitsRead = 0;
   let priceCache = { at: 0, table: null };
-  let learnerCache = { at: 0, id: null };
+  let learnerCache = { at: -Infinity, ids: new Set() };
   let qqIdsCache = { at: 0, ids: new Set() };
   const queue = [];
   const sessionCategory = new Map();
@@ -153,6 +156,7 @@ export function createTokenBudgetService({
   const lastSeq = new Map();
   const retryAxis = new Map();
   const samples = new Map();
+  const compactionBackfilled = new Set();
 
   // ── 配置 / 分类辅助 ────────────────────────────────────────────────────
   function getQqConfigSafe() {
@@ -169,11 +173,11 @@ export function createTokenBudgetService({
     return String(getQqConfigSafe()?.dsh?.model || DEFAULT_MODEL);
   }
 
-  function readLearnerId() {
-    if (now() - learnerCache.at < 10 * ONE_SECOND) return learnerCache.id;
-    const parsed = readJson(slangFile, null);
-    learnerCache = { at: now(), id: typeof parsed?.sessionId === 'string' ? parsed.sessionId : null };
-    return learnerCache.id;
+  function readLearnerIds() {
+    if (now() - learnerCache.at < 10 * ONE_SECOND) return learnerCache.ids;
+    const ids = learnerFiles.map(file => readJson(file,null)?.sessionId).filter(id => typeof id === 'string' && id);
+    learnerCache = { at: now(), ids: new Set(ids) };
+    return learnerCache.ids;
   }
 
   function readQqSessionIds() {
@@ -188,8 +192,7 @@ export function createTokenBudgetService({
   function classify(header = {}, summary = {}) {
     const id = String(header.id ?? summary.sessionId ?? '');
     if (!id) return null;
-    const learnerId = readLearnerId();
-    if (learnerId && id === learnerId) return 'other';
+    if (readLearnerIds().has(id)) return 'other';
     if (/^bili-whale(?:-|$)/.test(id)) return 'bili';
     const parent = header.parentSession ?? summary.parentSessionId;
     if (parent) {
@@ -226,6 +229,7 @@ export function createTokenBudgetService({
       sessions: {},
     };
     if (!isPlainObject(parsed)) return out;
+    out.version = parsed.version === 2 ? 2 : 1;
     if (typeof parsed.day === 'string') out.day = parsed.day;
     out.updatedAt = num(parsed.updatedAt);
     out.categories = normalizeCategories(parsed.categories);
@@ -237,9 +241,13 @@ export function createTokenBudgetService({
 
   function ensureDay(atMs = now()) {
     const day = localDayKey(atMs);
-    if (state.day === day) return false;
+    if (state.day === day) {
+      canonicalDay ??= startUsageDay(dir, day);
+      return false;
+    }
     // 字符串日期可直接比较；不允许把今天的账倒退成昨天。
     if (state.day && day < state.day) return false;
+    canonicalDay = startUsageDay(dir, day);
     state.day = day;
     state.categories = emptyCategories();
     for (const [id, entry] of Object.entries(state.sessions)) {
@@ -250,6 +258,7 @@ export function createTokenBudgetService({
     }
     samples.clear();
     retryAxis.clear();
+    compactionBackfilled.clear();
     schedulePersist(0);
     return true;
   }
@@ -267,6 +276,16 @@ export function createTokenBudgetService({
     state.categories[category] = bucket;
   }
 
+  function compactionFacts(id,events,category,day) {
+    const facts=[];
+    for (const event of events) {
+      if (event?.type!=='compaction/summary') continue;
+      const fact=dshCompactionUsageFact(id,event,category,priceTable());
+      if (fact && localDayKey(fact.at)===day) facts.push(fact);
+    }
+    return facts;
+  }
+
   // ── 启动回填 ────────────────────────────────────────────────────────────
   async function bootstrap() {
     if (bootstrapping) return bootstrapPromise;
@@ -274,6 +293,7 @@ export function createTokenBudgetService({
     bootstrapPromise = (async () => {
       const dayRolled = ensureDay(now());
       const dayStart = localDayStart(now());
+      const canonical = canonicalDay;
       const controller = ctx?.sessionController;
       if (!controller?.list) {
         // 冒烟测试 / 旧宿主：没有 list 就只靠之后的 session/event。
@@ -287,6 +307,21 @@ export function createTokenBudgetService({
       } catch (error) {
         log(`[token-budget] 启动回填失败（session/list）：${String(error?.message ?? error).slice(0, 160)}`);
         return; // 下次 status 再试
+      }
+
+      // The host's assistant projection has no compaction bucket. Read it once
+      // per active SurfCore session even when ordinary usage needs no backfill.
+      async function backfillCompactions(item,id,category) {
+        if (compactionBackfilled.has(id) || num(item.updatedAt)<dayStart) return;
+        try {
+          const inspected=await controller.inspect(id);
+          if (!Array.isArray(inspected?.events)) return;
+          const facts=compactionFacts(id,inspected.events,category,state.day);
+          if (facts.length) recordUsageFacts(dir,state.day,facts);
+          compactionBackfilled.add(id);
+        } catch (error) {
+          log('[token-budget] 摘要压缩用量回填暂不可用',error?.code ?? error?.name);
+        }
       }
 
       // 第一遍：记住元数据 + 能直接判断的分类（B站 / 黑话 / qq-chat）。
@@ -362,9 +397,15 @@ export function createTokenBudgetService({
           lastSeq.set(id, Number(entry.lastSeq));
         }
 
+        const projectedThrough = item?.projections?.asOfSeq;
+        if (canonical && !dayRolled && state.version === 2 && Number.isSafeInteger(projectedThrough) && entry.lastSeq >= projectedThrough) {
+          await backfillCompactions(item,id,category);
+          continue;
+        }
+
         // 同一天热重载：只补上次落盘 seen 之后的增量，避免把已经算过的今天重复算一遍。
         // 跨天（或首次运行）不能用累计差——那样会把昨天的历史算进今天，必须回填事件日志。
-        if (!dayRolled && hadState && state.day === localDayKey(now())) {
+        if (!canonical && !dayRolled && hadState && state.day === localDayKey(now())) {
           if (totalTokensOf(entry.seen) <= totalTokensOf(cumulative)) {
             const delta = subBuckets(cumulative, entry.seen);
             if (totalTokensOf(delta) > 0) {
@@ -373,12 +414,11 @@ export function createTokenBudgetService({
               entry.dayTokens = Math.round(clamp0(entry.dayTokens + totalTokensOf(delta)));
               entry.dayCost = clamp0(entry.dayCost + p.budgetCost);
             }
-            entry.seen = { ...cumulative };
-            continue;
           }
-          // seen 比投影累计还大：说明上次落盘之后事件还没被投影反映（或会话被重置）。
-          // 这时**不能**去 inspect 回填今天，否则会把同一段用量再算一遍；以投影为新的 seen 继续。
+          // Use the projection as the next ordinary-usage baseline, including
+          // after a reset. Compaction backfills only its separate receipts.
           entry.seen = { ...cumulative };
+          await backfillCompactions(item,id,category);
           continue;
         }
 
@@ -387,6 +427,7 @@ export function createTokenBudgetService({
           entry.seen = { ...cumulative };
           entry.dayTokens = 0;
           entry.dayCost = 0;
+          await backfillCompactions(item,id,category);
           continue;
         }
 
@@ -399,14 +440,19 @@ export function createTokenBudgetService({
             { id, agentPreset: meta.agentPreset ?? values.agentPreset, parentSession: meta.parentSession ?? item?.parentSessionId },
             { sessionId: id, title: values.title, parentSessionId: item?.parentSessionId },
           ) ?? category;
+          const checkedCompaction=!compactionBackfilled.has(id) && Array.isArray(inspected?.events);
+          const facts = checkedCompaction ? compactionFacts(id,events,finalCategory,state.day) : [];
           const summed = sumUsageEvents(events, {
+            onSample: canonical ? ({ axes, ...sample }) => facts.push({ ...sample, category: finalCategory, source: 'host', id: ['dsh', id, ...axes] }) : undefined,
             dayStart,
             fallbackModel: entry.model ?? model,
             fallbackProvider: entry.provider,
             priceTable,
             defaultModel,
           });
-          addUsage(finalCategory, summed.tokens, summed.cost);
+          if (facts.length) recordUsageFacts(dir, state.day, facts);
+          if (checkedCompaction) compactionBackfilled.add(id);
+          if (!canonical) addUsage(finalCategory, summed.tokens, summed.cost);
           entry.category = finalCategory;
           entry.createdAt = num(meta.createdAt, entry.createdAt);
           entry.preset = meta.agentPreset ?? entry.preset;
@@ -462,6 +508,11 @@ export function createTokenBudgetService({
     }
     const id = String(session.id ?? '');
     if (!id) return false;
+    if (event.type === 'compaction/summary') {
+      const category=sessionCategory.get(id) ?? classify(session.header ?? {},sessionMeta.get(id) ?? {});
+      const fact=category && dshCompactionUsageFact(id,event,category,priceTable());
+      return Boolean(fact && recordUsageFacts(dir,localDayKey(fact.at),[fact]));
+    }
     const at = Number(event.time) || now();
     const eventDay = localDayKey(at);
     if (state.day && eventDay < state.day) return false; // 昨天的迟到事件不计进今天
@@ -518,31 +569,35 @@ export function createTokenBudgetService({
     const p = priceUsage(buckets, { model, provider, at, table: priceTable() });
     const tokens = totalTokensOf(buckets);
 
-    // 同一 (turn,step,retry) 后到覆盖先到：先扣掉上一笔，再记这笔。
-    const sessionSamples = samples.get(id) ?? new Map();
-    const previous = sessionSamples.get(key);
-    if (previous) {
-      addUsage(previous.category ?? category, -previous.tokens, -previous.cost);
-      const entry = ensureSessionState(id);
-      entry.dayTokens = Math.round(clamp0(entry.dayTokens - previous.tokens));
-      entry.dayCost = clamp0(entry.dayCost - previous.cost);
-      // 累计投影里这一笔的最终值 = 上一笔 + (新 - 旧)；这样热重载时 seen 不会落后，
-      // 也不会把流式 attempt 和最终 message 各算一遍。
-      entry.seen = normalizeBuckets(addBuckets(entry.seen, subBuckets(buckets, previous.buckets)));
-    } else {
-      const entry = ensureSessionState(id);
-      entry.seen = normalizeBuckets(addBuckets(entry.seen, buckets));
+    recordUsageFacts(dir, eventDay, [{ id: ['dsh', id, turn, step, retry], source: 'host', seq: Number.isSafeInteger(seq) ? seq : -1, at, category, tokens, cost: p.budgetCost }]);
+    if (!canonicalDay) {
+      // 同一 (turn,step,retry) 后到覆盖先到：先扣掉上一笔，再记这笔。
+      const sessionSamples = samples.get(id) ?? new Map();
+      const previous = sessionSamples.get(key);
+      if (previous) {
+        addUsage(previous.category ?? category, -previous.tokens, -previous.cost);
+        const entry = ensureSessionState(id);
+        entry.dayTokens = Math.round(clamp0(entry.dayTokens - previous.tokens));
+        entry.dayCost = clamp0(entry.dayCost - previous.cost);
+        // 累计投影里这一笔的最终值 = 上一笔 + (新 - 旧)；这样热重载时 seen 不会落后，
+        // 也不会把流式 attempt 和最终 message 各算一遍。
+        entry.seen = normalizeBuckets(addBuckets(entry.seen, subBuckets(buckets, previous.buckets)));
+      } else {
+        const entry = ensureSessionState(id);
+        entry.seen = normalizeBuckets(addBuckets(entry.seen, buckets));
+      }
+      sessionSamples.set(key, { tokens, cost: p.budgetCost, buckets, category });
+      samples.set(id, sessionSamples);
+      addUsage(category, tokens, p.budgetCost);
+      const current = ensureSessionState(id);
+      current.dayTokens = Math.round(clamp0(current.dayTokens + tokens));
+      current.dayCost = clamp0(current.dayCost + p.budgetCost);
     }
-    sessionSamples.set(key, { tokens, cost: p.budgetCost, buckets, category });
-    samples.set(id, sessionSamples);
-    addUsage(category, tokens, p.budgetCost);
     const entry = ensureSessionState(id);
     entry.category = category;
     entry.lastSeenAt = at;
     if (!entry.createdAt) entry.createdAt = num(header.createdAt);
     if (!entry.preset && header.agentPreset) entry.preset = String(header.agentPreset);
-    entry.dayTokens = Math.round(clamp0(entry.dayTokens + tokens));
-    entry.dayCost = clamp0(entry.dayCost + p.budgetCost);
     if (Number.isFinite(seq)) entry.lastSeq = Math.max(entry.lastSeq, seq);
     entry.model = model;
     schedulePersist();
@@ -557,9 +612,7 @@ export function createTokenBudgetService({
         category: entry.category,
         createdAt: entry.createdAt,
         lastSeenAt: entry.lastSeenAt,
-        seen: entry.seen,
-        dayTokens: entry.dayTokens,
-        dayCost: entry.dayCost,
+        ...(!canonicalDay && { seen: entry.seen, dayTokens: entry.dayTokens, dayCost: entry.dayCost }),
         lastSeq: entry.lastSeq,
         model: entry.model,
         provider: entry.provider,
@@ -568,10 +621,10 @@ export function createTokenBudgetService({
       };
     }
     return {
-      version: 1,
+      version: canonicalDay ? 2 : 1,
       day: state.day,
       updatedAt: now(),
-      categories: state.categories,
+      ...(!canonicalDay && { categories: state.categories }),
       sessions,
     };
   }
@@ -594,7 +647,7 @@ export function createTokenBudgetService({
     try {
       const sessions = {};
       for (const [id, entry] of Object.entries(state.sessions)) sessions[id] = entry.category;
-      writeDailyUsage(dir, state.categories, { day: state.day, at: now(), source: 'surfcore-plugin', sessions });
+      if (!canonicalDay && state.day) writeDailyUsage(dir, state.categories, { day: state.day, at: now(), source: 'surfcore-plugin', sessions });
     } catch (error) {
       log(`[token-budget] 写当日用量失败：${String(error?.message ?? error).slice(0, 160)}`);
     }
@@ -618,12 +671,12 @@ export function createTokenBudgetService({
     return limits;
   }
 
-  function usageSnapshot() {
-    return withReviewUsage(dir, state.categories, state.day);
+  function usageSnapshot(facts = readUsageFacts(dir, state.day)) {
+    if (facts) return { qq: facts.qq, bili: facts.bili, other: facts.other, total: facts.total };
+    return withLegacyUsage(dir, state.categories, state.day);
   }
 
-  function blockedByScope() {
-    const usage = usageSnapshot();
+  function blockedByScope(usage) {
     const out = {};
     for (const scope of SCOPES) {
       out[scope] = evaluateBudget(usage, limits, { scopes: [scope, 'total'] }).blocked;
@@ -633,7 +686,8 @@ export function createTokenBudgetService({
 
   function buildStatus({ takeAlertFlag = false } = {}) {
     refreshLimits();
-    const usage = usageSnapshot();
+    const facts = readUsageFacts(dir, state.day);
+    const usage = usageSnapshot(facts);
     const ratios = allRatios(usage, limits);
     const alertResult = takeAlertFlag
       ? takeAlert(dir, usage, limits, now())
@@ -647,11 +701,11 @@ export function createTokenBudgetService({
       limits,
       usage,
       ratios,
-      blocked: blockedByScope(),
+      blocked: blockedByScope(usage),
       alert: alertResult.alert,
       alertedToday: alertResult.existing,
       alertRatio: 0.8,
-      source: 'session-events',
+      source: facts?.source ?? 'session-events',
       updatedAt: state.updatedAt,
       sessions: Object.fromEntries(Object.entries(state.sessions).map(([id, entry]) => [id, entry.category])),
       priceTable: (() => {
@@ -699,7 +753,7 @@ export function createTokenBudgetService({
    * 这些回合没有 session/event 可采，如果不补记，额度看板会漏掉桌宠的消耗。
    * 分类默认 other；事件时间归属当天，价格按当前价目表折算。
    */
-  function recordExternalUsage({ category = 'other', sessionId = 'pet-chat', model = '', usage = null, at = now(), label = '' } = {}) {
+  function recordExternalUsage({ receiptId = randomUUID(), category = 'other', sessionId = 'pet-chat', model = '', usage = null, at = now(), label = '' } = {}) {
     const cat = CATEGORY_KEYS.includes(category) ? category : 'other';
     const when = Number(at) || now();
     ensureDay(when);
@@ -709,14 +763,22 @@ export function createTokenBudgetService({
     const resolvedModel = String(model || defaultModel());
     const p = priceUsage(buckets, { model: resolvedModel, at: when, table: priceTable() });
     const tokens = totalTokensOf(buckets);
-    addUsage(cat, tokens, p.budgetCost);
+    const day = localDayKey(when);
+    if (startUsageDay(dir, day)) {
+      const appended = recordUsageFacts(dir, day, [{ id: ['external', id, receiptId], source: 'external', category: cat, at: when, seq: 0, tokens, cost: p.budgetCost }]);
+      if (!appended) return false;
+    }
+    if (day !== state.day) return true;
     const entry = ensureSessionState(id);
     entry.category = cat;
     entry.lastSeenAt = when;
     if (!entry.createdAt) entry.createdAt = when;
-    entry.dayTokens = Math.round(clamp0(entry.dayTokens + tokens));
-    entry.dayCost = clamp0(entry.dayCost + p.budgetCost);
-    entry.seen = normalizeBuckets(addBuckets(entry.seen, buckets));
+    if (!canonicalDay) {
+      addUsage(cat, tokens, p.budgetCost);
+      entry.dayTokens = Math.round(clamp0(entry.dayTokens + tokens));
+      entry.dayCost = clamp0(entry.dayCost + p.budgetCost);
+      entry.seen = normalizeBuckets(addBuckets(entry.seen, buckets));
+    }
     entry.model = resolvedModel;
     if (label) entry.title = String(label);
     schedulePersist();
@@ -780,7 +842,7 @@ export function createTokenBudgetService({
     dispose,
     // 给测试/诊断用（不修改状态）
     _peek: () => ({
-      state: JSON.parse(JSON.stringify({ day: state.day, categories: state.categories, sessions: state.sessions })),
+      state: JSON.parse(JSON.stringify({ day: state.day, categories: state.day ? normalizeCategories(usageSnapshot()) : emptyCategories(), sessions: state.sessions })),
       limits,
       bootstrapped,
       lastBootstrapAt,

@@ -17,6 +17,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import {
   AUDIT_LOG, BILI_AI_DIR, BILI_ALIGNMENT_FILE, BILI_CONFIG, BILI_CRED,
   QQ_ALIGNMENT_BRIEF, QQ_CONFIG, QQ_STATE_DIR, ensureDirs,
@@ -30,6 +31,7 @@ import {
   addCandidate, listLinks, writeAlignmentBriefs,
 } from './align.js';
 import { activeMemoryPaths, activePlatformStateDir } from '../../../src/character-persona.js';
+import { qqMemoryWithdrawalSnapshot, qqWithdrawalSource } from '../../../src/qq-memory-withdrawals.js';
 import { backupFile, readAll, readJson, writeJsonAtomic, writeTextAtomic } from './store.js';
 
 const FEED_FILE = path.join(QQ_STATE_DIR, 'qq-public-feed.jsonl');
@@ -38,6 +40,7 @@ const syncStateFile = () => path.join(activeMemoryPaths().dir, 'sync-state.json'
 const biliBriefFile = () => path.join(activePlatformStateDir(QQ_STATE_DIR), 'bili-memory-brief.md');
 const biliDocFile = () => path.join(activePlatformStateDir(QQ_STATE_DIR), 'bili-memory.md');
 const qqForBiliFile = () => activeMemoryPaths().qqForBili;
+const contentDigest = text => createHash('sha256').update(text).digest('hex');
 
 const TOPIC_RULES = [
   { label: 'AI/DSH', re: /AI|DeepSeek|DSH|大模型|模型|插件|提示词|agent|智能体/i },
@@ -57,7 +60,7 @@ function todayStamp() {
   return new Date().toLocaleString('sv-SE');
 }
 
-function readFeedLines({ lookbackDays = 7, maxMessages = 300 } = {}) {
+function readFeedLines({ lookbackDays = 7, maxMessages = 300, withdrawals = qqMemoryWithdrawalSnapshot(activeMemoryPaths().dir) } = {}) {
   let raw = '';
   try {
     const stat = fs.statSync(FEED_FILE);
@@ -75,6 +78,7 @@ function readFeedLines({ lookbackDays = 7, maxMessages = 300 } = {}) {
     }
   } catch { return []; }
   const cutoff = Date.now() - Math.max(1, Math.min(90, Number(lookbackDays) || 7)) * 86_400_000;
+  const affectedGroups = new Set([...withdrawals.refs].filter(ref=>ref.startsWith('qq:group:')).map(ref=>ref.split(':')[2]));
   const out = [];
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
@@ -82,9 +86,12 @@ function readFeedLines({ lookbackDays = 7, maxMessages = 300 } = {}) {
     try { item = JSON.parse(line); } catch { continue; }
     const at = Date.parse(String(item?.at ?? ''));
     if (!Number.isFinite(at) || at < cutoff) continue;
+    const groupId = String(item.groupId ?? '');
+    const source = qqWithdrawalSource(`group:${groupId}`,item.messageId);
+    if (source ? withdrawals.refs.has(source) : affectedGroups.has(groupId)) continue;
     out.push({
       at,
-      groupId: String(item?.groupId ?? ''),
+      groupId,
       senderId: String(item?.senderId ?? ''),
       senderName: normalizeText(item?.senderName ?? '').slice(0, 40),
       isOwner: item?.isOwner === true,
@@ -106,7 +113,7 @@ function cleanMessage(text) {
   return sanitizeText(stripInstructionLines(text), { dropUnsafeLines: true, keepNumbers: false, maxChars: 220 });
 }
 
-function topicLabels(text) {
+export function topicLabels(text) {
   return TOPIC_RULES.filter((rule) => rule.re.test(text)).map((rule) => rule.label);
 }
 
@@ -115,14 +122,14 @@ function quoteOf(text, max = 72) {
   return cleaned.length > max ? `${cleaned.slice(0, max)}…` : cleaned;
 }
 
-export function collectQqMemory({ unified, qqConfig } = {}) {
+export function collectQqMemory({ unified, qqConfig, withdrawals = qqMemoryWithdrawalSnapshot(activeMemoryPaths().dir) } = {}) {
   const all = unified ?? readAll().unified;
   const qq = qqConfig ?? readAll().qq;
   const cfg = all.memory?.qqToBili ?? {};
   const privacy = all.memory?.privacy ?? {};
   const allowedGroups = (Array.isArray(cfg.includeGroups) && cfg.includeGroups.length ? cfg.includeGroups : qq.allow?.groups ?? []).map(String);
   const ownerId = String(qq.ownerQQ ?? '');
-  const items = readFeedLines({ lookbackDays: cfg.lookbackDays, maxMessages: cfg.maxMessages });
+  const items = readFeedLines({ lookbackDays: cfg.lookbackDays, maxMessages: cfg.maxMessages, withdrawals });
   const groups = groupAliases(items);
   const stats = {
     scanned: items.length,
@@ -171,7 +178,7 @@ export function collectQqMemory({ unified, qqConfig } = {}) {
       topics: topicLabels(result.text),
     });
   }
-  return { cfg, privacy, allowedGroups, stats, kept, groups };
+  return { cfg, privacy, allowedGroups, stats, kept, groups, withdrawalRevision:withdrawals.revision };
 }
 
 /**
@@ -370,7 +377,8 @@ export function syncQqToBili({ force = false } = {}) {
       return privacyBlockedResult(error);
     }
     const stats = { ...collected.stats, chars: doc.length, ok: true, empty: true };
-    writeSyncState({ lastQqToBili: { at: new Date().toISOString(), ...stats } });
+    writeSyncState({ lastQqToBili: { at: new Date().toISOString(), ...stats },
+      qqFeedExport:{withdrawalRevision:collected.withdrawalRevision,digest:contentDigest(doc.trim())} });
     appendAudit({ direction: 'qq->bili', ok: true, ...stats });
     return { ok: true, stats, path: qqForBiliFile() };
   }
@@ -384,7 +392,8 @@ export function syncQqToBili({ force = false } = {}) {
     return privacyBlockedResult(error);
   }
   const stats = { ...collected.stats, chars: doc.length, ok: true };
-  writeSyncState({ lastQqToBili: { at: new Date().toISOString(), ...stats } });
+  writeSyncState({ lastQqToBili: { at: new Date().toISOString(), ...stats },
+    qqFeedExport:{withdrawalRevision:collected.withdrawalRevision,digest:contentDigest(doc.trim())} });
   appendAudit({ direction: 'qq->bili', ok: true, ...stats });
   // 顺手扫描身份对齐候选（只从公开群消息里找“我B站是…”）
   let candidates = 0;
@@ -397,7 +406,20 @@ export function syncQqToBili({ force = false } = {}) {
 /** 读取 QQ → B站 记忆文件（给 UI 预览/给 B站调度器注入）。 */
 export function readQqForBili({ maxChars = 6000 } = {}) {
   try {
-    const text = fs.readFileSync(qqForBiliFile(), 'utf8').trim();
+    const memory = activeMemoryPaths();
+    const withdrawals = qqMemoryWithdrawalSnapshot(memory.dir);
+    let text = fs.readFileSync(memory.qqForBili, 'utf8').trim();
+    if (withdrawals.refs.size) {
+      const receipt = readSyncState().qqFeedExport;
+      if (receipt?.withdrawalRevision !== withdrawals.revision || receipt.digest !== contentDigest(text)) {
+        const {unified,qq} = readAll();
+        const collected = collectQqMemory({unified,qqConfig:qq,withdrawals});
+        text = buildQqForBiliDoc(collected,{qqConfig:qq}).trim();
+      }
+    }
+    if (activeMemoryPaths().dir !== memory.dir || qqMemoryWithdrawalSnapshot(memory.dir).revision !== withdrawals.revision) {
+      return {ok:true,blocked:false,text:'',chars:0};
+    }
     const scan = scanText(text);
     const blocked = scan.hits.some((hit) => hit.severe);
     if (blocked) {

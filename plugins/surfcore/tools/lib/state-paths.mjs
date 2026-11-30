@@ -25,7 +25,7 @@ function readJson(file, fallback = null) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return fallback }
 }
 
-export function currentCharacter() {
+export function currentCharacter({ fresh = false } = {}) {
   let key = 'missing'
   try {
     const stat = fs.statSync(CURRENT_FILE)
@@ -35,7 +35,7 @@ export function currentCharacter() {
     cachedKey = key
     return null
   }
-  if (cachedKey === key) return cached
+  if (!fresh && cachedKey === key) return cached
   const raw = readJson(CURRENT_FILE, null)
   if (!raw || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(String(raw.id ?? ''))) {
     cached = null

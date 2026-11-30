@@ -9,12 +9,12 @@
 // 数据：~/.dsh/surfcore/bili/attacks.json
 //   { "2026-10-21": { "seq": 2, "items": [ { seq, at, who, mid, oid, type, root, parent, bvid, text, suggest, status } ] } }
 //   status: pending | approved | rejected | replied
-import { biliState } from './state-paths.mjs'
+import { biliWrite } from './write-role.mjs'
 import fs from 'node:fs'
 // 2026-10-30（P1-9）：读-改-写改成「跨进程锁 + 原子写」，并发 add/setStatus 不再互相覆盖。
 import { writeJsonAtomic, updateJson } from './atomic-json.mjs'
 
-export const FILE = biliState('attacks.json')
+export const FILE = biliWrite.state('attacks.json')
 export const today = () => new Date().toLocaleDateString('sv-SE')
 
 export function loadAll() {
@@ -41,12 +41,27 @@ export function saveAll(all) {
   } catch {}
 }
 
-/** 记一条待审（自动分配今天的序号），返回 { seq, item } */
+function findComment(items, { oid, parent, type }) {
+  const matches = items.filter(item => String(item.oid) === String(oid) && String(item.parent) === String(parent))
+  if (type === undefined) return matches[0]
+  return matches.find(item => item.typeExplicit === true && String(item.type) === String(type)) ??
+    matches.find(item => item.typeExplicit !== true)
+}
+
+/** 同一天、同一评论区及同一来信复用原记录和审批。 */
 export function add(item) {
   const d = today()
+  const typeExplicit = item.typeExplicit ?? (item.type !== undefined)
+  const target = { oid: item.oid, parent: item.parent, type: typeExplicit ? item.type : undefined }
   let out = null
   updateJson(FILE, (all) => {
+    biliWrite.assertCurrent()
     const day = dayOf(all, d)
+    const previous = findComment(day.items, target)
+    if (previous) {
+      out = { seq: previous.seq, item: previous, added: false }
+      return all
+    }
     day.seq = Number(day.seq ?? 0) + 1
     const rec = {
       seq: day.seq,
@@ -56,6 +71,7 @@ export function add(item) {
       mid: String(item.mid ?? ''),
       oid: String(item.oid ?? ''),
       type: String(item.type ?? '1'),
+      ...(typeExplicit ? { typeExplicit: true } : {}),
       root: String(item.root ?? ''),
       parent: String(item.parent ?? ''),
       bvid: String(item.bvid ?? ''),
@@ -63,7 +79,7 @@ export function add(item) {
       suggest: String(item.suggest ?? '').slice(0, 300),
     }
     day.items.push(rec)
-    out = { seq: rec.seq, item: rec }
+    out = { seq: rec.seq, item: rec, added: true }
     return trimDays(all)
   }, { fallback: {} })
   return out
@@ -97,8 +113,8 @@ export function setStatus(seq, status, date = today()) {
 }
 
 /** 这条评论是不是在待审里（回复前要拦） */
-export function findByParent(oid, parent, date = today()) {
-  return listByDate(date).find((x) => String(x.oid) === String(oid) && String(x.parent) === String(parent)) ?? null
+export function findByParent(oid, parent, date = today(), type) {
+  return findComment(listByDate(date), { oid, parent, type }) ?? null
 }
 
 /** 找同一对象（同一 oid/parent）最近的状态 */

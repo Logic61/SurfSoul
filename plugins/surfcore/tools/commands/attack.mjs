@@ -1,7 +1,7 @@
 // 待审队列：疑似攻击 / 阴阳怪气的评论（2026-10-21 管理员定）
 //
 //   node bili.mjs attack add --oid <aid|comment_id> --root <rpid> --parent <rpid> --who "昵称" \
-//        --text "对方原话" [--mid <uid>] [--type 1|11] [--bvid BV] [--suggest "我想回的话"]
+//        --text "对方原话" [--mid <uid>] [--type 1|11|17] [--bvid BV] [--suggest "我想回的话"]
 //   node bili.mjs attack list [--date 2026-10-21] [--status pending]
 //   node bili.mjs attack show <序号>
 //   node bili.mjs attack approve <序号>     ← 管理员批准之后才允许回
@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { add, listByDate, findBySeq, setStatus, pendingCount, today } from '../lib/attacks.mjs'
+import { biliWrite } from '../lib/write-role.mjs'
 
 const argv = process.argv.slice(2)
 const cmd = argv[0]
@@ -34,21 +35,27 @@ if (cmd === 'add') {
   const oid = String(opt.oid ?? '')
   const parent = String(opt.parent ?? '')
   const text = String(opt.text ?? '')
-  if (!oid || !parent || !text) {
-    console.error('用法: attack add --oid <aid|comment_id> --root <rpid> --parent <rpid> --who "昵称" --text "对方原话" [--mid] [--type 1|11] [--bvid BV] [--suggest "…"]')
+  const type = opt.type ?? '1'
+  if (!oid || !parent || !text || !['1', '11', '17'].includes(type)) {
+    console.error('用法: attack add --oid <aid|comment_id> --root <rpid> --parent <rpid> --who "昵称" --text "对方原话" [--mid] [--type 1|11|17] [--bvid BV] [--suggest "…"]')
     process.exit(2)
   }
-  const { seq, item } = add({
-    who: opt.who, mid: opt.mid, oid, type: opt.type ?? '1',
+  const { seq, item, added } = add({
+    who: opt.who, mid: opt.mid, oid, type, typeExplicit: opt.type !== undefined,
     root: opt.root, parent, bvid: opt.bvid, text, suggest: opt.suggest,
   })
+  if (!added) {
+    console.log(`#${seq} 已在待审记录（${STATUS_CN[item.status] ?? item.status}），保留原决定。`)
+    process.exit(0)
+  }
   console.log(`✓ 记下了 #${seq}（今天第 ${pendingCount()} 条待审）`)
   console.log(`  ${item.who || '?'}：${item.text.slice(0, 80)}`)
   console.log('  → **先别回**，等管理员晚上审；批准了再用 `attack show ' + seq + '` 拿坐标回复 ✓')
   // 立刻私信报备给管理员（带序号，方便晚上集中审）
   try {
     const msg = `【待审 #${seq}】${item.who || '有人'} 阴阳/攻击 wo：\n${item.text.slice(0, 120)}\n位置：${item.bvid ? 'BV:' + item.bvid : 'oid:' + item.oid}\n（晚上回来说"批 #${seq}"或"拒 #${seq}"）`
-    execFileSync(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), 'notify.mjs'), msg, '--title', `待审 #${seq}`], { stdio: 'inherit' })
+    execFileSync(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), 'notify.mjs'), msg, '--title', `待审 #${seq}`],
+      { stdio: 'inherit', env: biliWrite.childEnv })
   } catch (e) {
     console.log(`  [通知] 报备失败（不影响记录）：${String(e.message).slice(0, 100)}`)
   }
@@ -91,6 +98,7 @@ if (cmd === 'show') {
 if (cmd === 'approve' || cmd === 'reject') {
   const seq = Number(pos[0])
   if (!Number.isFinite(seq)) { console.error(`用法: attack ${cmd} <序号>`); process.exit(2) }
+  biliWrite.assertCurrent()
   const it = setStatus(seq, cmd === 'approve' ? 'approved' : 'rejected')
   if (!it) { console.error(`✗ 今天没有 #${seq}`); process.exit(1) }
   console.log(`✓ #${seq} 已标记为「${STATUS_CN[it.status]}」`)

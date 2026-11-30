@@ -1,0 +1,75 @@
+diff --git a/lib/shared-memory.js b/lib/shared-memory.js
+index cbdea56..d78aa72 100644
+--- a/lib/shared-memory.js
++++ b/lib/shared-memory.js
+@@ -1,11 +1,27 @@
++import fs from 'node:fs'
++import { createRequire } from 'node:module'
+ import path from 'node:path'
+ import { pathToFileURL } from 'node:url'
+ import { DSH_HOME } from '../tools/lib/paths.mjs'
+ import { config } from '../tools/lib/config.mjs'
+ import { assertWriteScope, captureWriteScope, currentRoleKey, keyForIdentity } from '../tools/lib/role-scope.mjs'
+ 
+-export function sharedApi(home = DSH_HOME) {
+-  return import(pathToFileURL(path.join(home,'plugins','surfcore','lib','whale-memory.js')).href)
++export async function sharedApi(home = DSH_HOME) {
++  const root = path.join(home,'plugins','surfcore')
++  const manifest = path.join(root,'package.json')
++  let metadata
++  try { metadata = JSON.parse(fs.readFileSync(manifest,'utf8')) }
++  catch (error) { if (error.code !== 'ENOENT') throw error }
++  if (metadata !== undefined && metadata?.name !== 'surfcore') throw Error('Unexpected SurfCore package')
++  if (!Object.hasOwn(metadata?.exports ?? {},'./whale-memory')) {
++    return import(pathToFileURL(path.join(root,'lib','whale-memory.js')).href)
++  }
++  const target = fs.realpathSync(createRequire(manifest).resolve('surfcore/whale-memory'))
++  const relative = path.relative(fs.realpathSync(root),target)
++  if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..'+path.sep)) {
++    throw Error('Shared memory export left the selected SurfCore package')
++  }
++  return import(pathToFileURL(target).href)
+ }
+ 
+ export async function sharedMemoryStatus(home, binding) {
+diff --git a/tests/shared-memory.test.mjs b/tests/shared-memory.test.mjs
+index 52e2616..3ea37c7 100644
+--- a/tests/shared-memory.test.mjs
++++ b/tests/shared-memory.test.mjs
+@@ -6,6 +6,36 @@ import test from 'node:test'
+ import { execFileSync } from 'node:child_process'
+ import { fileURLToPath, pathToFileURL } from 'node:url'
+ import { createSessionDelivery } from '../lib/session-delivery.js'
++import { sharedApi } from '../lib/shared-memory.js'
++
++test('shared memory respects the selected package export and retains the legacy source entry', async t => {
++  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'whale-package-layout-'))
++  t.after(()=>{
++    const target=fs.realpathSync(dir)
++    assert.equal(path.dirname(target),fs.realpathSync(os.tmpdir()))
++    assert.match(path.basename(target),/^whale-package-layout-/u)
++    fs.rmSync(target,{recursive:true,force:true})
++  })
++  function makePackage(layout, exported) {
++    const home=path.join(dir,layout)
++    const root=path.join(home,'plugins','surfcore')
++    fs.mkdirSync(path.join(root,'lib'),{recursive:true})
++    fs.writeFileSync(path.join(root,'lib','whale-memory.js'),'export const layout = "legacy"')
++    fs.writeFileSync(path.join(root,'package.json'),JSON.stringify({ name:'surfcore',type:'module',
++      ...(exported ? {exports:{'./whale-memory':exported}} : {}),
++    }))
++    return {home,root}
++  }
++  const legacy=makePackage('legacy')
++  assert.equal((await sharedApi(legacy.home)).layout,'legacy')
++  const packed=makePackage('packed','./plugins/surfcore/lib/whale-memory.js')
++  const file=path.join(packed.root,'plugins','surfcore','lib','whale-memory.js')
++  fs.mkdirSync(path.dirname(file),{recursive:true})
++  fs.writeFileSync(file,'export const layout = "packed"')
++  assert.equal((await sharedApi(packed.home)).layout,'packed')
++  const broken=makePackage('broken','./missing.js')
++  await assert.rejects(sharedApi(broken.home),{code:'MODULE_NOT_FOUND'})
++})
+ import { inspectSessionPromptReceipt } from '../lib/session-context.js'
+ import { startScheduler } from '../lib/scheduler.js'
+ import { keyForIdentity, roleSessionId } from '../tools/lib/role-scope.mjs'

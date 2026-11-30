@@ -134,7 +134,7 @@ test('注入块：最近在前、带相对时间、页脚提示怎么写', () =>
   assert.ok(block.indexOf('最近的一句观察') < block.indexOf('更早的一句观察'), '最近碰过的要排在前面');
   assert.ok(block.includes('（昨天）'), '相对时间要可读');
   assert.ok(block.includes('（5 天前）'));
-  assert.ok(block.includes('qq_memory_append(category="selfNote")'), '页脚要告诉她怎么补');
+  assert.ok(block.includes('/growth'), '页脚应指向现行成长流程');
   assert.ok(block.length <= SELF_NOTE_BLOCK_MAX_CHARS);
 });
 
@@ -145,7 +145,7 @@ test('注入块：空列表返回空串；预算小则少放几条但标题页�
   const short = formatSelfNotesBlock(loadSelfNotes(dir), { now: T0, maxChars: 200 });
   assert.ok(short.length <= 200);
   assert.ok(short.includes('【你对自己的记录'));
-  assert.ok(short.includes('qq_memory_append'));
+  assert.ok(short.includes('/growth'));
   assert.ok(short.split('\n').length < 10, '预算小的时候不应把所有条都塞进去');
 });
 

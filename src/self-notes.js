@@ -1,21 +1,7 @@
 /**
- * selfNote 自我认知层（2026-11-02）。
- *
- * 借自 `qq-dsh-bridge` L4「自我认知」的**克制注入策略**，按 surfcore 的存储/会话模型重写：
- * 前三层（记忆卡 / 叙事 / 原文库）记的是「你和主人的事」，这一层记的是「她自己变成了什么样」。
- *
- *   · 存哪儿：记忆目录下 `self-notes.json`，**按角色共享**，不按会话。同一个角色在 QQ 私聊/群、
- *     桌宠、B站 读到的是同一个「我」，所以不能像轻记忆那样按 conversationKey 各存一份。
- *   · 谁写：只有模型自己调 `qq_memory_append(category="selfNote")`。插件不自动生成——
- *     再叠一层 LLM 摘要就成了「叙事层」的重复，而且没人校验。
- *   · 谁读：只在**新会话第一轮**（bootstrap）注入一次，不每轮刷屏。和 surfcore「自然收尾 5 次
- *     才换 session、且有静置窗口」契合：换会话后第一屏，她想起自己这段时间变成了什么样。
- *   · 上限：40 条 / 每条 200 字 / 整句去重（重复只刷新 lastTouchedAt），超了淘汰最久没碰的。
- *
- * 为什么不并进记忆卡：记忆卡有 600 条、注入预算 6000 字（真实数据 99.9% 打满）。
- * 自我叙述不是「事件」，混进去会挤掉真实记忆；而且它只需要冷启动读一次。
- *
- * 本模块是纯文件读写（小 JSON，单写者=桥接进程），不调模型、不读真实 QQ 数据。
+ * 按角色保留旧的 `self-notes.json`，由桥接提供管理台读写。
+ * 早期记录没有来源和受众，模型调用 selfNote 时走单独的成长提案。
+ * 档案仍使用 40 条上限、每条 200 字和整句去重，重复内容只刷新时间。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,9 +12,9 @@ export const SELF_NOTES_VERSION = 1;
 export const SELF_NOTES_MAX = 40;
 /** 单条字数上限：一句观察，不是日记。 */
 export const SELF_NOTE_MAX_CHARS = 200;
-/** 注入块默认上限（整块字符数）。 */
+/** 档案预览默认字符上限。 */
 export const SELF_NOTE_BLOCK_MAX_CHARS = 700;
-/** 注入块默认最多显示几条（从最近碰过的往下取）。 */
+/** 档案预览默认条数上限。 */
 export const SELF_NOTE_BLOCK_MAX_NOTES = 10;
 
 const NOTES_FILE = 'self-notes.json';
@@ -174,7 +160,7 @@ export function removeSelfNote(input, text) {
   return { ok, removed, total: next.length, error: ok ? undefined : '写入失败' };
 }
 
-/** 清空自我记录（控制台/她主动重置用）。 */
+/** 管理端清空自我记录档案。 */
 export function clearSelfNotes(input) {
   const ok = saveSelfNotes(input, []);
   return { ok, total: 0, error: ok ? undefined : '写入失败' };
@@ -196,7 +182,7 @@ function relativeDay(ts, now) {
   return months <= 1 ? '上个月' : `${months} 个月前`;
 }
 
-/** 排序：最近碰过的在前（注入时先给她现在的样子，再给她更早的）。 */
+/** 最近编辑的记录排在前面。 */
 function notesForInjection(notes, max) {
   return [...normalizeSelfNotes(notes)]
     .sort((a, b) => (b.lastTouchedAt || 0) - (a.lastTouchedAt || 0) || a.text.localeCompare(b.text))
@@ -204,8 +190,7 @@ function notesForInjection(notes, max) {
 }
 
 /**
- * 渲染成 bootstrap 注入块。
- * 只读文件内容；空列表返回 ''（调用方据此不注入空块）。
+ * 渲染管理台使用的文本预览。空列表返回空字符串。
  * 预算：maxChars 是整块硬上限（含标题与页脚），超了从**最早**的那几条开始丢。
  */
 export function formatSelfNotesBlock(notes, {
@@ -216,7 +201,7 @@ export function formatSelfNotesBlock(notes, {
   const picked = notesForInjection(notes, max);
   if (!picked.length) return '';
   const header = '【你对自己的记录（你自己写下的，不是别人给你的设定）】';
-  const footer = '（这些是你攒下的、关于你自己的观察：知道就行，不用在聊天里逐条复述；想补一句就用 qq_memory_append(category="selfNote")，一句一条。）';
+  const footer = '（管理台历史记录。调整现行角色表达可在主人私聊中提交 /growth 提案。）';
   const lineFor = (note) => `- ${clipText(note.text, 120)}（${relativeDay(note.lastTouchedAt || note.createdAt, now)}）`;
   const budget = Math.max(80, truncInt(maxChars, SELF_NOTE_BLOCK_MAX_CHARS));
   const fixed = header.length + footer.length + 2; // 两处换行

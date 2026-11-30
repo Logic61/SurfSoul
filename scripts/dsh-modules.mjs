@@ -68,19 +68,26 @@ export function dshModulesDir() {
 /**
  * 读取 asar 头部。返回 `{ json, dataStart }`，`dataStart` 是文件内容的起始字节。
  *
- * 格式与 `scripts/patch-dsh-session-guard.mjs` 同一套：前 16 字节含头部长度，
- * 紧随其后的 headerSize 字节是一棵 JSON 文件树；条目的 `offset` 相对 dataStart。
- * ⚠️ `offset` 超过 2^53 时会被序列化成字符串，调用方必须 `Number()` 一次。
+ * 前 8 字节的 size pickle 记录整个 header pickle 的长度，包含其 JSON 和对齐填充。
+ * JSON 从第 16 字节开始。条目中的字符串 `offset` 以整个头部之后的 dataStart 为基准。
  */
 export function readAsarHeader(filePath) {
   const fd = fs.openSync(filePath, 'r');
   try {
     const first = Buffer.alloc(16);
-    fs.readSync(fd, first, 0, 16, 0);
-    const headerSize = first.readUInt32LE(12);
-    const head = Buffer.alloc(headerSize);
-    fs.readSync(fd, head, 0, headerSize, 16);
-    return { json: JSON.parse(head.toString('utf8')), dataStart: 16 + headerSize };
+    if (fs.readSync(fd, first, 0, first.length, 0) !== first.length) throw new Error('Truncated ASAR header');
+    const headerFrameSize = first.readUInt32LE(4);
+    const headerPayloadSize = first.readUInt32LE(8);
+    const jsonSize = first.readUInt32LE(12);
+    const dataStart = 8 + headerFrameSize;
+    const padding = dataStart - (first.length + jsonSize);
+    if (first.readUInt32LE(0) !== 4 || headerFrameSize !== headerPayloadSize + 4 ||
+        headerPayloadSize % 4 !== 0 || !jsonSize || padding < 0 || padding > 3 || dataStart > fs.fstatSync(fd).size) {
+      throw new Error('Invalid ASAR header lengths');
+    }
+    const head = Buffer.alloc(jsonSize);
+    if (fs.readSync(fd, head, 0, head.length, first.length) !== head.length) throw new Error('Truncated ASAR header JSON');
+    return { json: JSON.parse(head.toString('utf8')), dataStart };
   } finally {
     fs.closeSync(fd);
   }

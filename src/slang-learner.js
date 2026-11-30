@@ -47,9 +47,73 @@ export const SLANG_MAX_ENTRIES = 2000;
 const SLANG_FIELD_MAX = 300;
 const SLANG_CONTENT_MAX = 50;
 const EVIDENCE_TEXT_MAX = 80;
+const MAX_SOURCE_REFS = 160;
+const qqSourceRef = /^qq:(?:group|private):\d{1,20}:-?\d{1,21}$/u;
+
+// Older learned entries carry their scope in evidence. Mixed/unknown origin is
+// retained on disk for the operator, but cannot travel into a conversation.
+export function slangScope(entry) {
+  if (/^(?:group|private):\d+$/.test(entry?.scope || '')) return entry.scope;
+  if (entry?.scope === 'global' && entry?.source === 'manual') return 'global';
+  const keys = [...new Set((entry?.evidence || []).map(e=>e?.key).filter(Boolean))];
+  if (keys.length === 1 && /^(?:group|private):\d+$/.test(keys[0])) return keys[0];
+  return !keys.length && entry?.source === 'manual' ? 'global' : 'unresolved';
+}
+
+function slangSources(entry) {
+  const evidence = Array.isArray(entry?.evidence) ? entry.evidence : [];
+  const candidates = Array.isArray(entry?.sourceRefs) ? entry.sourceRefs : evidence.map(row=>row?.sourceId);
+  const refs = [...new Set(candidates.filter(ref=>typeof ref==='string' && qqSourceRef.test(ref)))];
+  return {refs:refs.slice(0,MAX_SOURCE_REFS),incomplete:entry?.sourceRefsIncomplete===true ||
+    candidates.some(ref=>typeof ref!=='string' || !qqSourceRef.test(ref)) || refs.length > MAX_SOURCE_REFS};
+}
+
+export function slangEntryVisible(entry,key,access,{roleId}={}) {
+  if (entry?.sourceRole && entry.sourceRole!==roleId) return false;
+  const scope = slangScope(entry);
+  if (scope==='global') return entry.source==='manual';
+  if (scope!==key) return false;
+  const {refs,incomplete} = slangSources(entry);
+  if (entry?.source==='manual' && !incomplete && refs.length===0) return true;
+  if (!access?.available) return false;
+  const prefix = `qq:${key}:`;
+  return !incomplete && refs.length>0 && refs.every(ref=>ref.startsWith(prefix) && !access.refs.has(ref));
+}
+
+export function slangReceiptRevision(entry) {
+  const { refs,incomplete }=slangSources(entry);
+  return crypto.createHash('sha256').update(JSON.stringify([
+    entry.id,entry.content,entry.meaning??'',entry.usage??'',entry.example??'',entry.risk??'',
+    entry.source,entry.status,slangScope(entry),entry.sourceRole??'',refs.sort(),incomplete,
+  ])).digest('hex');
+}
+
+export function rankScopedSlang(entries,key,{query='',weights=new Map(),at=Date.now(),serious=false}={}) {
+  const visible=entries.filter(e=>e.status===SLANG_STATUS.CONFIRMED && e.content && e.meaning &&
+    [key,'global'].includes(slangScope(e)) && (!serious || (!e.risk && !['teasing','self-deprecating'].includes(e.register))) &&
+    (query || !((weights.get(e.content)?.misses || 0)>=2 && weights.get(e.content).weight<=-2)) &&
+    (!query || [e.content,e.meaning,e.usage,e.example].some(s=>String(s||'').toLowerCase().includes(query))));
+  const score=e=>{
+    const age=Math.max(0,at-(Date.parse(e.updatedAt)||0));
+    const freshness=2**(-age/(45*86400000));
+    return (1+Math.log1p(Math.max(0,Number(e.count)||0)))*freshness + (weights.get(e.content)?.weight||0);
+  };
+  return visible.sort((a,b)=>Number(b.content.toLowerCase()===query)-Number(a.content.toLowerCase()===query) ||
+    score(b)-score(a));
+}
+
+export function researchableSurface(text) {
+  const surface=String(text || '').trim();
+  return [...surface].length>=2 && [...surface].length<=16 &&
+    /^[\p{Script=Han}a-z0-9]+$/iu.test(surface) && !/\d{4,}/u.test(surface);
+}
 
 export function normalizeSlangEntry(raw) {
   const entry = raw && typeof raw === 'object' ? raw : {};
+  const first=entry.evidence?.[0];
+  const firstTime=Number(first?.time);
+  const sourceAt=Number.isSafeInteger(firstTime) && firstTime>0 && firstTime<8640000000000000
+    ? new Date(firstTime).toISOString() : '';
   const status = [SLANG_STATUS.CANDIDATE, SLANG_STATUS.CONFIRMED, SLANG_STATUS.REJECTED].includes(entry.status)
     ? entry.status
     : SLANG_STATUS.CANDIDATE;
@@ -59,6 +123,8 @@ export function normalizeSlangEntry(raw) {
     // （写进 slang.json / 提示词后一律渲染成 �）。
     return truncateText(s, max);
   };
+  const provenance=slangSources(entry);
+  const sourceRole=typeof entry.sourceRole==='string' && /^[\w-]{1,80}$/u.test(entry.sourceRole) ? entry.sourceRole : '';
   return {
     id: String(entry.id || createId()),
     content: clip(entry.content, SLANG_CONTENT_MAX),
@@ -69,6 +135,15 @@ export function normalizeSlangEntry(raw) {
     sources: Array.isArray(entry.sources) ? entry.sources.map((s) => clip(s, SLANG_FIELD_MAX)).filter(Boolean).slice(-10) : [],
     status,
     source: entry.source === 'manual' ? 'manual' : 'ai',
+    scope: slangScope(entry),
+    ...(sourceRole ? {sourceRole} : {}),
+    ...(provenance.refs.length ? {sourceRefs:provenance.refs} : {}),
+    ...(provenance.incomplete || (entry.sourceRole!=null && !sourceRole) ? {sourceRefsIncomplete:true} : {}),
+    register: ['teasing','self-deprecating','praise'].includes(entry.register) ? entry.register : 'neutral',
+    origin: { at: String(entry.origin?.at || sourceAt || entry.createdAt || nowIso()).slice(0,36),
+      speaker: clip(entry.origin?.speaker || first?.sender || '',50),
+      ...(/^[a-f0-9]{32}$/.test(entry.origin?.actor || first?.actor || '') ? {actor:entry.origin?.actor || first.actor} : {}),
+      ...(/^[a-f0-9]{32}$/.test(entry.origin?.message || first?.message || '') ? {message:entry.origin?.message || first.message} : {}) },
     count: Math.max(0, Number(entry.count) || 0),
     // 证据同样要限长：它是从群聊消息里截来的原文，是文件膨胀的主要来源。
     evidence: Array.isArray(entry.evidence)
@@ -89,6 +164,9 @@ export function normalizeSlangEntry(raw) {
 export function capSlangEntries(entries, max = SLANG_MAX_ENTRIES) {
   const list = Array.isArray(entries) ? entries : [];
   const limit = Math.max(1, Number(max) || SLANG_MAX_ENTRIES);
+  if (list.filter(e=>e?.status===SLANG_STATUS.CONFIRMED).length>limit) {
+    throw new Error('已确认词条数量超过容量，本次保存已取消，原库保留');
+  }
   if (list.length <= limit) return { entries: list, dropped: 0 };
   const rank = (e) => (e?.status === SLANG_STATUS.CONFIRMED ? 2 : (e?.status === SLANG_STATUS.CANDIDATE ? 1 : 0));
   const kept = [...list]
@@ -108,7 +186,7 @@ export function capSlangEntries(entries, max = SLANG_MAX_ENTRIES) {
  * 学到的词条（花 LLM 钱研究出来的、不可复现）永久消失。
  * 现在：解析失败时把原始文件另存为 `.corrupt-<时间戳>` 并抛错，让上层决定是否继续。
  */
-export function loadSlang(file, { onCorrupt } = {}) {
+export function loadSlang(file, { onCorrupt, readOnly = false } = {}) {
   let text;
   try {
     text = fs.readFileSync(file, 'utf8');
@@ -123,6 +201,7 @@ export function loadSlang(file, { onCorrupt } = {}) {
   try {
     parsed = JSON.parse(text);
   } catch (error) {
+    if (readOnly) throw new Error('黑话库 JSON 解析失败');
     const quarantine = `${file}.corrupt-${Date.now()}`;
     try { fs.writeFileSync(quarantine, text, { encoding: 'utf8', mode: 0o600 }); } catch {}
     const message = `黑话库 JSON 解析失败，原文已另存为 ${quarantine}：${error?.message ?? error}`;
@@ -130,6 +209,7 @@ export function loadSlang(file, { onCorrupt } = {}) {
     throw new Error(message);
   }
   if (!Array.isArray(parsed)) {
+    if (readOnly) throw new Error('黑话库顶层不是数组');
     const quarantine = `${file}.corrupt-${Date.now()}`;
     try { fs.writeFileSync(quarantine, text, { encoding: 'utf8', mode: 0o600 }); } catch {}
     const message = `黑话库顶层不是数组，原文已另存为 ${quarantine}`;
@@ -156,7 +236,7 @@ export function saveSlang(file, entries, { max = SLANG_MAX_ENTRIES } = {}) {
   return { entries: capped, dropped };
 }
 
-export function createSlangEntry({ content, meaning = '', usage = '', example = '', risk = '', sources = [], status = SLANG_STATUS.CANDIDATE, source = 'ai', evidence = [] } = {}) {
+export function createSlangEntry({ content, meaning = '', usage = '', example = '', risk = '', sources = [], status = SLANG_STATUS.CANDIDATE, source = 'ai', evidence = [], scope, register } = {}) {
   return normalizeSlangEntry({
     content,
     meaning,
@@ -166,6 +246,7 @@ export function createSlangEntry({ content, meaning = '', usage = '', example = 
     sources,
     status,
     source,
+    scope, register,
     count: 1,
     evidence,
     createdAt: nowIso(),
@@ -176,14 +257,19 @@ export function createSlangEntry({ content, meaning = '', usage = '', example = 
 export function upsertSlangEntry(entries, content, patch = {}) {
   const normalizedContent = String(content ?? '').trim();
   if (!normalizedContent) return { entries, entry: null, created: false };
-  const existing = entries.find((e) => e.content === normalizedContent);
+  const existing = entries.find((e) => e.content === normalizedContent && (!patch.scope || slangScope(e)===patch.scope) &&
+    (!patch.sourceRole || e.sourceRole===patch.sourceRole));
   if (existing) {
+    const previousSources = slangSources(existing);
+    const updatedSources = slangSources(patch);
     const next = normalizeSlangEntry({
       ...existing,
       ...patch,
       content: normalizedContent,
       count: (existing.count || 0) + (patch.countIncrement ?? 1),
       evidence: mergeEvidence(existing.evidence, patch.evidence ?? []),
+      sourceRefs: [...previousSources.refs,...updatedSources.refs],
+      sourceRefsIncomplete: previousSources.incomplete || updatedSources.incomplete || !previousSources.refs.length,
       updatedAt: nowIso(),
     });
     const index = entries.indexOf(existing);
@@ -191,7 +277,7 @@ export function upsertSlangEntry(entries, content, patch = {}) {
     return { entries, entry: next, created: false };
   }
   const entry = normalizeSlangEntry({
-    ...createSlangEntry({ content: normalizedContent, source: 'ai' }),
+    ...createSlangEntry({ content: normalizedContent, source: 'ai', scope:patch.scope, evidence:patch.evidence }),
     ...patch,
     evidence: patch.evidence ?? [],
   });
@@ -212,10 +298,10 @@ export function mergeEvidence(current, incoming) {
   return merged.slice(-20);
 }
 
-export function buildSlangContext(entries, max = 8) {
+export function buildSlangContext(entries, max = 8, ranked = false) {
   const confirmed = (entries || [])
     .filter((e) => e.status === SLANG_STATUS.CONFIRMED && e.content && e.meaning)
-    .sort((a, b) => (b.count || 0) - (a.count || 0))
+    .sort((a, b) => ranked ? 0 : (b.count || 0) - (a.count || 0))
     .slice(0, Math.max(1, Math.min(30, Number(max) || 8)));
   if (!confirmed.length) return '';
   const lines = confirmed.map((e) => {
@@ -225,7 +311,7 @@ export function buildSlangContext(entries, max = 8) {
     if (e.example) line += `（例：${clean(e.example)}）`;
     return line;
   });
-  return `【群聊黑话表】群里已确认/常用的网络用语和梗（按出现次数排序，知道即可，不要刻意堆砌）：\n${lines.join('\n')}`;
+  return `【群聊黑话表】这个场合可用的词（知道即可，不要刻意堆砌）：\n${lines.join('\n')}`;
 }
 
 export function buildExtractionPrompt(messages) {
@@ -252,15 +338,12 @@ ${chatLines}
 }
 
 export function buildResearchPrompt(candidates) {
-  const list = (candidates || [])
+  const list = (candidates || []).filter(e=>researchableSurface(e?.content))
     .map((e, i) => {
-      const evidence = Array.isArray(e.evidence) && e.evidence.length
-        ? e.evidence.slice(-2).map((x) => `（群友语境：${escapeLearnerText(String(x.text || '').slice(0, 80))}）`).join('')
-        : '';
-      return `${i + 1}. ${escapeLearnerText(String(e.content || '').slice(0, 50))}${evidence}`;
+      return `${i + 1}. ${escapeLearnerText(String(e.content || '').slice(0, 50))}`;
     })
     .join('\n');
-  return `你是群聊黑话研究员。请针对以下候选网络用语/黑话做**深度联网考究**：先结合给出的群友语境判断可能含义，再使用 web_search 搜索确认，并对最相关的 1~2 个结果用 web_fetch 抓取正文阅读（只读搜索/抓取，不要执行任何本地操作）。不要只依赖搜索摘要。
+  return `你是网络用语研究员。请针对以下候选词面做**深度联网考究**。仅用词面查询公开出处，使用 web_search 搜索确认，并对最相关的 1~2 个结果用 web_fetch 抓取正文阅读（只读搜索/抓取，不要执行任何本地操作）。不要只依赖搜索摘要。
 
 候选：
 ${list}

@@ -1,0 +1,442 @@
+diff --git a/lib/index.js b/lib/index.js
+index 83b7321..d69e699 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -22,6 +22,7 @@ import path from 'node:path'
+ import { execFile } from 'node:child_process'
+ import { fileURLToPath } from 'node:url'
+ import { startScheduler } from './scheduler.js'
++import { sharedApi } from './shared-memory.js'
+ import { resolveWorkDir } from './work-dir.js'
+ import { resolveNodeRuntime, nodeEnv } from './node-runtime.js'
+ import { HOME, DSH_HOME, configPath, credentialsPath } from '../tools/lib/paths.mjs'
+@@ -151,6 +152,12 @@ function readBody(req, limit = 64 * 1024) {
+   })
+ }
+ 
++// Reconnect the request-time contributor before admitting new scheduler work.
++// A persisted shared session may already have tasks queued from a prior process.
++const initialSharedApi = await Promise.resolve()
++  .then(() => readConfig().sharedMemory ? sharedApi(DSH_HOME) : null)
++  .catch(() => null)
++
+ export default {
+   name: 'dsh-bili-whale',
+   // ⚠️ 2026-10-18 踩的坑：这里以前**写了两个 inject 键** ✗ —— 对象字面量后者覆盖前者 →
+@@ -525,6 +532,7 @@ function isTrustedReq(req) {
+     try {
+       sched = startScheduler(ctx, {
+         dshHome: DSH_HOME,
++        initialSharedApi,
+         biliMjs: resolveBiliMjs(),
+         cwd: resolveWorkDir(readConfig().home, WORK_DIR),
+         sessionId: 'bili-whale',
+diff --git a/lib/scheduler.js b/lib/scheduler.js
+index 9b5f29f..50c9b15 100644
+--- a/lib/scheduler.js
++++ b/lib/scheduler.js
+@@ -1,10 +1,10 @@
+-import { inspectSessionContext } from './session-context.js'
++import { inspectSessionContext, inspectSessionHandoff } from './session-context.js'
+ import { createSessionDelivery, roleToolGate } from './session-delivery.js'
+ import { sharedApi } from './shared-memory.js'
+ import { mentionSummaryLines } from './mention-summary.js'
+ import { trafficGuard } from '../tools/lib/traffic.mjs'
+ import { pollDelay } from '../tools/lib/poll-policy.mjs'
+-import { currentRoleKey } from '../tools/lib/role-scope.mjs'
++import { currentRoleKey, keyForIdentity, keyFromSessionId } from '../tools/lib/role-scope.mjs'
+ /**
+  * 自主生物钟（2026-10-18 加，主人要求）——
+  *
+@@ -146,6 +146,7 @@ export function wakePrompt(st, personaText, maxVideos = 5, shareVia = 'dm', push
+ export function startScheduler(ctx, opts) {
+   const {
+     dshHome,
++    initialSharedApi,
+     biliMjs,          // 指向 tools/bili.mjs（绝对路径）
+     cwd,              // 她那个会话的工作目录
+     sessionId = 'bili-whale',
+@@ -334,8 +335,39 @@ export function startScheduler(ctx, opts) {
+     return result.reason === 'eligible' ? result : null
+   }
+   const sharedView = async binding => (await sharedApi(dshHome)).sharedView(binding)
+-  const delivery = createSessionDelivery({controller:ctx.sessionController,dshHome,cwd,sessionId,config:readCfgNow,persona:personaBlock,sharedView,roleKey,cli:biliMjs,isBusy:sheIsBusy,log,inspectContext,onSession:id=>{ if(activeSessionId!==id) { activeSessionId=id; sessionFileCache=null } }})
+   const detach = []
++  let sharedContext = false, sharedContextLoad
++  const installSharedContext = api => {
++    if (stopped || sharedContext) return !!sharedContext
++    sharedContext = api.registerWhaleSharedContext?.(ctx,{
++      readBinding:()=>readCfgNow().sharedMemory,
++      recognizesSession:id=>!!keyFromSessionId(id),
++      isCurrentSession:(id,identity)=>delivery.activeSharedSession(id) &&
++        (!identity || keyFromSessionId(id) === keyForIdentity(identity)),
++      log,
++    }) || false
++    if (sharedContext) detach.push(sharedContext)
++    return !!sharedContext
++  }
++  const sharedAtRequest = async () => {
++    if (sharedContext) return true
++    sharedContextLoad ??= sharedApi(dshHome).then(installSharedContext)
++      .catch(() => false).finally(() => {sharedContextLoad=undefined})
++    return sharedContextLoad
++  }
++  const inspectHandoff = async (id,signal) => {
++    try {
++      const result = await inspectSessionHandoff(ctx,id,signal)
++      return result.reason === 'eligible' ? result : null
++    } catch { return null }
++  }
++  const delivery = createSessionDelivery({controller:ctx.sessionController,dshHome,cwd,sessionId,config:readCfgNow,
++    persona:personaBlock,sharedView,roleKey,cli:biliMjs,isBusy:sheIsBusy,log,inspectContext,sharedAtRequest,inspectHandoff,
++    onSession:id=>{ if(activeSessionId!==id) { activeSessionId=id; sessionFileCache=null } }})
++  if (initialSharedApi && !installSharedContext(initialSharedApi)) {
++    const remove = ctx.inject?.(['systemPrompt'], () => { installSharedContext(initialSharedApi) })
++    if (typeof remove === 'function') detach.push(remove)
++  }
+   if (ctx.on) {
+     detach.push(ctx.on('tools/pre-execute', roleToolGate(delivery), { prepend: true }))
+     detach.push(ctx.on('session/created', s => delivery.resetContext(s?.id)))
+diff --git a/lib/session-context.js b/lib/session-context.js
+index f261631..e8e330c 100644
+--- a/lib/session-context.js
++++ b/lib/session-context.js
+@@ -26,6 +26,14 @@ function quiet(values) {
+ // is inspected through its cache without activating it or copying its message log.
+ export async function inspectSessionContext(ctx, id, threshold, signal) {
+   if (!Number.isSafeInteger(threshold) || threshold < 32768 || threshold > 1048576) return {reason:'disabled'}
++  return inspectHandoff(ctx,id,signal,threshold)
++}
++
++export async function inspectSessionHandoff(ctx, id, signal) {
++  return inspectHandoff(ctx,id,signal,null)
++}
++
++async function inspectHandoff(ctx, id, signal, threshold) {
+   const service = name => ctx.get(name)
+   const agents = service('agents'), sessions = service('sessions'), jobs = service('jobs')
+   if (!agents?.get || !sessions?.get || !jobs?.list) return {reason:'host-unavailable'}
+@@ -40,7 +48,7 @@ export async function inspectSessionContext(ctx, id, threshold, signal) {
+     : await service('sessionProjectionCache')?.coldSnapshot(id, signal)
+   if (signal?.aborted || !runtimeQuiet() || sessions.get(id) !== live || !Number.isSafeInteger(snap?.asOfSeq)) return {reason:'unstable-snapshot'}
+   const values = snap.values, tokens = rotationPressure(values)
+-  if (!tokens || tokens < threshold) return {reason:'below-threshold',tokens}
++  if (threshold !== null && (!tokens || tokens < threshold)) return {reason:'below-threshold',tokens}
+   if (!quiet(values)) return {reason:'pending-work',tokens}
+   // A newly created session inherits the host's current model. A custom selection
+   // needs its own migration before it is safe to transfer this conversation.
+diff --git a/lib/session-delivery.js b/lib/session-delivery.js
+index a5ea0c9..737c3cc 100644
+--- a/lib/session-delivery.js
++++ b/lib/session-delivery.js
+@@ -14,7 +14,9 @@ export function roleToolGate(delivery) {
+ }
+ 
+ // One queue owns session selection and persona acknowledgement for all channels.
+-export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,persona,sharedView,roleKey,cli,isBusy=()=>false,now=Date.now,log=()=>{},onSession=()=>{},inspectContext=async()=>null}) {
++export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,persona,sharedView,roleKey,cli,
++  isBusy=()=>false,now=Date.now,log=()=>{},onSession=()=>{},inspectContext=async()=>null,
++  sharedAtRequest=()=>false,inspectHandoff=async()=>null}) {
+   const file=path.join(dshHome,'whale-session.json')
+   let state={id:sessionId,startedAt:now()},ready=false,tail=Promise.resolve(),lastDelivered=0
+   // 2026-10-24：进程启动后有没有投递过 —— 用来做「重启后首次必注入人设」
+@@ -44,6 +46,9 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+   }
+   return {
+     allowsSession,
++    activeSharedSession(id) {
++      return id === state.id && state.sharedContextAtRequest === true && allowsSession(id)
++    },
+     resetContext(id) {
+       if (id === state.id) { generation++; sharedReceipt = null }
+     },
+@@ -54,17 +59,30 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+         if (state.sharedCharacter && cfg.sharedMemory === undefined) throw Error('共享配置暂时缺失，保留投递')
+         const checkScope = () => { if (roleKey && scope !== roleKey()) throw new StaleRoleError() }
+         checkScope()
+-        let shared = null
+-        if (cfg.sharedMemory) {
+-          shared = await sharedView(cfg.sharedMemory)
+-          if (typeof shared?.identity !== 'string') throw Error('共享人格暂时不可用')
+-          if (!shared.identity.startsWith(cfg.sharedMemory.character + '/')) throw Error('新角色需要独立的 B 站会话')
++        const runtimeShared = !!(cfg.sharedMemory && roleKey && await sharedAtRequest())
++        if (cfg.sharedMemory && state.sharedContextAtRequest && !runtimeShared) throw Error('共享记忆运行时暂不可用，保留原任务')
++        checkScope()
++        const readShared = async binding => {
++          if (!binding) throw new StaleRoleError()
++          const view = await sharedView(binding)
++          if (typeof view?.identity !== 'string') throw Error('共享人格暂时不可用')
++          if (!view.identity.startsWith(binding.character + '/')) throw Error('新角色需要独立的 B 站会话')
++          return view
+         }
+-        const targetKey = shared ? keyForIdentity(shared.identity) : 'local'
++        let shared = null
++        if (cfg.sharedMemory && !runtimeShared) shared = await readShared(cfg.sharedMemory)
++        const targetKey = runtimeShared ? scope : shared ? keyForIdentity(shared.identity) : 'local'
+         if (roleKey && targetKey !== scope) throw new StaleRoleError()
+         const scopedKey = keyFromSessionId(state.id)
+         const migrating = targetKey !== (scopedKey ?? (state.sharedCharacter ? null : 'local'))
+         if (migrating && state.pendingRequest) throw Error('上一条私信仍待确认，保留原会话与回执')
++        // Plain-text snapshots from the old layout cannot be separated from user history.
++        // Move at a quiet boundary and leave that entire conversation in the journal.
++        const legacyHandoff = runtimeShared && !migrating && !state.sharedContextAtRequest
++        const replayingReceipt = legacyHandoff && !!state.pendingRequest
++        if (replayingReceipt && state.pendingRequest !== request.requestId) throw Error('上一条私信仍待确认')
++        const handoff = legacyHandoff && !replayingReceipt ? await inspectHandoff(state.id,signal) : null
++        if (legacyHandoff && !replayingReceipt && !handoff) throw Error('共享记忆迁移等待原会话空闲')
+         const threshold = cfg.contextRotateTokens ?? 0
+         const ageDue = Number.isFinite(days) && days > 0 && now()-state.startedAt >= days*86400000
+         const idle = () => !state.pendingRequest && now()-lastDelivered >= 8*60000 && !isBusy()
+@@ -72,20 +90,20 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+           try { return await inspectContext(state.id,threshold,signal) }
+           catch { signal?.throwIfAborted(); return null }
+         }
+-        let candidate = !migrating && allowContextRotation && threshold && idle() ? await inspect() : null
++        let candidate = !migrating && !handoff && !replayingReceipt && allowContextRotation && threshold && idle() ? await inspect() : null
+         signal?.throwIfAborted()
+         checkScope()
+-        let rotating = migrating || Boolean((candidate || ageDue) && idle())
++        let rotating = migrating || !!handoff || Boolean(!replayingReceipt && (candidate || ageDue) && idle())
+         let rotatedId = state.id
+         if (rotating) {
+           const uuid = crypto.randomUUID()
+-          rotatedId = shared || scopedKey || migrating ? roleSessionId(targetKey, uuid) : (candidate ? 'bili-whale-' : '') + uuid
++          rotatedId = cfg.sharedMemory || scopedKey || migrating ? roleSessionId(targetKey, uuid) : (candidate ? 'bili-whale-' : '') + uuid
+         }
+         let next = rotating ? {id:rotatedId,startedAt:now(),rotatedFrom:state.id,
+           ...(candidate ? {rotationContextTokens:candidate.tokens} : {}),
+           ...(state.retiredLegacySessions ? {retiredLegacySessions:state.retiredLegacySessions} : {}),
+         } : state
+-        if (migrating && !scopedKey) {
++        if (handoff || (migrating && !scopedKey)) {
+           next.retiredLegacySessions = [...new Set([...(state.retiredLegacySessions ?? []),state.id,state.rotatedFrom].filter(Boolean))]
+         }
+         const persist = !!cfg.sharedMemory || !!state.sharedCharacter || retainUntilAck || !!state.pendingRequest || once || days > 0 || threshold > 0 || !!state.rotatedFrom
+@@ -95,7 +113,8 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+           next={...next,pendingRequest:request.requestId}
+         }
+         if(!ready||rotating) {
+-          try {await controller.create({sessionId:next.id,cwd,...(rotating && candidate ? {agentPreset:candidate.agentPreset} : {})})}
++          const preset = handoff?.agentPreset ?? candidate?.agentPreset
++          try {await controller.create({sessionId:next.id,cwd,...(rotating && preset ? {agentPreset:preset} : {})})}
+           catch(e) {if(rotating)throw e;log('沿用现有会话；若投递失败将保留重试状态')}
+         }
+         // 2026-10-24 修第二版（审查报告第 3 条 + 复审）：
+@@ -109,16 +128,28 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+         //   之后同一会话内按 personaIHash 去重 ✓
+         //   代价：每次重启多重注入一次人设（~1000 字）✓ 换来"她不会重启后失忆"✓
+         //   只开 personaIze 开关时才这样；关着的时候每条都注入，和以前一样 ✓
+-        if (rotating && candidate) {
++        if (handoff) {
++          const latest = await inspectHandoff(state.id,signal)
++          if (!latest || latest.seq !== handoff.seq || latest.agentPreset !== handoff.agentPreset) throw Error('共享记忆迁移等待原会话空闲')
++        } else if (rotating && candidate) {
+           const latest = await inspect()
+           if (!idle() || !latest || latest.seq !== candidate.seq || config().contextRotateTokens !== threshold) {
+             next = state; rotating = false; candidate = null
+           }
+         }
+-        const bootFirst = !booted
++        signal?.throwIfAborted()
+         checkScope()
+         if (shared) {
++          const latest = await readShared(config().sharedMemory)
++          if (latest.identity !== shared.identity) throw new StaleRoleError()
++          shared = latest
++          signal?.throwIfAborted()
++          checkScope()
++        }
++        const bootFirst = !booted
++        if (cfg.sharedMemory) {
+           next = {...next,sharedCharacter:cfg.sharedMemory.character}
++          if (runtimeShared && !replayingReceipt) next.sharedContextAtRequest = true
+         } else if (next.sharedCharacter) {
+           next = {...next}; delete next.sharedCharacter
+         }
+@@ -126,19 +157,19 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+         if(rotating)log(`会话轮换：${state.id} → ${next.id}；旧会话保留`)
+         state=next;ready=true;onSession(state.id)
+         signal?.throwIfAborted()
+-        const block=shared ? '' : persona(),fingerprint=crypto.createHash('sha256').update(block).digest('hex')
++        const block=cfg.sharedMemory ? '' : persona(),fingerprint=crypto.createHash('sha256').update(block).digest('hex')
+         const include=!once||bootFirst||state.personaHash!==fingerprint
+         const reminder=`人设依据：${path.join(process.env.USERPROFILE||process.env.HOME||'.','.bili-ai/persona.md')}；上下文缺失时重读。`
+         const diary=`先读本地日记恢复记忆：${path.join(dshHome,'whale-diary.md')} 和 ${path.join(dshHome,'whale-diary-private.md')}；不要将旧会话未确认事项当成已完成。`
+-        const recovery = !shared && state.rotationContextTokens && (!state.deliveredAt || bootFirst) ? recoveryNote(dshHome) : diary
++        const recovery = !cfg.sharedMemory && state.rotationContextTokens && (!state.deliveredAt || bootFirst) ? recoveryNote(dshHome) : diary
+         let prefix
+         const preparedGeneration = generation
+-        if (shared) {
+-          const last = sharedReceipt?.session === next.id && sharedReceipt.identity === shared.identity ? sharedReceipt : null
++        if (cfg.sharedMemory) {
++          const last = sharedReceipt?.session === next.id && sharedReceipt.identity === targetKey ? sharedReceipt : null
+           const changed = []
+-          if (!last) changed.push('QQ 和 B 站是同一个人。以当前角色摘要为准。工具入口：node "' + cli + '"。旧事实用 memory find <关键词>；可跨场合复述的个人感想用 diary log thought --shared --note "…"，对应已知视频时加 --target <BV>。旧日记按需核对，待办需确认。')
+-          if (!last || last.persona !== shared.persona) changed.push('［当前人设］' + (shared.persona || '本次未提供。'))
+-          if (!last || last.memory !== shared.memory) changed.push('［可共享记忆，以此为准］' + (shared.memory || '暂无。'))
++          if (!last && !replayingReceipt) changed.push('QQ 和 B 站是同一个人。以当前角色摘要为准。工具入口：node "' + cli + '"。旧事实用 memory find <关键词>；可跨场合复述的个人感想用 diary log thought --shared --note "…"，对应已知视频时加 --target <BV>。旧日记按需核对，待办需确认。')
++          if (shared && (!last || last.persona !== shared.persona)) changed.push('［当前人设］' + (shared.persona || '本次未提供。'))
++          if (shared && (!last || last.memory !== shared.memory)) changed.push('［可共享记忆，以此为准］' + (shared.memory || '暂无。'))
+           prefix = changed.join('\n')
+         } else prefix=[include?block:reminder,...((!state.deliveredAt||bootFirst)?[recovery]:[])].filter(Boolean).join('\n')
+         const content=[...(request.content??[])]
+@@ -150,7 +181,8 @@ export function createSessionDelivery({controller,dshHome,cwd,sessionId,config,p
+           if (reply?.ok === false || reply?.accepted === false || reply?.result?.ok === false) throw Error('宿主拒绝了本次投递')
+         }
+         catch(e) {ready=false;throw e}
+-        sharedReceipt = shared && generation === preparedGeneration ? {...shared,session:next.id} : null
++        sharedReceipt = cfg.sharedMemory && !replayingReceipt && generation === preparedGeneration
++          ? {persona:shared?.persona,memory:shared?.memory,identity:targetKey,session:next.id} : null
+         booted=true   // 投递成功了才算
+         lastDelivered=now()
+         state={...state,personaHash:fingerprint,deliveredAt:lastDelivered}
+diff --git a/tests/shared-memory.test.mjs b/tests/shared-memory.test.mjs
+index 57790ba..8ea8695 100644
+--- a/tests/shared-memory.test.mjs
++++ b/tests/shared-memory.test.mjs
+@@ -6,6 +6,8 @@ import test from 'node:test'
+ import { execFileSync } from 'node:child_process'
+ import { fileURLToPath, pathToFileURL } from 'node:url'
+ import { createSessionDelivery } from '../lib/session-delivery.js'
++import { startScheduler } from '../lib/scheduler.js'
++import { keyForIdentity, roleSessionId } from '../tools/lib/role-scope.mjs'
+ 
+ test('shared bytes follow accepted delivery, generation, changes and rotation', async t => {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'whale-receipt-'))
+@@ -30,6 +32,111 @@ test('shared bytes follow accepted delivery, generation, changes and rotation',
+   cfg.sharedMemory={character:'another'};await assert.rejects(send(),/独立/);
+ })
+ 
++test('runtime sharing migrates only a settled legacy session and sends bare tasks', async t => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'whale-shared-at-request-'))
++  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
++  const stateFile = path.join(dir,'whale-session.json')
++  const roleKey = () => keyForIdentity('one/1')
++  const old = roleSessionId(roleKey(),'171574fd-5e46-45c0-8a26-ed7758ca87ab')
++  const initial = {id:old,startedAt:1,sharedCharacter:'one',pendingRequest:'dm-one'}
++  fs.writeFileSync(stateFile,JSON.stringify(initial))
++  const sent = [], created = []
++  let snapshots = [], runtime = true
++  const opts = {
++    dshHome:dir,cwd:dir,sessionId:'bili-whale',cli:'/fixture/bili.mjs',
++    config:()=>({sharedMemory:{character:'one'}}), roleKey, sharedAtRequest:async()=>runtime,
++    sharedView:()=>({identity:'one/1',persona:'OLD VOICE',memory:'OLD FACT'}),
++    inspectHandoff:async()=>snapshots.shift(),
++    controller:{create:async request=>created.push(request),prompt:async request=>{sent.push(request);return {accepted:true}}},
++  }
++  let delivery = createSessionDelivery(opts)
++  const task = requestId => ({requestId,mode:'queue',content:[{type:'text',text:'TASK'}]})
++  await assert.rejects(delivery.send(task('other')), /待确认/)
++  await delivery.send(task('dm-one'),undefined,{retainUntilAck:true})
++  assert.equal(sent[0].sessionId,old)
++  assert.equal(sent[0].content[0].text,'TASK','retrying the legacy receipt must not add another memory snapshot')
++  await delivery.confirm('dm-one')
++  await assert.rejects(delivery.send(task('blocked')), /空闲/)
++  assert.equal(created.length,1)
++
++  snapshots = [{seq:10,agentPreset:'bili-preset'},{seq:11,agentPreset:'bili-preset'}]
++  await assert.rejects(delivery.send(task('raced')), /空闲/)
++  assert.equal(JSON.parse(fs.readFileSync(stateFile,'utf8')).id,old)
++  assert.equal(sent.length,1)
++  snapshots = [{seq:12,agentPreset:'bili-preset'},{seq:12,agentPreset:'bili-preset'}]
++  await delivery.send(task('approved'))
++  const active = sent.at(-1).sessionId
++  assert.notEqual(active,old)
++  assert.equal(created.at(-1).agentPreset,'bili-preset')
++  assert.equal(delivery.allowsSession(old),false)
++  assert.equal(delivery.activeSharedSession(active),true)
++  assert.doesNotMatch(sent.at(-1).content[0].text,/OLD VOICE|OLD FACT/)
++
++  delivery = createSessionDelivery(opts)
++  runtime = false
++  await assert.rejects(delivery.send(task('lost-service')), /运行时/)
++  assert.equal(sent.length,2)
++  runtime = true
++  await delivery.send(task('restart'))
++  assert.equal(sent.at(-1).sessionId,active)
++  assert.match(sent.at(-1).content[0].text,/TASK$/)
++  assert.doesNotMatch(sent.at(-1).content[0].text,/OLD VOICE|OLD FACT|［当前人设］|［可共享记忆/)
++})
++
++test('legacy compatibility re-reads shared bytes after an awaited session creation', async t => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'whale-shared-recheck-'))
++  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
++  const cfg = {sharedMemory:{character:'one'}}
++  const view = {identity:'one/1',persona:'previous story',memory:'withdrawn source'}
++  const delivery = createSessionDelivery({
++    dshHome:dir,cwd:dir,sessionId:'bili-whale',config:()=>cfg,cli:'/fixture/bili.mjs',
++    roleKey:()=>keyForIdentity(view.identity), sharedView:()=>({...view}),
++    controller:{
++      async create() { view.persona='current story'; view.memory='remaining source' },
++      async prompt({content}) {
++        assert.match(content[0].text,/current story.*remaining source/s)
++        assert.doesNotMatch(content[0].text,/previous story|withdrawn source/)
++      },
++    },
++  })
++  await delivery.send({mode:'queue',content:[{type:'text',text:'TASK'}]})
++})
++
++test('scheduler reconnects the contributor immediately for a loaded shared session', t => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'whale-shared-startup-'))
++  const cfg = path.join(dir,'bili-whale.config.json')
++  const identity = 'one/1'
++  const id = roleSessionId(keyForIdentity(identity),'171574fd-5e46-45c0-8a26-ed7758ca87ab')
++  const prevNode = process.env.DSH_NODE
++  const prevConfig = process.env.BILI_WHALE_CONFIG
++  process.env.DSH_NODE = process.execPath
++  process.env.BILI_WHALE_CONFIG = cfg
++  let scheduler, attached, detached = false
++  t.after(()=>{
++    scheduler?.stop()
++    if (prevNode === undefined) delete process.env.DSH_NODE
++    else process.env.DSH_NODE = prevNode
++    if (prevConfig === undefined) delete process.env.BILI_WHALE_CONFIG
++    else process.env.BILI_WHALE_CONFIG = prevConfig
++    fs.rmSync(dir,{recursive:true,force:true})
++  })
++  fs.mkdirSync(path.join(dir,'surfcore','characters'),{recursive:true})
++  fs.writeFileSync(path.join(dir,'surfcore','characters','current.json'),JSON.stringify({id:'one',epoch:1}))
++  fs.writeFileSync(path.join(dir,'whale-session.json'),JSON.stringify({id,sharedCharacter:'one',sharedContextAtRequest:true,startedAt:1}))
++  fs.writeFileSync(cfg,JSON.stringify({sharedMemory:{character:'one'}}))
++  scheduler = startScheduler({sessionController:{}},{
++    dshHome:dir,cwd:dir,biliMjs:'/fixture/bili.mjs',
++    initialSharedApi:{registerWhaleSharedContext(ctx,options) { attached=options; return ()=>{detached=true} }},
++  })
++  assert.ok(attached,'the startup path registers before any timer or fresh delivery')
++  assert.equal(attached.isCurrentSession(id,identity),true)
++  assert.equal(attached.isCurrentSession(id,'one/2'),false)
++  assert.equal(attached.recognizesSession('someone-elses-session'),false)
++  scheduler.stop()
++  assert.equal(detached,true)
++  scheduler=undefined
++})
++
+ test('debrief short receipt preserves the full masked material and genuine acquisition status', t => {
+   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'whale-report-'))
+   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
+diff --git a/tools/lib/role-scope.mjs b/tools/lib/role-scope.mjs
+index d816a5e..4a4c6a7 100644
+--- a/tools/lib/role-scope.mjs
++++ b/tools/lib/role-scope.mjs
+@@ -33,17 +33,17 @@ export function legacySession(id) {
+ 
+ function roleKeyForCaller(id) {
+   const key = keyFromSessionId(id)
+-  if (key || !id) return key
++  if (!id) return null
+   // Old age-based rotations used bare UUIDs. Retain the known IDs when we
+   // migrate so a subprocess from that former session cannot assume a new role.
+   try {
+     const state = JSON.parse(fs.readFileSync(path.join(DSH_HOME, 'whale-session.json'), 'utf8'))
+     if (Array.isArray(state.retiredLegacySessions) && state.retiredLegacySessions.includes(id)) return 'unavailable'
+-    if (state.id === id || state.rotatedFrom === id) return state.sharedCharacter ? 'unavailable' : 'local'
++    if (!key && (state.id === id || state.rotatedFrom === id)) return state.sharedCharacter ? 'unavailable' : 'local'
+   } catch {
+     // Fixed and context-rotation session IDs are identifiable without metadata.
+   }
+-  return legacySession(id) ? 'local' : null
++  return key ?? (legacySession(id) ? 'local' : null)
+ }
+ 
+ export function currentRoleKey({ home = DSH_HOME, config = configPath } = {}) {

@@ -1,0 +1,161 @@
+diff --git a/lib/shared-memory.js b/lib/shared-memory.js
+index 0a9863b..4c84ecb 100644
+--- a/lib/shared-memory.js
++++ b/lib/shared-memory.js
+@@ -1,11 +1,38 @@
+ import path from 'node:path'
+ import { pathToFileURL } from 'node:url'
+ import { DSH_HOME } from '../tools/lib/paths.mjs'
++import { config } from '../tools/lib/config.mjs'
++import { assertWriteScope, captureWriteScope, currentRoleKey, keyForIdentity } from '../tools/lib/role-scope.mjs'
+ 
+ export function sharedApi(home = DSH_HOME) {
+   return import(pathToFileURL(path.join(home,'plugins','surfcore','lib','whale-memory.js')).href)
+ }
+ 
++export async function beginInteraction({ publishing = false } = {}) {
++  try {
++    const binding = config().sharedMemory
++    if (!binding) return null
++    const expected = publishing ? assertWriteScope(captureWriteScope()) : currentRoleKey()
++    if (expected === 'local') return null
++    const api = await sharedApi()
++    if (typeof api.beginBiliInteraction !== 'function') return null
++    const role = api.boundCharacter(binding)
++    if (keyForIdentity(role.id + '/' + role.epoch) !== expected) return null
++    return api.beginBiliInteraction(binding, role, {
++      publishing,
++      stillBound() {
++        try { return currentRoleKey() === expected } catch { return false }
++      },
++    })
++  } catch { return null }
++}
++
++export function recordPublication(interaction, response, receipt) {
++  if (!response.ok || receipt.code !== 0) return
++  // A local store failure cannot change a successful platform receipt.
++  try { interaction?.published(receipt) } catch {}
++}
++
+ // A tool can outlive the role it was launched for. Recheck the binding and
+ // the role epoch before appending its evidence.
+ export async function beginExperience(config) {
+diff --git a/tools/commands/comment.mjs b/tools/commands/comment.mjs
+index bb511b4..fe25d07 100644
+--- a/tools/commands/comment.mjs
++++ b/tools/commands/comment.mjs
+@@ -2,6 +2,7 @@ import {checkCommentTarget} from '../lib/comment-target.mjs'
+ import {exactJson} from '../lib/json-exact.mjs'
+ import { decision, notifyOnce } from '../lib/ai-share.mjs'
+ import { guardedFetch as fetch } from '../lib/traffic.mjs'
++import { beginInteraction, recordPublication } from '../../lib/shared-memory.js'
+ // Post ONE bilibili comment on the user's behalf. Explicitly single-shot.
+ //
+ //   node bili-comment.mjs --oid <aid> --bvid <BV...> --message "@昵称 正文" --dry
+@@ -322,6 +323,7 @@ if (dry) {
+ 
+ // 判重（--once-per-person）已在入口处检查，这里直接发
+ console.log('\n[go] 发送中…')
++const feedback = await beginInteraction({ publishing:true })
+ const res = await fetch(url, {
+   method: 'POST',
+   headers: {
+@@ -338,6 +340,7 @@ console.log(`  HTTP ${res.status}`)
+ console.log(`  code=${out.code} message=${out.message ?? ''}`)
+ if (out.code === 0) {
+   const rpid = out.data?.rpid_str ?? out.data?.rpid
++  recordPublication(feedback, res, { code:out.code, id:rpid, subject:oid, type, text:message })
+   console.log(`  ✅ 已发布，评论 rpid=${rpid}`)
+   // once-per-person：记一笔"回过谁"，下次判重用
+   // 2026-10-22：主人不进 replied.json —— 否则回他一条就把他锁 30 天 ✗
+diff --git a/tools/commands/dynamic-image.mjs b/tools/commands/dynamic-image.mjs
+index 20d4f54..2b2a7b9 100644
+--- a/tools/commands/dynamic-image.mjs
++++ b/tools/commands/dynamic-image.mjs
+@@ -1,4 +1,6 @@
+ import { guardedFetch as fetch } from '../lib/traffic.mjs'
++import { exactJson } from '../lib/json-exact.mjs'
++import { beginInteraction, recordPublication } from '../../lib/shared-memory.js'
+ // Post ONE image dynamic. Does not delete anything — the caller decides.
+ //
+ //   node bili-dynamic-image.mjs --image <path> [--text "..."] --dry | --go
+@@ -153,16 +155,18 @@ const body = JSON.stringify({ dyn_req: dynReq, csrf: String(cred.bili_jct) })
+ console.log(`     content.contents = ${JSON.stringify(contents)}`)
+ const qs = await wbi({})
+ // 闸门已在上传前过 ✓（2026-10-21 挪走，见上）
++const feedback = await beginInteraction({ publishing:true })
+ const r = await fetch(`https://api.bilibili.com/x/dynamic/feed/create/dyn?${qs}`, {
+   method: 'POST',
+   waitWriteMs: 180000,
+   headers: { 'user-agent': UA, referer: REF, origin: 'https://t.bilibili.com', 'content-type': 'application/json', cookie: cookieHeader },
+   body,
+ })
+-const out = await r.json()
++const out = await exactJson(r)
+ console.log(`     HTTP ${r.status}  code=${out.code} ${out.message ?? ''}`)
+ if (out.code === 0) {
+   const id = out.data?.dyn_id_str ?? out.data?.dyn_id
++  recordPublication(feedback, r, { code:out.code, id, subject:id, type:'dynamic', text, medium:'post' })
+   record({type:'dynamic',target:'dynamic:'+id,note:String(text).slice(0,40),auto:process.argv.includes('--auto')})
+   console.log(`\n✅ 已发布（未删除，等你确认）  dyn_id=${id}`)
+   console.log(`   https://t.bilibili.com/${id}`)
+diff --git a/tools/commands/dynamic.mjs b/tools/commands/dynamic.mjs
+index 4192425..244b589 100644
+--- a/tools/commands/dynamic.mjs
++++ b/tools/commands/dynamic.mjs
+@@ -1,4 +1,6 @@
+ import { guardedFetch as fetch } from '../lib/traffic.mjs'
++import { exactJson } from '../lib/json-exact.mjs'
++import { beginInteraction, recordPublication } from '../../lib/shared-memory.js'
+ // One-shot dynamic (动态) test: post -> list -> remove. Same boundary as the
+ // comment tool: credentials come from the local drop box, nothing is echoed.
+ //
+@@ -102,15 +104,17 @@ if (mode === 'post') {
+   if (isDry) { console.log('\n[dry] 未发布。'); process.exit(0) }
+ // P0-5（Kimi 评审 #5）：写通道也要过限额闸；不通过就停手
+ if (!gate({ type: 'dynamic', target: 'dynamic', auto: process.argv.includes('--auto') })) { console.error('拒绝：限额闸不通过（额度/白名单）'); process.exit(2) }
++  const feedback = await beginInteraction({ publishing:true })
+   const r = await fetch(url, {
+     method: 'POST',
+     headers: { 'user-agent': UA, referer: REF, origin: 'https://t.bilibili.com', 'content-type': 'application/json', cookie: cookieHeader },
+     body,
+   })
+-  const out = await r.json()
++  const out = await exactJson(r)
+   console.log(`\n[go] HTTP ${r.status}  code=${out.code} message=${out.message ?? ''}`)
+   if (out.code === 0) {
+     const id = out.data?.dyn_id_str ?? out.data?.dyn_id
++    recordPublication(feedback, r, { code:out.code, id, subject:id, type:'dynamic', text, medium:'post' })
+     record({type:'dynamic',target:'dynamic:'+id,note:String(text).slice(0,40),auto:process.argv.includes('--auto')})
+     console.log(`  ✅ 已发布  dyn_id=${id}`)
+     console.log(`  https://t.bilibili.com/${id}`)
+diff --git a/tools/lib/msgfeed.mjs b/tools/lib/msgfeed.mjs
+index d6fa11e..909c4fc 100644
+--- a/tools/lib/msgfeed.mjs
++++ b/tools/lib/msgfeed.mjs
+@@ -1,5 +1,6 @@
+ import { exactJson } from './json-exact.mjs'
+ import { guardedFetch as fetch } from './traffic.mjs'
++import { beginInteraction } from '../../lib/shared-memory.js'
+ // lib/msgfeed.mjs —— B 站两个"收件箱"的共用读法（回复我的 / @我的）
+ //
+ // ⚠️ 踩过的坑：`/x/msgfeed/reply` 的 `item.title` **不总是**那条新回复的正文
+@@ -31,6 +32,7 @@ export function makeHeaders(cred) {
+ 
+ // 拉收件箱：kind = 'reply' | 'at'
+ export async function pullFeed(kind, { headers, pages = 1 }) {
++  const feedback = kind === 'reply' && ME ? await beginInteraction() : null
+   const out = []
+   let cursor = ''
+   let lastView = 0
+@@ -38,6 +40,9 @@ export async function pullFeed(kind, { headers, pages = 1 }) {
+     const url = `https://api.bilibili.com/x/msgfeed/${kind}?platform=web&build=0&mobi_app=web` + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '')
+     const j = await exactJson(await fetch(url, { headers }))
+     if (j.code !== 0) throw new Error(`${kind} code=${j.code} ${j.message}`)
++    if (feedback) {
++      try { await feedback.observe(j.data?.items, { self:ME, detailFetch:fetch }) } catch {}
++    }
+     if (p === 0) lastView = Number(j.data?.last_view_at ?? 0)
+     const items = j.data?.items ?? []
+     for (const it of items) {

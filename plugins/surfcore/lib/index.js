@@ -23,14 +23,20 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
-  ALIGN_FILE, BACKUP_DIR, BILI_AI_DIR, BILI_ALIGNMENT_FILE, BILI_CONFIG, BILI_CRED, BILI_DIR, BILI_MJS,
+  ALIGN_FILE, BACKUP_DIR, BILI_ALIGNMENT_FILE, BILI_CONFIG, BILI_CRED, BILI_DIR, BILI_MJS,
   BILI_TOOLS_DIR, DSH_HOME, EXTENSIONS_DIR, MEMORY_DIR, PLUGIN_ROOT, PLUGIN_LOG, QQ_ALIGNMENT_BRIEF,
   QQ_CONFIG, QQBOT_ROOT, STATE_DIR, UNIFIED_FILE, ensureDirs, findNodeExe, maskPath,
 } from './paths.js';
+import { resolveRunMode, selectableRunModes } from '../../../src/qq-run-modes.js';
+import { BILI_SESSION_PREFIX, biliSessionWorkspace } from './bili-session-workspace.js';
+import { biliSandbox } from '../tools/lib/bili-schema.mjs';
+import { bindBiliWrite } from '../tools/lib/write-role.mjs';
+import { currentCharacter as readBiliCharacter } from '../tools/lib/state-paths.mjs';
 import { resolvePersonaFile } from './persona.js';
 import { discoverSnowLumaConnection } from '../../../src/snowluma-conn.js';
 import { buildInstallChecks, installOk, planDoctorFix } from './doctor.js';
 import { VOICE_PORTS, readPackCharacters, validateCharacter } from './voice-health.js';
+import { listRvcVoices, rvcPreviewFile } from './voice-catalog.js';
 import {
   autoSnapshot, beforeSwitchSnapshot, characterDetail, characterOverview, createCharacterFromPayload,
   deleteCharacter, manualSnapshot, migrateIfNeeded, restoreCharacterSnapshot, switchToCharacter,
@@ -69,7 +75,9 @@ import {
 import { PlatformRegistry } from './platforms.js';
 import { ExtensionHost } from './extensions.js';
 import { isLoopbackReq, json, readBody, sameOrigin } from './http-guard.js';
+import { handleQqNativePrequeue, QQ_NATIVE_PREQUEUE_PATH } from './qq-native-prequeue.js';
 import { startScheduler } from './scheduler.js';
+import { registerBiliGrowthContext } from './bili-growth-context.js';
 import { createTokenBudgetService } from './token-budget.js';
 import { createPetService, detectElectronPath, installElectronRuntime, shouldAutoStartPet, ELECTRON_VERSION, electronDownloadUrl } from './pet.js';
 import { createPetChatService } from './pet-chat.js';
@@ -210,6 +218,11 @@ export function apply(ctx) {
 
   let scheduler = null;
   let schedulerStatus = { running: false, startedAt: null, lastError: null, lastTickAt: null };
+  const biliGrowthAtRequest = registerBiliGrowthContext(ctx, {
+    dshHome: DSH_HOME,
+    activeSessionId: () => schedulerStatus.running ? schedulerStatus.sessionId : null,
+    log: pluginLog,
+  });
   let syncTimer = null;
   let memoryCardTimer = null;
   let characterTimer = null;
@@ -315,6 +328,7 @@ export function apply(ctx) {
   });
 
   let sessionEventOff = null;
+  let biliToolGuardOff = null;
   try {
     if (typeof ctx.on === 'function') {
       sessionEventOff = ctx.on('session/event', (session, event) => {
@@ -324,6 +338,20 @@ export function apply(ctx) {
     }
   } catch (error) {
     pluginLog('token 用量采集监听注册失败：', String(error?.message ?? error));
+  }
+
+  try {
+    biliToolGuardOff = ctx.on?.('tools/pre-execute', (exec, next) => {
+      const id = exec?.agent?.session?.header?.id;
+      if (typeof id === 'string' && id.startsWith(BILI_SESSION_PREFIX)) {
+        const role = readBiliCharacter({ fresh: true });
+        const { sessionId } = biliSessionWorkspace(DSH_HOME, role?.id, role?.epoch);
+        if (id !== sessionId) return { kind: 'deny', reason: 'B站会话的角色或代次已过期，请使用当前角色的会话' };
+      }
+      return next();
+    }, { prepend: true });
+  } catch (error) {
+    pluginLog('B站宿主工具校验注册失败：', String(error?.message ?? error));
   }
 
   // 启动时先重建身份对齐提示块（bridge 与 B站调度器都读它）。
@@ -370,13 +398,15 @@ export function apply(ctx) {
     }
     try {
       const character = readCurrentCharacter();
-      const sessionId = character ? `bili-whale-${character.id}` : 'bili-whale';
+      const { sessionId, cwd } = biliSessionWorkspace(DSH_HOME, character?.id, character?.epoch);
+      fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
       scheduler = startScheduler(ctx, {
         dshHome: DSH_HOME,
         biliMjs: BILI_MJS,
-        cwd: os.homedir(),
+        cwd,
         sessionId,
         tokenBudget,
+        growthAtRequest: biliGrowthAtRequest,
         log: (message) => pluginLog(message),
       });
       schedulerStatus = { running: true, disabled: false, reason: '', startedAt: new Date().toISOString(), lastError: null, lastTickAt: null, sessionId };
@@ -727,7 +757,8 @@ export function apply(ctx) {
       mode: {
         local: mode.localMode,
         dsh: dshMode,
-        effective: dshMode || mode.localMode,
+        effective: resolveRunMode(dshMode, { persisted: true }) || resolveRunMode(mode.localMode, { persisted: true }) || 'reserved2',
+        available: selectableRunModes(),
         role: mode.localRole,
         ownerQQ: all.qq?.ownerQQ ?? null,
         allowGroups: all.qq?.allow?.groups?.length ?? 0,
@@ -764,7 +795,10 @@ export function apply(ctx) {
       if (all.corrupt?.qq) warnings.push('QQ 配置（config.json）解析失败：文件已损坏。保存时会先把坏文件改名成 .corrupt-<时间戳> 再写入新配置。');
       if (all.corrupt?.bili) warnings.push('B站配置（bili.config.json）解析失败：文件已损坏。保存时会先把坏文件改名成 .corrupt-<时间戳> 再写入新配置。');
       if (all.corrupt?.unified) warnings.push('合体层配置（~/.dsh/surfcore/config.json）解析失败：文件已损坏。保存时会先把坏文件改名成 .corrupt-<时间戳> 再写入新配置。');
-      json(res, 200, { ok: true, ...all, warnings, paths: pathSummary(), backups: listBackups(20) });
+      let voiceModels = [];
+      try { voiceModels = listRvcVoices(all.qq); }
+      catch { warnings.push('读取本机换声音色失败，请检查 RVC 目录。'); }
+      json(res, 200, { ok: true, ...all, voiceModels, warnings, paths: pathSummary(), backups: listBackups(20) });
       return;
     }
     const body = JSON.parse(await readBody(req) || '{}');
@@ -1132,6 +1166,11 @@ export function apply(ctx) {
       json(res, 200, result);
       return;
     }
+    if (action === 'model-access') {
+      const result = await applyMemoryCardAction(action, body, { config });
+      json(res, result.ok ? 200 : 400, result);
+      return;
+    }
     if (['pin', 'forget', 'ack', 'add', 'set-first-meet', 'clear-first-meet', 'merge-memories'].includes(action)) {
       const result = await applyMemoryCardAction(action, body, { config });
       if (!result.ok) { json(res, 400, result); return; }
@@ -1215,8 +1254,8 @@ export function apply(ctx) {
     const body = JSON.parse(await readBody(req) || '{}');
     const mode = body.mode ? String(body.mode) : null;
     const ownerQQ = body.ownerQQ === undefined ? undefined : (body.ownerQQ === '' || body.ownerQQ === null ? null : String(body.ownerQQ));
-    if (mode && !['chat', 'closed-agent', 'reserved', 'reserved2', 'simulation'].includes(mode)) {
-      json(res, 400, { ok: false, error: 'mode 必须是 chat / closed-agent / reserved / reserved2 / simulation' });
+    if (mode && !resolveRunMode(mode)) {
+      json(res, 400, { ok: false, error: '当前可选模式为 ' + selectableRunModes().join(' / ') });
       return;
     }
     const stateFile = path.join(QQ_STATE_DIR(), 'mode.json');
@@ -1945,6 +1984,23 @@ export function apply(ctx) {
   // 插件自己不做业务，只负责带控制台令牌转发，桥接那边怎么改这里都不用动。
   async function handleVoice(req, res, url) {
     const suffix = url.pathname.slice(`${API_PREFIX}/voice`.length) || '';
+    if (suffix === '/rvc-preview') {
+      if (req.method !== 'GET') {
+        json(res, 405, { ok: false, error: '方法不允许' });
+        return;
+      }
+      try {
+        const file = rvcPreviewFile(readQqConfig().config, url.searchParams.get('model'));
+        if (file) {
+          const audio = fs.readFileSync(file);
+          res.writeHead(200, { 'content-type': 'audio/wav', 'content-length': audio.length, 'cache-control': 'no-store' });
+          res.end(audio);
+          return;
+        }
+      } catch {}
+      json(res, 404, { ok: false, error: '试听音频不可用' });
+      return;
+    }
     const target = `${consoleBase()}/api/voice${suffix}${url.search || ''}`;
     const headers = { 'x-console-token': consoleToken() };
     const init = { method: req.method };
@@ -2378,11 +2434,12 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
   }
 
   // ── B站动作：依赖体检 / cookie / 待审 / 通知测试 ────────────────────────
-  function runBili(args, timeoutMs = 120_000) {
+  function runBili(args, timeoutMs = 120_000, env) {
     return new Promise((resolve) => {
       execFile(findNodeExe(), [BILI_MJS, ...args], {
         cwd: BILI_TOOLS_DIR,
         timeout: timeoutMs,
+        env,
         windowsHide: true,
         maxBuffer: 8 * 1024 * 1024,
       }, (error, stdout, stderr) => resolve({
@@ -2468,6 +2525,8 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
 
   async function handleBili(req, res, url) {
     const pathname = url.pathname;
+    const pendingRole = pathname.endsWith('/pending') ? bindBiliWrite() : null;
+    const pendingPrefix = pendingRole?.role ? `${pendingRole.role.id}:${pendingRole.role.epoch}/` : 'legacy/';
     if (req.method === 'GET' && pathname.endsWith('/fish-guard')) {
       const dir = activePlatformStateDir(BILI_DIR);
       const stateFile = path.join(dir, 'fish-guard.json');
@@ -2484,12 +2543,12 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
       return;
     }
     if (req.method === 'POST' && pathname.endsWith('/session-permission')) {
-      // 手动修复：把当前角色的 B站 会话切到配置的权限（默认 danger-full-access）。
+      // 手动修复：把当前角色的 B站 会话切到配置的权限（默认 workspace-write）。
       // 定时器也会自动做；这个按钮用于「现在就想让她能跑命令」时立刻生效。
       const body = JSON.parse(await readBody(req) || '{}');
       const current = readCurrentCharacter();
-      const sessionId = current ? `bili-whale-${current.id}` : 'bili-whale';
-      const target = String(body.target ?? readBiliConfig().config?.agent?.sandbox ?? 'danger-full-access');
+      const { sessionId } = biliSessionWorkspace(DSH_HOME, current?.id, current?.epoch);
+      const target = biliSandbox(body.target ?? readBiliConfig().config?.agent?.sandbox);
       let inspected = false;
       try {
         if (ctx.sessionController?.inspect) { await ctx.sessionController.inspect(sessionId); inspected = true; }
@@ -2522,10 +2581,13 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
       json(res, 200, { ok: parsed?.ok === true, ...(parsed ?? {}), raw: result.out.slice(0, 2000), err: result.err });
       return;
     }
-    if (req.method === 'GET' && pathname.endsWith('/pending')) {
-      const file = path.join(BILI_AI_DIR, 'pending-replies.json');
-      const data = readJson(file, { items: [] }) ?? { items: [] };
-      json(res, 200, { ok: true, items: data.items ?? [] });
+    if (req.method === 'GET' && pendingRole) {
+      if (!pendingRole.isCurrent()) { json(res, 409, { ok: false, error: '角色已变化，请刷新待审列表' }); return; }
+      const data = readJson(pendingRole.state('pending-replies.json'), { items: [] });
+      const items = (Array.isArray(data?.items) ? data.items : []).map(({ id, approval, ...item }) => ({
+        ...item, id: `${pendingPrefix}${id}`, ...(approval ? { approvalStatus: approval.status } : {}),
+      }));
+      json(res, 200, { ok: true, items });
       return;
     }
     if (req.method === 'GET' && pathname.endsWith('/automation')) {
@@ -2689,22 +2751,48 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
       return;
     }
     if (action === 'pending-approve' || action === 'pending-reject') {
-      const id = String(body.id ?? '');
-      if (!id) { json(res, 400, { ok: false, error: '需要 id' }); return; }
+      const scopedId = String(body.id ?? '');
+      if (!scopedId) { json(res, 400, { ok: false, error: '需要 id' }); return; }
+      if (!pendingRole?.isCurrent() || !scopedId.startsWith(pendingPrefix)) {
+        json(res, 409, { ok: false, error: '草稿所属角色或代次已变化，请刷新待审列表' }); return;
+      }
+      const id = scopedId.slice(pendingPrefix.length);
+      const env = pendingRole.childEnv;
       if (action === 'pending-reject') {
-        const result = await runBili(['reply-draft', 'drop', id], 30_000);
+        const result = await runBili(['reply-draft', 'drop', id], 30_000, env);
         json(res, 200, { ok: result.ok, out: result.out.slice(0, 500), err: result.err.slice(0, 500) });
         return;
       }
-      const take = await runBili(['reply-draft', 'take', id], 30_000);
+      const token = randomUUID();
+      const claim = await runBili(['reply-draft', 'claim', id, '--token', token], 30_000, env);
       let item = null;
-      try { item = JSON.parse(take.out.trim().split('\n').pop()); } catch {}
-      if (!item) { json(res, 400, { ok: false, error: '队列里没有这条（可能已经发过）', out: take.out.slice(0, 500) }); return; }
+      try { item = JSON.parse(claim.out); } catch {}
+      if (!claim.ok || !item) {
+        const message = claim.code === 2 ? claim.err.trim().split(/\r?\n/).at(-1) : '';
+        json(res, 400, { ok: false, error: message || '不能占用这条草稿，请刷新待审列表', out: claim.out.slice(0, 500) }); return;
+      }
       const args = ['comment', '--oid', item.oid, '--root', item.root, '--parent', item.parent,
-        '--message', item.message, '--auto', '--go'];
+        '--message', item.message, '--auto', '--go', '--approval-receipt'];
       if (item.bvid) args.push('--bvid', item.bvid);
-      const send = await runBili(args, 120_000);
-      json(res, 200, { ok: send.ok && /code=0/.test(send.out), out: send.out.slice(-1000), err: send.err.slice(-500) });
+      let result = 'release';
+      let send = null;
+      if (pendingRole.isCurrent()) {
+        send = await runBili(args, 120_000, env);
+        const events = send.err.split(/\r?\n/);
+        if (events.includes('SURFCORE_BILI_APPROVAL dispatch')) {
+          if (events.includes('SURFCORE_BILI_APPROVAL sent')) result = 'sent';
+          else if (!events.includes('SURFCORE_BILI_APPROVAL rejected')) result = 'unknown';
+        } else if (![2, 3, 4, 8, 9].includes(send.code) && !send.err.includes("code: 'BILI_ROLE_STALE'")) {
+          result = 'unknown';
+        }
+      }
+      const settled = await runBili(['reply-draft', 'settle', id, '--token', token, '--result', result], 30_000, env);
+      const error = !settled.ok ? (result === 'sent' ? '已发布，草稿结案失败，请勿重发' : '草稿结案失败，请检查 B站是否收到，勿重发')
+        : !send ? '角色已变化，草稿保留在原角色'
+        : result === 'unknown' ? '发送结果未确认。草稿已保留，请先去 B站核对，勿重发'
+        : result === 'release' ? '发送未通过，草稿已保留' : undefined;
+      json(res, 200, { ok: result === 'sent' && settled.ok, error, out: send?.out.slice(-1000) ?? '',
+        err: send?.err.split(/\r?\n/).filter(line => !line.startsWith('SURFCORE_BILI_APPROVAL ')).join('\n').slice(-500) ?? '' });
       return;
     }
     json(res, 400, { ok: false, error: '未知 action' });
@@ -2776,6 +2864,8 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
   }
 
   // ── 路由：API 前缀 ──────────────────────────────────────────────────────
+  disposers.push(ctx.webServer.register({kind:'exact',path:QQ_NATIVE_PREQUEUE_PATH,
+    handler:(req,res)=>handleQqNativePrequeue(ctx,req,res)}));
   route('prefix', API_PREFIX, async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const pathname = url.pathname;
@@ -2930,6 +3020,7 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
     if (petAutoStartTimer) clearTimeout(petAutoStartTimer);
     if (petHostTimer) clearInterval(petHostTimer);
     try { sessionEventOff?.(); } catch {}
+    try { biliToolGuardOff?.(); } catch {}
     try { tokenBudget.dispose(); } catch {}
     try { memoryCardTimer?.stop?.(); } catch {}
     try { closeAllQrLogins(); } catch {}

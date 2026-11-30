@@ -41,7 +41,7 @@ export const USAGE = `用法: node bili.mjs watch-storyboard <BV> [选项]
   --out 目录         原片/分镜图落盘目录（默认 ~/.dsh/shots/video）
   --subs-out 目录    字幕 JSON 落盘目录（默认 ~/.dsh/shots/subs）
   --storyboard-cli   显式指定 dsh-video-storyboard 的 bin/storyboard.mjs
-  --no-history       不写 watch-history.jsonl（调试/试看用）
+  --no-history       只生成素材，跳过观看历史与取帧记忆
   -h, --help
 
 说明:

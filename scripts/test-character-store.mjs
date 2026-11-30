@@ -65,10 +65,13 @@ fs.writeFileSync(pathsB.biliDir + '/quota.json', '{"date":"2026-10-23","log":[]}
 const snap = store.snapshotCharacter(b.character.id, { slot: 'auto-180d', reason: 'auto' });
 assert.ok(fs.existsSync(path.join(snap.dir, 'persona.md')));
 fs.writeFileSync(pathsB.persona, '被改坏的人格');
-fs.writeFileSync(pathsB.memoryJson, JSON.stringify(memoryCard('被改坏的记忆')));
+const restrictedCard = memoryCard('被改坏的记忆');
+restrictedCard.meta = {restrictedSourceRefs:['pet:snapshot-retained']};
+fs.writeFileSync(pathsB.memoryJson, JSON.stringify(restrictedCard));
 store.restoreSnapshot(b.character.id, 'auto-180d');
 assert.equal(fs.readFileSync(pathsB.persona, 'utf8').trim(), '# 角色卡：乙\n\n乙的人格。');
 assert.match(fs.readFileSync(pathsB.memoryJson, 'utf8'), /乙的记忆/);
+assert.deepEqual(JSON.parse(fs.readFileSync(pathsB.memoryJson, 'utf8')).meta.restrictedSourceRefs, ['pet:snapshot-retained']);
 assert.ok(fs.readdirSync(pathsB.snapshotsDir).some((name) => name.startsWith('pre-restore-')), '回档前必须自动备份');
 
 // 3.1 自动存档轮换：11 个年龄档 + before-switch，不无限增长。

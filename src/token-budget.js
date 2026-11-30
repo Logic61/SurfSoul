@@ -1,3 +1,5 @@
+import { readLegacySupplementalUsage, readUsageFacts } from './daily-usage-ledger.js';
+export { recordUsageFacts, startUsageDay, readUsageFacts } from './daily-usage-ledger.js';
 /**
  * 每日 token 额度：SurfCore 的统一账本口径（2026-10-23 用户定）。
  *
@@ -261,7 +263,7 @@ export function writeBudget(dir, limits, now = Date.now()) {
   return normalized;
 }
 
-// The bridge is the only writer of auxiliary usage; the plugin owns the DSH snapshot.
+// The bridge owns the review snapshot; the plugin owns the DSH snapshot.
 export function writeReviewDaily(dir, day, usage) {
   writeJsonAtomic(path.join(dir, 'token-review-daily.json'), {day, ...normalizeUsage(usage)});
 }
@@ -278,14 +280,32 @@ export function withReviewUsage(dir, usage, day = localDayKey()) {
   return normalizeUsage(merged);
 }
 
+export function withLegacySupplementalUsage(dir, usage, day = localDayKey(), scopes = CATEGORY_SCOPES) {
+  const merged = normalizeUsage(usage);
+  const helpers = readLegacySupplementalUsage(dir, day);
+  if (!helpers) return merged;
+  for (const scope of scopes) {
+    merged[scope].cost += helpers[scope].cost;
+    merged[scope].tokens += helpers[scope].tokens;
+  }
+  merged.total = totalsOf(merged);
+  return merged;
+}
+
+export function withLegacyUsage(dir, usage, day = localDayKey()) {
+  return withLegacySupplementalUsage(dir, withReviewUsage(dir, usage, day), day);
+}
+
 /** 读当天用量快照；不是今天的就返回 0（旧文件不能被当成今天继续算）。 */
 export function readDailyUsage(dir, day = localDayKey()) {
+  const facts = readUsageFacts(dir, day);
+  if (facts) return facts;
   const parsed = readJsonFile(dailyFileOf(dir), null);
   if (!isPlainObject(parsed)) {
-    return { day, at: 0, ...normalizeUsage(null), source: null, stale: true };
+    return { day, at: 0, ...withLegacySupplementalUsage(dir, null, day), source: null, stale: true };
   }
   const sameDay = parsed.day === day;
-  const usage = withReviewUsage(dir, sameDay ? parsed : null, day);
+  const usage = withLegacyUsage(dir, sameDay ? parsed : null, day);
   return {
     ...usage,
     day,
